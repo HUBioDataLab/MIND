@@ -507,4 +507,23 @@ def test_convert_archive_checks_counts_and_split_disjointness(tmp_path):
         prepare.convert_archive(config)
     config["expected_chain_counts"] = {split: 3 for split in SPLITS}
     with pytest.raises(ValueError, match="in both"):
-        prepare.convert_archive(config)   # the same three ids in every split: leakage between splits is refused
+        prepare.convert_archive(config)   # the same three ids in every split: train and valid must be disjoint
+
+
+def test_overlaps_with_a_test_split_are_recorded_not_refused(tmp_path):
+    pytest.importorskip("lmdb")
+    config = dataset.load_task_config(dataset.TASK_YAML, data_root=tmp_path)
+    directory = dataset.task_paths(config)["raw"] / "secondary_structure"
+    directory.mkdir(parents=True)
+    config["expected_chain_counts"] = {split: 2 for split in SPLITS}
+    for k, split in enumerate(SPLITS):
+        ids = [f"{k}ab{i}-A" for i in range(2)]
+        if split == "cb513":
+            ids[0] = "0ab0-A"   # also in train, same sequence
+        if split == "casp12":
+            ids[0] = "3ab0-A"   # also in ts115, different sequence
+        sequence = "ACDEFG"
+        write_lmdb(directory / f"secondary_structure_{split}.lmdb", [tape_record(i, "ACDEFH" if (split == "casp12" and i == "3ab0-A") else sequence) for i in ids])
+    overlaps = prepare.convert_archive(config)["split_overlaps"]
+    assert overlaps == {"train&cb513": [{"id": "0ab0-A", "identical_sequence": True}],
+                        "ts115&casp12": [{"id": "3ab0-A", "identical_sequence": False}]}

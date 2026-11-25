@@ -16,6 +16,7 @@ fetches only what is missing. ``process`` maps and builds one processed file per
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import sys
 from collections import Counter
@@ -31,6 +32,7 @@ from downstream.tasks.ec.prepare import _fetch
 from downstream.tasks.ss import dataset, structures, tape_lmdb
 
 COMPLETE_MARKER = ".complete"
+TRAINING_SPLITS = ("train", "valid")
 
 
 def _archive(config: dict) -> Archive:
@@ -61,6 +63,24 @@ def _id_census(records_by_split: dict) -> dict:
     return census
 
 
+def split_overlaps(records_by_split: dict) -> dict:
+    """Chains present in two splits, per split pair, with whether their sequences are identical.
+
+    The TAPE/PEER release is used as published, so overlaps involving a test split are recorded, not removed;
+    train and valid must be disjoint (validation drives checkpoint selection) and raise.
+    """
+    by_id = {s: {r["id"]: r for r in records} for s, records in records_by_split.items()}
+    overlaps = {}
+    for a, b in itertools.combinations(records_by_split, 2):
+        shared = sorted(by_id[a].keys() & by_id[b].keys())
+        if not shared:
+            continue
+        if {a, b} == set(TRAINING_SPLITS):
+            raise ValueError(f"{len(shared)} chains are in both {a} and {b}: {shared[:5]}")
+        overlaps[f"{a}&{b}"] = [{"id": i, "identical_sequence": bool(by_id[a][i]["primary"] == by_id[b][i]["primary"])} for i in shared]
+    return overlaps
+
+
 def convert_archive(config: dict) -> dict:
     """LMDB -> records and split lists (idempotent; differing existing content raises)."""
     paths, source = dataset.task_paths(config), config["sources"][config["source"]]
@@ -89,14 +109,10 @@ def convert_archive(config: dict) -> dict:
             raise FileExistsError(f"{target} exists with different content")
         target.write_text(content)
         records_by_split[split] = records
-    owner = {}
-    for split, records in records_by_split.items():
-        for r in records:
-            if r["id"] in owner:
-                raise ValueError(f"chain {r['id']} is in both {owner[r['id']]} and {split}")
-            owner[r["id"]] = split
+    overlaps = split_overlaps(records_by_split)
     return {"chains": {s: len(r) for s, r in records_by_split.items()}, "duplicate_chain_regions_renamed": duplicates,
             "id_census": _id_census(records_by_split),
+            "split_overlaps": overlaps,
             "residues": {s: int(sum(len(x["primary"]) for x in r)) for s, r in records_by_split.items()},
             "unresolved_flagged_residues": {s: int(sum((x["observed"] == 0).sum() for x in r))
                                             for s, r in records_by_split.items()}}
@@ -157,7 +173,9 @@ def validate(config: dict) -> dict:
         if len(ids) != int(config["expected_chain_counts"][split]):
             raise ValueError(f"{split}: {len(ids)} chains, expected {config['expected_chain_counts'][split]}")
         result["splits"][split] = len(ids)
-    result["id_census"] = _id_census({s: dataset.read_records(paths["records"] / f"{s}.jsonl.gz") for s in config["splits"]})
+    records_by_split = {s: dataset.read_records(paths["records"] / f"{s}.jsonl.gz") for s in config["splits"]}
+    result["id_census"] = _id_census(records_by_split)
+    result["split_overlaps"] = split_overlaps(records_by_split)
     ids = needed_pdb_ids(config)
     manifest = structures.read_manifest(paths["structures"]) if paths["structures"].is_dir() else {}
     status = Counter(manifest[i]["status"] if i in manifest else "not_fetched" for i in ids)
