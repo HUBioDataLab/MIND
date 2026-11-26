@@ -122,7 +122,7 @@ def test_incomplete_archive_or_foreign_extract_dir_raises(tmp_path, no_network):
     raw_dir = tmp_path / "unimol_molnet" / "raw"
     raw_dir.mkdir(parents=True)
     (raw_dir / config["archive"]["name"]).write_bytes(data)
-    with pytest.raises(FileNotFoundError, match="lacks 39 LMDB"):
+    with pytest.raises(FileNotFoundError, match="lacks 42 LMDB"):
         prepare.download(config)
 
     other = tmp_path / "other"
@@ -151,4 +151,4 @@ def test_download_cli_appends_a_record_and_keeps_existing_provenance(tmp_path, n
     (record,) = provenance["runs"]
     assert record["kind"] == "download" and record["md5"] == raw["archive"]["md5"]
     assert record["archive"]["sha256"] == raw["archive"]["sha256"] and record["extracted"] is True
-    assert len(record["datasets"]) == 14
+    assert len(record["datasets"]) == 15

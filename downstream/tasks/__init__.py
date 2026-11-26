@@ -19,7 +19,7 @@ from types import ModuleType
 
 MOLNET_TASKS = (
     "mn_bbbp", "mn_bace", "mn_clintox", "mn_tox21", "mn_toxcast", "mn_sider", "mn_hiv", "mn_pcba",
-    "mn_muv", "mn_esol", "mn_freesolv", "mn_lipo", "mn_qm7", "mn_qm8",
+    "mn_muv", "mn_esol", "mn_freesolv", "mn_lipo", "mn_qm7", "mn_qm8", "mn_qm9",
 )
 NPASS_TASKS = (
     "npass_ptp1b", "npass_ache", "npass_cox2", "npass_hivrt", "npass_tyrosinase", "npass_cyp3a4", "npass_mrp4", "npass_cox1",
@@ -43,7 +43,7 @@ def load_task(name: str) -> ModuleType:
     """Import one task's dataset module; unknown names fail loudly."""
     if name not in TASKS:
         raise ValueError(f"unknown task {name!r}; choose from {TASKS}")
-    if name in MOLNET_TASKS:  # the 14 MoleculeNet tasks share one family module; each gets its own module-like object
+    if name in MOLNET_TASKS:  # the 15 MoleculeNet tasks share one family module; each gets its own module-like object
         from downstream.tasks.molnet.common import task_module
 
         module = task_module(name)

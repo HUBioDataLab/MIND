@@ -324,9 +324,9 @@ eval-counterfactual:
 #                                        downstream/baselines/registry.yaml; revisions and md5 are pinned)
 #   make ds-leakage LEAK_TASK=go REFERENCE=protein_1m NAMESPACE=pdb_chain PROVENANCE=<task dir>/provenance.json \
 #        QUERIES="valid=<dir>/splits/valid.txt test=<dir>/splits/test.txt" [ID_MAP=<pdb_chain->uniprot tsv>]
-#   make ds-download TASK=mn_esol       (3.5 GiB; one Uni-Mol archive for all 14 MoleculeNet tasks, url/size/md5/sha256
+#   make ds-download TASK=mn_esol       (3.5 GiB; one Uni-Mol archive for all 15 MoleculeNet tasks, url/size/md5/sha256
 #                                        pinned in molnet/task.yaml; an archive already in place is checked, not fetched)
-#   make ds-process TASK=mn_esol        (MoleculeNet mn_bbbp|bace|clintox|tox21|toxcast|sider|hiv|pcba|muv|esol|freesolv|lipo|qm7|qm8;
+#   make ds-process TASK=mn_esol        (MoleculeNet mn_bbbp|bace|clintox|tox21|toxcast|sider|hiv|pcba|muv|esol|freesolv|lipo|qm7|qm8|qm9;
 #   make ds-validate TASK=mn_esol        validate reads and checks without writing; probe/report work as for the other tasks)
 #   make ds-download TASK=npass_ptp1b   (0.46 MiB CSV of the NaFM Figshare release, shared by the 8 NPASS tasks; size,
 #                                        md5 and sha256 pinned in npass/task.yaml; a file already in place is checked)
@@ -363,7 +363,7 @@ eval-counterfactual:
 #   run longest first, FT_PER_GPU per GPU; every finished probe/fine-tune job is added to the ledger at once.
 #   PLAN=1 prints what would run and writes nothing. ds-run, ds-probe and ds-finetune run detached (setsid + nohup:
 #   closing the terminal does not stop them; the log ends with EXIT_CODE=<n>; make ds-status lists the logs);
-#   FOREGROUND=1 runs them in the terminal. TASKS=molnet stands for the 14 mn_* tasks, TASKS=npass for the 8 npass_* tasks (they may be combined: molnet,ec).
+#   FOREGROUND=1 runs them in the terminal. TASKS=molnet stands for the 15 mn_* tasks, TASKS=npass for the 8 npass_* tasks (they may be combined: molnet,ec).
 # ECFP4 fingerprint baseline of the MoleculeNet and NPASS tasks (downstream/baselines/ecfp.py; CPU only, no checkpoint):
 #   make ds-ecfp [TASKS=all|molnet|npass|mn_bbbp,mn_esol,...] [VARIANT=probe|tuned|both] [HEADS=linear,mlp] [PROBE_JOBS=1]
 #        [OUTPUTS_ROOT=<dir>] [PLAN=1] [NO_LEDGER=1] [FOREGROUND=1]
@@ -540,8 +540,8 @@ PER_GPU ?= 1
 PROBE_JOBS ?= 1
 # Concurrent fine-tune jobs per GPU (separate processes and output directories; ledger adds stay sequential).
 FT_PER_GPU ?= 1
-# TASKS=molnet / TASKS=npass stand for the 14 MoleculeNet / 8 NPASS tasks (downstream.tasks.MOLNET_TASKS / NPASS_TASKS; a test keeps the lists equal).
-MOLNET_TASKS := mn_bbbp,mn_bace,mn_clintox,mn_tox21,mn_toxcast,mn_sider,mn_hiv,mn_pcba,mn_muv,mn_esol,mn_freesolv,mn_lipo,mn_qm7,mn_qm8
+# TASKS=molnet / TASKS=npass stand for the 15 MoleculeNet / 8 NPASS tasks (downstream.tasks.MOLNET_TASKS / NPASS_TASKS; a test keeps the lists equal).
+MOLNET_TASKS := mn_bbbp,mn_bace,mn_clintox,mn_tox21,mn_toxcast,mn_sider,mn_hiv,mn_pcba,mn_muv,mn_esol,mn_freesolv,mn_lipo,mn_qm7,mn_qm8,mn_qm9
 NPASS_TASKS := npass_ptp1b,npass_ache,npass_cox2,npass_hivrt,npass_tyrosinase,npass_cyp3a4,npass_mrp4,npass_cox1
 _comma := ,
 _space := $(subst ,, )
@@ -632,7 +632,7 @@ help:
 	@echo "    make ds-download TASK=ec / ds-process TASK=ec WORKERS=16   (data, explicit decision)"
 	@echo "    make ds-validate TASK=go_mf          Re-check downloaded labels/splits (read-only)"
 	@echo "    MoleculeNet: make ds-download TASK=mn_bbbp (one archive for all mn_* tasks)"
-	@echo "         make ds-process TASK=mn_<bbbp|bace|clintox|tox21|toxcast|sider|hiv|pcba|muv|esol|freesolv|lipo|qm7|qm8>"
+	@echo "         make ds-process TASK=mn_<bbbp|bace|clintox|tox21|toxcast|sider|hiv|pcba|muv|esol|freesolv|lipo|qm7|qm8|qm9>"
 	@echo "    NPASS: make ds-download TASK=npass_ptp1b (one CSV for all npass_* tasks)"
 	@echo "         make ds-process TASK=npass_<ptp1b|ache|cox2|hivrt|tyrosinase|cyp3a4|mrp4|cox1> (or TASK=npass for all 8; one split per seed)"
 	@echo "         make ds-embed TASK=npass_ptp1b MODEL=<snapshot> GPU=<id> SPLIT_TAG=seed0   (per-seed split; probe and finetune use SEEDS)"

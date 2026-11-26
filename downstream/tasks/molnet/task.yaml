@@ -1,4 +1,4 @@
-# MoleculeNet (QM9 excluded): 14 downstream tasks from the Uni-Mol LMDB release, one task family (GO-style),
+# MoleculeNet: 15 downstream tasks from the Uni-Mol LMDB release, one task family (GO-style),
 # one processed directory per task under <source_root>/<task>/processed/<revision>.
 #
 # Source: molecular_property_prediction.tar.gz of the Uni-Mol repository (DP Technology), linked from the
@@ -21,7 +21,7 @@
 #   empty/single   a molecule left with 0 heavy atoms (ion/salt/H-only) is kept in the processed file, flagged
 #                  `no_heavy_atoms` and counted; it cannot be embedded (the graph needs one atom) and any attempt
 #                  raises, so the embed step must decide on it explicitly. One heavy atom is flagged
-#                  `single_heavy_atom`; its graph has no edge. No molecule of the 14 data sets of this release
+#                  `single_heavy_atom`; its graph has no edge. No molecule of the 15 data sets of this release
 #                  has 0 heavy atoms.
 #   labels         the LMDB codes a missing classification label as -1; stored as NaN plus a boolean mask.
 #   coordinates    stored in Angstrom. Every dataset declares the unit of its LMDB coordinates (`coordinate_unit`, no
@@ -30,7 +30,16 @@
 #                  13 sets; the heavy-atom skeleton of 1923 of 1963 molecules equals the SMILES graph after the
 #                  conversion, 1 before it). After conversion the median over molecules of the per-molecule median
 #                  nearest-neighbour distance of each split must lie in `plausible_median_nn_angstrom`, else
-#                  processing stops naming the task.
+#                  processing stops naming the task. The QM9 release stores Angstrom (median nearest-neighbour
+#                  distance 1.42-1.43 over its three splits), so it needs no conversion.
+# qm9dft         Uni-Mol QM9 (DFT geometry from MoleculeNet): 3 regression targets in the LMDB order HOMO, LUMO, gap, in
+#                  Hartree and not standardised (equal to the homo / lumo / gap columns of raw_data/qm9.csv for every
+#                  record, via ori_index; HOMO about -0.24, LUMO about 0.01, gap about 0.25 Hartree). The 133,885 records are
+#                  a partition of the 133,885 CSV rows. Targets are standardised with train statistics inside the probe and
+#                  the fine-tune loop; errors are reported in Hartree, averaged over the three targets.
+#                  Every record stores 11 conformers; the first one is used. 374 molecules (train 149, valid 89,
+#                  test 136; cage molecules among them, which cannot be planar) have all z = 0 in the first conformer (cause not
+#                  investigated): they are flagged `first_conformer_flat` as everywhere else and kept.
 
 family: molnet
 modality: small_molecule
@@ -106,14 +115,15 @@ finetune_overrides:
   pcba: {epochs: 20}
 # Estimated seconds per fine-tune epoch (train + validation) of one job alone on a GPU; ds-run uses it only to start
 # the longest fine-tune jobs first. Source: optimizer steps per epoch (train molecules / 32) x 0.047 s (0.007 s
-# measured CPU graph building of 32 molecules + an assumed 0.04 s GPU step) + validation.
+# measured CPU graph building of 32 molecules + an assumed 0.04 s GPU step) + validation (QM9: 3,347 steps = 157 s,
+# plus about 9 s assumed for validation).
 finetune_seconds_per_epoch: {bbbp: 3, bace: 3, clintox: 3, tox21: 10, toxcast: 11, sider: 2, hiv: 52, pcba: 540,
-                             muv: 115, esol: 2, freesolv: 1, lipo: 6, qm7dft: 9, qm8dft: 27}
+                             muv: 115, esol: 2, freesolv: 1, lipo: 6, qm7dft: 9, qm8dft: 27, qm9dft: 166}
 
 # Counts are the entries of the LMDB files of this release; processing fails on any difference.
 # Classification: ROC-AUC (primary, Uni-Mol protocol) and PRC-AUC, mean over targets, per-target masking of missing
 # labels; targets with one class in a split are skipped and counted. Regression: RMSE and MAE averaged over targets;
-# the primary (early stopping) metric is the one Uni-Mol reports: RMSE for ESOL/FreeSolv/Lipophilicity, MAE for QM7/QM8.
+# the primary (early stopping) metric is the one Uni-Mol reports: RMSE for ESOL/FreeSolv/Lipophilicity, MAE for QM7/QM8/QM9.
 datasets:
   bbbp: {coordinate_unit: angstrom, task: mn_bbbp, kind: multilabel_masked, num_targets: 1, metrics: [roc_auc, prc_auc], primary_metric: roc_auc, expected_counts: {train: 1631, valid: 204, test: 204}}
   bace: {coordinate_unit: angstrom, task: mn_bace, kind: multilabel_masked, num_targets: 1, metrics: [roc_auc, prc_auc], primary_metric: roc_auc, expected_counts: {train: 1210, valid: 151, test: 152}}
@@ -129,3 +139,4 @@ datasets:
   lipo: {coordinate_unit: angstrom, task: mn_lipo, kind: multitarget_regression, num_targets: 1, metrics: [rmse, mae], primary_metric: rmse, expected_counts: {train: 3360, valid: 420, test: 420}}
   qm7dft: {processed_revision: v2, coordinate_unit: bohr, task: mn_qm7, kind: multitarget_regression, num_targets: 1, metrics: [rmse, mae], primary_metric: mae, expected_counts: {train: 5464, valid: 685, test: 681}}
   qm8dft: {coordinate_unit: angstrom, task: mn_qm8, kind: multitarget_regression, num_targets: 12, metrics: [rmse, mae], primary_metric: mae, expected_counts: {train: 17428, valid: 2179, test: 2179}}
+  qm9dft: {coordinate_unit: angstrom, task: mn_qm9, kind: multitarget_regression, num_targets: 3, target_names: [homo, lumo, gap], target_unit: hartree, metrics: [rmse, mae], primary_metric: mae, expected_counts: {train: 107108, valid: 13388, test: 13389}}

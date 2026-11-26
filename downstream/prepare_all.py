@@ -4,13 +4,13 @@
         [--workers N] [--threads N] [--plan]
 
 The tasks come from the registry ``downstream.tasks.TASKS`` (``all``), from a family name (the package of the task
-module: ``molnet`` = the 14 ``mn_*`` tasks, ``go`` = go_mf/go_bp/go_cc) or from task names; ``--exclude`` removes
+module: ``molnet`` = the 15 ``mn_*`` tasks, ``go`` = go_mf/go_bp/go_cc) or from task names; ``--exclude`` removes
 names or families again. A task registered like the existing ones (module ``downstream.tasks.<family>.*`` with a
 ``downstream.tasks.<family>.prepare`` CLI taking ``download`` / ``process``) is picked up without a change here.
 
 Plan. Every selected task is resolved to two steps that are shared where the inputs are the same:
 
-* ``download``: tasks whose archives are the same files run one download (the 14 MoleculeNet tasks, one archive;
+* ``download``: tasks whose archives are the same files run one download (the 15 MoleculeNet tasks, one archive;
   go_mf/go_bp/go_cc, one archive). All downloads run before any processing.
 * ``process``: tasks that write the same processed directory run one process (the three GO branches).
 

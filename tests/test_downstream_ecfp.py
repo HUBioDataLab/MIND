@@ -95,8 +95,8 @@ def test_an_unparsable_smiles_raises_with_its_id_instead_of_becoming_a_zero_row(
 
 
 def test_only_smiles_tasks_are_accepted_and_all_expands_to_moleculenet_plus_npass():
-    assert ecfp.expand_tasks("molnet") == list(MOLNET_TASKS) and len(MOLNET_TASKS) == 14
-    assert ecfp.expand_tasks("all") == list(SMILES_TASKS) and len(SMILES_TASKS) == 22
+    assert ecfp.expand_tasks("molnet") == list(MOLNET_TASKS) and len(MOLNET_TASKS) == 15
+    assert ecfp.expand_tasks("all") == list(SMILES_TASKS) and len(SMILES_TASKS) == 23
     assert ecfp.expand_tasks("mn_bbbp,mn_esol,mn_bbbp") == ["mn_bbbp", "mn_esol"]
     with pytest.raises(ValueError, match="MoleculeNet and NPASS tasks only"):
         ecfp.expand_tasks("mn_bbbp,ec")

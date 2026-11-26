@@ -1,8 +1,8 @@
 """MoleculeNet task family (``mn_*``): Uni-Mol LMDB reading, processing with QC, the processed-split loader.
 
-One task per MoleculeNet data set (QM9 excluded). Each task has its own ``data_root``
+One task per MoleculeNet data set. Each task has its own ``data_root``
 (``<source_root>/<task>``) with ``processed/<revision>/{train,valid,test}.pt``, ``qc_<split>.{json,tsv}`` and a
-``provenance.json``. The raw Uni-Mol LMDB files are read-only inputs shared by all 14 tasks.
+``provenance.json``. The raw Uni-Mol LMDB files are read-only inputs shared by all 15 tasks.
 
 Processing rules (``task.yaml``):
 
@@ -125,6 +125,9 @@ def load_task_config(path: Path = TASK_YAML, *, data_root: Optional[Path] = None
         raise ValueError(f"dataset {dataset}: kind must be one of {MOLNET_KINDS}")
     if int(entry["num_targets"]) < 1:
         raise ValueError(f"dataset {dataset}: num_targets must be positive")
+    if "target_names" in entry and len(entry["target_names"]) != int(entry["num_targets"]):
+        raise ValueError(f"dataset {dataset}: target_names {entry['target_names']} do not match num_targets "
+                         f"{entry['num_targets']}")
     if entry["coordinate_unit"] not in COORDINATE_UNIT_TO_ANGSTROM:
         raise ValueError(f"dataset {dataset}: coordinate_unit {entry['coordinate_unit']!r} is not one of "
                          f"{sorted(COORDINATE_UNIT_TO_ANGSTROM)}")
@@ -600,7 +603,7 @@ class MolnetProcessedSplit:
         if not self.embeddable[index]:
             raise ValueError(
                 f"no heavy atom after hydrogen removal: {self.ids[index]} cannot be turned into a graph; the "
-                "embedding step must handle such molecules explicitly (none occur in the 14 MoleculeNet data sets)")
+                "embedding step must handle such molecules explicitly (none occur in the 15 MoleculeNet data sets)")
         return cg.ligand_runtime_sample(self.ligand(index), self.ids[index], model_config, seed=seed)
 
     def iter_runtime(self, model_config, *, seed: int) -> Iterator:

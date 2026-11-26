@@ -5,7 +5,7 @@
     python -m downstream.tasks.molnet.prepare validate --task mn_esol [--data-root DIR] [--splits ...]
 
 ``download`` fetches the Uni-Mol archive (url, size, md5 and sha256 pinned under ``archive`` in task.yaml) into the
-SHARED ``<source_root>/raw`` (one copy for all 14 tasks; an archive already there is checked and never fetched again),
+SHARED ``<source_root>/raw`` (one copy for all 15 tasks; an archive already there is checked and never fetched again),
 checks size and both checksums, extracts it once and checks that every data set has its three LMDB files. Each run
 appends a ``download`` record to ``<source_root>/provenance.json`` (other keys are preserved). ``--task`` only selects
 the config; the download is the same for every ``mn_*`` task.

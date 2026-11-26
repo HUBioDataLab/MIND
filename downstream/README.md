@@ -12,7 +12,7 @@ for MIND encoders.
 | `ss_q3` / `ss_q8` | per-residue multi-class, 3 (helix / strand / coil) / 8 (DSSP) classes | TAPE / PEER release of the NetSurfP-2.0 data (S3 `secondary_structure.tar.gz`), train 8,678 / valid 2,170, test CB513 513 / TS115 115 / CASP12 21 chains, mapped to RCSB structures | per-residue accuracy (Q3 / Q8) on CB513, macro-F1, coverage |
 | `lba` | regression, pK | ATOM3D LBA (PDBbind 2019 refined, 4,463 complexes), 30 % split 3507/466/490, 60 % split 3563/448/452 | RMSE (lower) |
 | `rsr` | ranking regression, RMSD of 3D RNA models | ATOM3D RNA Structure Ranking (Zenodo 4961085, candidates split by time): FARFAR2-Puzzles models of 21 RNA-Puzzles, 12,479 / 4,000 / 4,000 models (train / val / test; 13 / 4 / 4 puzzles) | mean per-puzzle Spearman (higher) |
-| `mn_bbbp` ... `mn_qm8` (14 MoleculeNet tasks, QM9 excluded) | `multilabel_masked` (BBBP, BACE, ClinTox, Tox21, ToxCast, SIDER, HIV, PCBA, MUV) or `multitarget_regression` (ESOL, FreeSolv, Lipo, QM7, QM8) | Uni-Mol LMDB release, scaffold split as shipped; first conformer, hydrogens dropped, no cropping | ROC-AUC + PRC-AUC (classification); RMSE + MAE (regression; primary: RMSE for ESOL/FreeSolv/Lipo, MAE for QM7/QM8) |
+| `mn_bbbp` ... `mn_qm9` (15 MoleculeNet tasks) | `multilabel_masked` (BBBP, BACE, ClinTox, Tox21, ToxCast, SIDER, HIV, PCBA, MUV) or `multitarget_regression` (ESOL, FreeSolv, Lipo, QM7, QM8, QM9) | Uni-Mol LMDB release, scaffold split as shipped; first conformer, hydrogens dropped, no cropping | ROC-AUC + PRC-AUC (classification); RMSE + MAE (regression; primary: RMSE for ESOL/FreeSolv/Lipo, MAE for QM7/QM8/QM9; QM9 has three targets, HOMO, LUMO and gap, in Hartree) |
 | `npass_ptp1b`, `npass_ache`, `npass_cox2`, `npass_hivrt`, `npass_tyrosinase`, `npass_cyp3a4`, `npass_mrp4`, `npass_cox1` (8 NPASS tasks) | `multitarget_regression`, one target | NaFM data release (Figshare 10.6084/m9.figshare.28980254.v1, `regression_data.csv`, CC BY 4.0), 612 / 341 / 189 (paper: 190) / 186 / 186 / 178 / 177 / 140 molecules; random 80/10/10 split of the NaFM reference code, one per seed (0, 1, 2); RDKit ETKDGv3 + MMFF94 conformer, hydrogens dropped | RMSE (primary) + MAE |
 
 ## Quick use
@@ -101,7 +101,7 @@ finished seed). One process uses one GPU; there is no multi-GPU path. `make ds-f
 ### MoleculeNet (`mn_*`)
 
 `make ds-download TASK=mn_esol` fetches the Uni-Mol MoleculeNet archive (size and checksums pinned in
-`downstream/tasks/molnet/task.yaml`, verified after the download) and extracts it; all 14 tasks share one archive.
+`downstream/tasks/molnet/task.yaml`, verified after the download) and extracts it; all 15 tasks share one archive.
 `make ds-process TASK=mn_esol` (and `ds-validate`, a read-only dry run) reads the extracted Uni-Mol LMDB files. Output: `<source_root>/<task>/processed/<revision>/{train,valid,test}.pt` plus `qc_<split>.json/.tsv`
 and a `provenance.json`. Rules (`downstream/tasks/molnet/task.yaml`): first of the 11 conformers; hydrogens dropped;
 no atom-count cropping; molecules are never dropped for chemistry reasons but flagged and counted (flat conformers,
@@ -110,7 +110,7 @@ heavy atom is kept but cannot be embedded: loading its graph raises. Missing cla
 NaN with a mask. Coordinates are stored in Angstrom: every dataset declares the unit of its LMDB coordinates in
 `task.yaml` (`coordinate_unit`, no default; QM7 stores Bohr and is converted by 0.529177210903), and processing stops
 when the median nearest-neighbour distance of a split is outside `plausible_median_nn_angstrom` (1.0-2.0; the real
-sets give 1.37-1.46), naming the task. QM7 is processed revision `v2` (the other 13 stay `v1`); a QM7 `v1` file is
+sets give 1.37-1.46; QM9 stores Angstrom and gives 1.42-1.43), naming the task. QM7 is processed revision `v2` (the other 14 stay `v1`); a QM7 `v1` file is
 refused at load time. The ligand graph is the one of the LBA "separate" ligand path (`dataset_type="unimol"`, 5 A radius, 64
 neighbours). The probe trains a masked BCE head (classification) or a masked MSE head on train-standardized targets
 (regression), selects the epoch by the primary metric and also reports the QC-flagged subsets of the test set.
@@ -462,7 +462,7 @@ command. A prepare module declares its pinned archives and outputs in `download_
 arguments in `cli_args(...)` (`downstream/common/prepare_spec.py`); `disk_estimate_gib` in task.yaml feeds the disk
 estimate.
 
-* Plan: tasks that use the same archive share one `download` step (the 14 MoleculeNet tasks, the three GO
+* Plan: tasks that use the same archive share one `download` step (the 15 MoleculeNet tasks, the three GO
   branches), tasks that write the same processed directory share one `process` step; all downloads run before any
   processing. `make` prints the plan (steps, states, archive size in GiB, estimated disk need, free space) in the
   terminal first and stops on a problem; the run itself is detached and writes one log under `logs/<MonthYear>/`
@@ -490,7 +490,7 @@ A checkpoint path is first snapshotted as NAME (a NAME that already names anothe
 store or in the ledger, stops the run). Then one embedding job per task on the GPUs (at most PER_GPU per GPU; splits
 already embedded are skipped), then, after every embedding job has ended, the probes on CPU (SEEDS; seeds already
 done are skipped), `ledger add`, and a table of the primary metric per task and head plus the missing required
-cells. `all` is EC, GO, Fold, LBA (identity30 and identity60, joint), RSR, the 14 MoleculeNet and the 8 NPASS tasks (`TASKS=molnet`, `TASKS=npass`);
+cells. `all` is EC, GO, Fold, LBA (identity30 and identity60, joint), RSR, the 15 MoleculeNet and the 8 NPASS tasks (`TASKS=molnet`, `TASKS=npass`);
 Reaction only when named. A task outside the model's pretraining domains (protein needs `pdb`, RSR `rna`, MoleculeNet and NPASS `unimol`) is skipped
 and listed under `all`, refused when named. A failing job is reported with its log and the others continue; the
 run ends with the list of what is missing and exit code 1. `PLAN=1` prints what would run (and recorded embedding
@@ -533,7 +533,7 @@ lists this month's `ds_*.log` files with that line (no line: still running or ki
 
 ## ECFP4 fingerprint baselines (`make ds-ecfp`)
 
-`downstream/baselines/ecfp.py` and `ecfp_tuned.py`: two baselines for the 14 MoleculeNet and the 8 NPASS tasks on the same features, the
+`downstream/baselines/ecfp.py` and `ecfp_tuned.py`: two baselines for the 15 MoleculeNet and the 8 NPASS tasks on the same features, the
 Morgan fingerprint (radius 2 = ECFP4, 2048 bits, RDKit `rdFingerprintGenerator`) of the SMILES stored in the processed
 splits, and on the same split (Uni-Mol scaffold split; NPASS: the random split of each seed, probes and fits per seed tag). CPU only, no checkpoint.
 

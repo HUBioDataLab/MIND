@@ -218,8 +218,8 @@ def test_embedding_of_another_processed_revision_is_an_error_never_already_compl
 
 def test_real_task_configs_describe_every_unit_of_all():
     units, explicit = run_all.expand_tasks("all", ledger.load_catalog(), [0, 1, 2])
-    # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 14 MoleculeNet, 8 NPASS tasks x 3 seed splits
-    assert not explicit and len(units) == 10 + 14 + 8 * 3
+    # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits
+    assert not explicit and len(units) == 10 + 15 + 8 * 3
     assert [u.key for u in units if u.task == "lba"] == ["lba.identity30.joint", "lba.identity60.joint"]
     for unit in units:
         info = run_all.describe_task(unit)
@@ -239,7 +239,7 @@ def test_domain_mismatch_is_skipped_under_all_and_refused_when_named(world, caps
     _set_domains(world.outputs, "model_a", ["pdb"])
     assert world.main("--model", "model_a", "--tasks", "all", "--gpus", "2", "--plan") == 1  # no processed data
     out = capsys.readouterr().out
-    assert out.count("SKIPPED  mn_") == 14 and "modality=small_molecule and needs ['unimol']" in out
+    assert out.count("SKIPPED  mn_") == 15 and "modality=small_molecule and needs ['unimol']" in out
     assert "lba.identity30.joint: ligand atoms, but model_a saw no small-molecule domain" in out
     assert world.main("--model", "model_a", "--tasks", "ec,mn_esol", "--gpus", "2", "--plan") == 2
     assert "mn_esol: domain mismatch" in capsys.readouterr().err

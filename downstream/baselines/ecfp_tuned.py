@@ -14,7 +14,7 @@ one seed per tag and its spread is the split-to-split variance.
 
 * classification: ``LogisticRegression(solver="liblinear", max_iter=2000)`` per target on its labelled rows, grid
   ``C in (0.01, 0.1, 1.0)`` (``(0.05, 0.5)`` when the train split has 30,000 molecules or more); selected on the
-  validation mean ROC-AUC. A target with a single class in train raises (none of the 14 tasks has one).
+  validation mean ROC-AUC. A target with a single class in train raises (none of the 15 tasks has one).
 * regression: ``Ridge(alpha)`` per target on its labelled rows, targets in original units (no standardization), grid
   ``alpha in (0.1, 1, 10, 100, 1000)``; selected on the validation primary error (RMSE or MAE).
 * no feature scaling, no class weights, no subsampling of the train split.

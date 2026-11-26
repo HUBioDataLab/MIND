@@ -1,1 +1,1 @@
-"""MoleculeNet downstream family (14 data sets, QM9 excluded); see ``downstream.tasks.molnet.common``."""
+"""MoleculeNet downstream family (15 data sets); see ``downstream.tasks.molnet.common``."""

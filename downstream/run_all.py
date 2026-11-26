@@ -32,7 +32,7 @@ itself detaches and returns at once, so ds-run cannot wait for it; it refuses to
 
 ``--model <snapshot>.random_init`` is the same as ``--model <snapshot> --random-init``.
 
-``all`` = EC, GO-MF/BP/CC, Fold, LBA (the catalog's required split tags, joint representation), RSR and the 14
+``all`` = EC, GO-MF/BP/CC, Fold, LBA (the catalog's required split tags, joint representation), RSR and the 15
 MoleculeNet tasks. Reaction has no processed data and runs only when named. A task whose domain the
 model was not pretrained on (card ``domains``; protein needs ``pdb``, RSR ``rna``, MoleculeNet ``unimol``) is skipped and
 listed under ``all`` and refused when named explicitly.

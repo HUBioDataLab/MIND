@@ -149,7 +149,7 @@ Pretrained checkpoints are not published yet.
 
 [downstream/](downstream/README.md) evaluates a MIND checkpoint on frozen-encoder probes
 (linear and MLP heads), with a random-initialization control and ESM-2 / SaProt baselines.
-Tasks: EC, GO (MF, BP, CC), Fold, Reaction, LBA and 14 MoleculeNet tasks (QM9 excluded).
+Tasks: EC, GO (MF, BP, CC), Fold, Reaction, LBA and 15 MoleculeNet tasks.
 Two locations are set outside the code: `MIND_DATA_ROOT` for the downloaded and processed
 task data (default `<repo>/datasets`) and `MIND_RESULTS_ROOT` for the results ledger and reports
 (default `<repo>/results`). Set them, and the other machine-specific values (conda environment, model and Hugging

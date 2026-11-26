@@ -217,6 +217,7 @@ tasks:
       - {eval_split: test, subset: all, metric: mae, source: "Uni-Mol T2; MoleculeNet T3"}
       - {eval_split: test, subset: all, metric: rmse, source: "MoleculeNet T3"}
   mn_qm8: *mn_reg_mae
+  mn_qm9: *mn_reg_mae
   # NPASS (NaFM Table 2): RMSE is the paper's metric; MAE is an extra. The unit of activity_value is not documented.
   # split_replicates: the random split is redrawn per run seed (tag seed<k> = the split of seed k); the seeds of one
   # cell are the runs of the different tags, so reports group the tags into one setting.

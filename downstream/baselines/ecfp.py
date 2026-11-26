@@ -332,7 +332,7 @@ def summary_table(results: Path, tasks: Sequence[str], heads: Sequence[str], mod
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--tasks", default="all", help="'all' / 'molnet' (14 tasks) / 'npass' (8 tasks) or a comma list")
+    parser.add_argument("--tasks", default="all", help="'all' / 'molnet' (15 tasks) / 'npass' (8 tasks) or a comma list")
     parser.add_argument("--heads", default="linear,mlp")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--feature", default="bits", choices=VARIANTS, help="bit vector (default) or count vector")

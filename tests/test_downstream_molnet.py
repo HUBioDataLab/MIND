@@ -21,7 +21,7 @@ import yaml
 
 from core.pretraining_config import create_pretraining_config, load_config_yaml
 from data_loading.atom_position_vocab import RARE_ATOMIC_NUMBER
-from downstream import probe, report
+from downstream import ledger, probe, report
 from downstream.common import complex_graph as cg
 from downstream.common.metrics import multitarget_regression_errors, multitask_prc_auc, multitask_roc_auc
 from downstream.tasks import KINDS, TASKS, load_task
@@ -30,10 +30,10 @@ from downstream.tasks.molnet import common, prepare
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOLNET_TASKS = (
     "mn_bbbp", "mn_bace", "mn_clintox", "mn_tox21", "mn_toxcast", "mn_sider", "mn_hiv", "mn_pcba",
-    "mn_muv", "mn_esol", "mn_freesolv", "mn_lipo", "mn_qm7", "mn_qm8",
+    "mn_muv", "mn_esol", "mn_freesolv", "mn_lipo", "mn_qm7", "mn_qm8", "mn_qm9",
 )
 CLASSIFICATION = ("mn_bbbp", "mn_bace", "mn_clintox", "mn_tox21", "mn_toxcast", "mn_sider", "mn_hiv", "mn_pcba", "mn_muv")
-TARGETS = {"mn_clintox": 2, "mn_tox21": 12, "mn_toxcast": 617, "mn_sider": 27, "mn_pcba": 128, "mn_muv": 17, "mn_qm8": 12}
+TARGETS = {"mn_clintox": 2, "mn_tox21": 12, "mn_toxcast": 617, "mn_sider": 27, "mn_pcba": 128, "mn_muv": 17, "mn_qm8": 12, "mn_qm9": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +115,7 @@ def processed(config, split):
 # Registry and config
 # ---------------------------------------------------------------------------
 
-def test_registry_lists_the_14_molnet_tasks_and_keeps_the_old_ones_in_front():
+def test_registry_lists_the_15_molnet_tasks_and_keeps_the_old_ones_in_front():
     assert TASKS[:7] == ("ec", "lba", "go_mf", "go_bp", "go_cc", "fold", "reaction")
     assert TASKS[7:7 + len(MOLNET_TASKS)] == MOLNET_TASKS
     assert "multilabel_masked" in KINDS and "multitarget_regression" in KINDS
@@ -137,16 +137,37 @@ def test_every_molnet_task_loads_with_the_registry_surface_and_the_right_kind(na
         assert config["metrics"] == ["roc_auc", "prc_auc"] and config["primary_metric"] == "roc_auc"
     else:
         assert config["metrics"] == ["rmse", "mae"]
-        assert config["primary_metric"] == ("mae" if name in ("mn_qm7", "mn_qm8") else "rmse")
+        assert config["primary_metric"] == ("mae" if name in ("mn_qm7", "mn_qm8", "mn_qm9") else "rmse")
     assert sum(config["expected_counts"].values()) > 0
 
 
-def test_task_yaml_covers_exactly_the_registry_names_and_excludes_qm9():
+def test_task_yaml_covers_exactly_the_registry_names():
     values = yaml.safe_load(open(common.TASK_YAML))
     assert sorted(entry["task"] for entry in values["datasets"].values()) == sorted(MOLNET_TASKS)
-    assert not any("qm9" in key for key in values["datasets"])
     with pytest.raises(ValueError, match="unknown task"):
-        load_task("mn_qm9")
+        load_task("mn_qm10")
+
+
+def test_qm9_entry_pins_the_three_targets_the_counts_and_the_angstrom_unit():
+    config = load_task("mn_qm9").load_task_config()
+    assert config["dataset"] == "qm9dft" and config["kind"] == "multitarget_regression"
+    assert config["num_targets"] == 3 and config["target_names"] == ["homo", "lumo", "gap"]
+    assert config["target_unit"] == "hartree"
+    assert config["expected_counts"] == {"train": 107108, "valid": 13388, "test": 13389}
+    assert config["coordinate_unit"] == "angstrom" and config["coordinate_scale"] == 1.0
+    assert config["processed_revision"] == "v1" and config["primary_metric"] == "mae"
+    assert config["finetune_seconds_per_epoch"] > 0
+    catalog = ledger.load_catalog()
+    assert catalog["tasks"]["mn_qm9"] == catalog["tasks"]["mn_qm8"] and catalog["tasks"]["mn_qm9"]["primary"]["metric"] == "mae"
+
+
+def test_target_names_must_match_the_number_of_targets(tmp_path):
+    path = tmp_path / "task.yaml"
+    values = yaml.safe_load(open(common.TASK_YAML))
+    values["datasets"]["qm9dft"]["target_names"] = ["homo", "lumo"]
+    path.write_text(yaml.safe_dump(values))
+    with pytest.raises(ValueError, match="target_names .* do not match num_targets 3"):
+        common.load_task_config(path, dataset="qm9dft")
 
 
 @pytest.mark.parametrize("edit,message", [
@@ -164,7 +185,7 @@ def test_config_loader_rejects_bad_decisions(tmp_path, edit, message):
     with pytest.raises(ValueError, match=message):
         common.load_task_config(path, dataset="esol")
     with pytest.raises(ValueError, match="unknown MoleculeNet dataset"):
-        common.load_task_config(common.TASK_YAML, dataset="qm9dft")
+        common.load_task_config(common.TASK_YAML, dataset="qm10dft")
 
 
 # ---------------------------------------------------------------------------
