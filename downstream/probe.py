@@ -60,7 +60,7 @@ from downstream.common.metrics import (
 from downstream.common.registry import embeddings_path, new_results_dir, run_record, write_text_atomic
 from downstream.tasks import KINDS, TASKS, load_task
 from downstream.tasks.multiclass import split_roles
-from downstream.tasks.rnalig import handoff
+from downstream.tasks.rnalig import embedding_check
 from downstream.tasks.rnalig.baselines import HEAD_BASELINES, RATE_BASELINES, block_columns, rate_lookup_baseline
 from downstream.tasks.ss.dataset import coverage_text as task_coverage_text
 
@@ -498,17 +498,17 @@ def main(argv=None) -> int:
         pair_index = {}
         if kind == "pair_classification":
             # the files are found by name; before anything is fitted they are tied to the processed splits they claim
-            audit = handoff.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
+            audit = embedding_check.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
                                                 paths={name: data[name][3] for name in data}, records=provenance)
             pair_index = {axis: {name: np.load(data[name][3])[f"pair_{axis}_index"] for name in data}
                           for axis in ("rna", "ligand")}
-            handoff_audits[tag] = audit
+            embedding_check_audits[tag] = audit
         scale = target_scale(data[train_split][1]) if kind in SCALED_KINDS else None
         groups = ({name: task.group_labels(data[name][0]) for name in (val_split, *test_splits)}
                   if kind == "ranking_regression" else {})
         return data, provenance, mean, std, tensors, subsets, scale, groups, pair_index
 
-    handoff_audits: Dict[str, dict] = {}
+    embedding_check_audits: Dict[str, dict] = {}
     # One embedding set per split tag (a single one unless every seed has its own split), all read before any training.
     loaded = {tag: load_split_data(tag) for tag in dict.fromkeys(seed_tags.values())}
     for seed in seeds:
@@ -560,8 +560,8 @@ def main(argv=None) -> int:
         (out / "config.json").write_text(json.dumps({"args": vars(args) | {"data_root": str(args.data_root),
                                                      "outputs_root": str(args.outputs_root)},
                                                      "probe": settings, "embeddings": provenance, "run": run,
-                                                     **({"pair_handoff": handoff_audits[seed_tags[seed]]}
-                                                        if handoff_audits else {})},
+                                                     **({"pair_embedding_check": embedding_check_audits[seed_tags[seed]]}
+                                                        if embedding_check_audits else {})},
                                                     indent=1))
         write_text_atomic(out / "metrics.json", json.dumps(metrics, indent=1))  # last: marks the seed complete
         log_handle.close()

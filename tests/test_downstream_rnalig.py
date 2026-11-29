@@ -1077,7 +1077,7 @@ def test_a_release_that_writes_sequences_with_t_is_read_as_rna(tmp_path, capsys)
 
 
 # ---------------------------------------------------------------------------
-# Embed -> probe handoff: the files are found by name, so their content must prove where they come from
+# Embed -> probe checks: the files are found by name, so their content must prove where they come from
 # ---------------------------------------------------------------------------
 
 def _probe_args(processed, outputs, tag="rna", head="linear"):
@@ -1106,13 +1106,13 @@ def embedded(processed, tmp_path, monkeypatch):
     return processed, outputs
 
 
-def test_probe_accepts_the_matching_embeddings_and_records_the_handoff_audit(embedded):
+def test_probe_accepts_the_matching_embeddings_and_records_the_embedding_audit(embedded):
     from downstream import probe
 
     config, outputs = embedded
     assert probe.main(_probe_args(config, outputs)) == 0
     saved = json.loads((outputs / "downstream/rnalig_robin/snap/linear_probe.rna.mean_atoms/seed0/config.json").read_text())
-    assert saved["pair_handoff"]["split_tag"] == "rna" and sorted(saved["pair_handoff"]["splits"]) == ["test", "train", "valid"]
+    assert saved["pair_embedding_check"]["split_tag"] == "rna" and sorted(saved["pair_embedding_check"]["splits"]) == ["test", "train", "valid"]
 
 
 def test_probe_refuses_test_pairs_copied_into_the_train_file(embedded):
@@ -1174,34 +1174,34 @@ def _truncate(npz):
     np.savez(npz, **arrays)
 
 
-def test_handoff_disjointness_and_overlap_checks_are_enforced_before_fitting(processed):
-    from downstream.tasks.rnalig import handoff
+def test_embedding_check_disjointness_and_overlap_checks_are_enforced_before_fitting(processed):
+    from downstream.tasks.rnalig import embedding_check
 
     rna = {"train": np.array([0, 1]), "valid": np.array([2]), "test": np.array([3])}
     ligand = {"train": np.array([0, 1]), "valid": np.array([0]), "test": np.array([2])}
-    handoff.check_disjoint(processed, "rna", rna, ligand)
-    with pytest.raises(handoff.HandoffError, match="rna entities occur in both train and test"):
-        handoff.check_disjoint(processed, "rna", {**rna, "test": np.array([1])}, ligand)
-    with pytest.raises(handoff.HandoffError, match="ligand entities occur in both train and valid"):
-        handoff.check_disjoint(processed, "mol", rna, ligand)
-    with pytest.raises(handoff.HandoffError, match="pairs occur in both"):
-        handoff.check_disjoint(processed, "random", {"train": np.array([0]), "test": np.array([0])},
+    embedding_check.check_disjoint(processed, "rna", rna, ligand)
+    with pytest.raises(embedding_check.EmbeddingCheckError, match="rna entities occur in both train and test"):
+        embedding_check.check_disjoint(processed, "rna", {**rna, "test": np.array([1])}, ligand)
+    with pytest.raises(embedding_check.EmbeddingCheckError, match="ligand entities occur in both train and valid"):
+        embedding_check.check_disjoint(processed, "mol", rna, ligand)
+    with pytest.raises(embedding_check.EmbeddingCheckError, match="pairs occur in both"):
+        embedding_check.check_disjoint(processed, "random", {"train": np.array([0]), "test": np.array([0])},
                                {"train": np.array([5]), "test": np.array([5])})
 
 
 def test_runner_refuses_a_cached_pair_embedding_that_belongs_to_another_tag_or_data(embedded):
-    from downstream.tasks.rnalig import handoff
+    from downstream.tasks.rnalig import embedding_check
 
     config, outputs = embedded
     npz, sidecar = _embedding_files(outputs, "mol", "test")
     record = json.loads(sidecar.read_text())
     processed_file = common.processed_dir(config, "mol") / "test.pt"
     kwargs = dict(task="rnalig_robin", tag="mol", split="test", model_id="snap", processed_file=processed_file)
-    assert handoff.sidecar_problem(record, **kwargs) is None
-    assert "disagrees" in handoff.sidecar_problem({**record, "split_tag": "rna"}, **kwargs)
+    assert embedding_check.sidecar_problem(record, **kwargs) is None
+    assert "disagrees" in embedding_check.sidecar_problem({**record, "split_tag": "rna"}, **kwargs)
     other = common.processed_dir(config, "rna") / "test.pt"
-    assert "built from" in handoff.sidecar_problem(record, **{**kwargs, "processed_file": other})
-    assert "changed since" in handoff.sidecar_problem({**record, "processed_sha256": "1" * 64}, **kwargs)
+    assert "built from" in embedding_check.sidecar_problem(record, **{**kwargs, "processed_file": other})
+    assert "changed since" in embedding_check.sidecar_problem({**record, "processed_sha256": "1" * 64}, **kwargs)
 
 
 def test_ledger_refuses_results_whose_tag_protocol_and_embeddings_disagree(pair_results):

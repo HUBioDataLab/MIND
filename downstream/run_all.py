@@ -323,9 +323,9 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
                     stale.append(f"{npz.name} built from processed directory {built_from!r}")
                 elif info.get("kind") == "pair_classification":
                     # all four tags share the revision name: the sidecar must also be this tag's, this model's and this data's
-                    from downstream.tasks.rnalig import handoff  # torch stays out of the plan step for other tasks
+                    from downstream.tasks.rnalig import embedding_check  # torch stays out of the plan step for other tasks
 
-                    problem = handoff.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
+                    problem = embedding_check.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
                                                       model_id=model.model_id, processed_file=info["processed"][split])
                     if problem:
                         stale.append(f"{npz.name}: {problem}")
