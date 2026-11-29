@@ -525,5 +525,64 @@ def test_overlaps_with_a_test_split_are_recorded_not_refused(tmp_path):
         sequence = "ACDEFG"
         write_lmdb(directory / f"secondary_structure_{split}.lmdb", [tape_record(i, "ACDEFH" if (split == "casp12" and i == "3ab0-A") else sequence) for i in ids])
     overlaps = prepare.convert_archive(config)["split_overlaps"]
-    assert overlaps == {"train&cb513": [{"id": "0ab0-A", "identical_sequence": True}],
-                        "ts115&casp12": [{"id": "3ab0-A", "identical_sequence": False}]}
+    assert overlaps == {
+        "train&cb513": [{"chain": "0AB0-A", "ids": {"train": ["0ab0-A"], "cb513": ["0ab0-A"]},
+                         "identical_sequence_pairs": [["0ab0-A", "0ab0-A"]]}],
+        "ts115&casp12": [{"chain": "3AB0-A", "ids": {"ts115": ["3ab0-A"], "casp12": ["3ab0-A"]},
+                          "identical_sequence_pairs": []}]}
+
+
+def _write_release(root: Path, records_by_split: dict) -> dict:
+    """Records and split lists as ``download`` publishes them (no structures), for ``prepare.validate``."""
+    config = dataset.load_task_config(dataset.TASK_YAML, data_root=root)
+    config["expected_chain_counts"] = {split: len(records_by_split[split]) for split in SPLITS}
+    paths = dataset.task_paths(config)
+    paths["records"].mkdir(parents=True)
+    paths["splits"].mkdir(parents=True)
+    for split in SPLITS:
+        dataset.write_records(paths["records"] / f"{split}.jsonl.gz", records_by_split[split])
+        (paths["splits"] / f"{split}.txt").write_text("\n".join(r["id"] for r in records_by_split[split]) + "\n")
+    return config
+
+
+def _release(**overrides):
+    base = {split: [record(f"{k + 4}ab0-A", "ACDEFG", [0] * 6)] for k, split in enumerate(SPLITS)}
+    return {**base, **overrides}
+
+
+def test_validate_refuses_one_structure_chain_in_train_and_valid_under_another_id_spelling(tmp_path):
+    config = _write_release(tmp_path, _release(train=[record("1abc-A", "ACDEFG", [0] * 6)],
+                                               valid=[record("1ABC_A", "ACDEFG", [0] * 6)]))
+    with pytest.raises(ValueError, match=r"in both train and valid: \[\{'train': \['1abc-A'\], 'valid': \['1ABC_A'\]\}\]"):
+        prepare.validate(config)
+    # An id that does not parse is compared as an exact string.
+    config = _write_release(tmp_path / "unparsable", _release(train=[record("chainX", "ACDEFG", [0] * 6)],
+                                                              valid=[record("chainX", "ACDEFG", [0] * 6)]))
+    with pytest.raises(ValueError, match="in both train and valid"):
+        prepare.validate(config)
+    config = _write_release(tmp_path / "case", _release(train=[record("chainX", "ACDEFG", [0] * 6)],
+                                                        valid=[record("CHAINX", "ACDEFG", [0] * 6)]))
+    assert prepare.validate(config)["split_overlaps"] == {}
+
+
+def test_validate_compares_every_region_of_a_chain_shared_with_a_test_split(tmp_path):
+    regions = [record("1abc-A", "WWWWW", [0] * 5), record("1abc-A#2", "ACDEFG", [0] * 6)]
+    config = _write_release(tmp_path, _release(train=[record("1ABC_A", "ACDEFG", [0] * 6)], cb513=regions))
+    assert prepare.validate(config)["split_overlaps"] == {
+        "train&cb513": [{"chain": "1ABC-A", "ids": {"train": ["1ABC_A"], "cb513": ["1abc-A", "1abc-A#2"]},
+                         "identical_sequence_pairs": [["1ABC_A", "1abc-A#2"]]}]}
+
+
+def test_convert_archive_checks_split_overlaps_before_publishing_anything(tmp_path):
+    pytest.importorskip("lmdb")
+    config = dataset.load_task_config(dataset.TASK_YAML, data_root=tmp_path)
+    directory = dataset.task_paths(config)["raw"] / "secondary_structure"
+    directory.mkdir(parents=True)
+    config["expected_chain_counts"] = {split: 1 for split in SPLITS}
+    for k, split in enumerate(SPLITS):
+        chain = {"train": "1abc-A", "valid": "1ABC_A"}.get(split, f"{k + 4}ab0-A")
+        write_lmdb(directory / f"secondary_structure_{split}.lmdb", [tape_record(chain, "ACDEFG")])
+    with pytest.raises(ValueError, match="in both train and valid"):
+        prepare.convert_archive(config)
+    paths = dataset.task_paths(config)
+    assert not paths["records"].exists() and not paths["splits"].exists()

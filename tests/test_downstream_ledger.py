@@ -163,6 +163,18 @@ def test_random_init_control_shares_the_template_sha_without_conflict(tmp_path):
     assert kinds == {("model_a", "mind"), ("model_a.random_init", "mind_random_init")}
 
 
+def test_random_init_probe_whose_splits_have_different_initial_weights_is_an_error(tmp_path):
+    outputs = tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    out = write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.3), random_init=True)
+    config = json.loads((out / "config.json").read_text())
+    for split, weights in zip(("train", "valid", "test"), ("a", "a", "b")):
+        config["embeddings"][split]["init_fingerprint"] = weights
+    (out / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="different random-init weights"):
+        ledger.ingest(tmp_path / "results", outputs_root=outputs, command="test")
+
+
 # -- T5 / T6: malformed inputs fail loudly ----------------------------------------------------------------
 
 def test_missing_value_without_a_reason_is_an_error(tmp_path):

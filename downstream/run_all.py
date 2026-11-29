@@ -311,12 +311,13 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
             _plan_finetune(plan, unit, info, model, seeds=seeds_here, outputs_root=outputs_root)
         if not probe_heads:
             continue
-        missing, broken, stale = [], [], []
+        missing, broken, stale, init_weights = [], [], [], set()
         for split in info["splits"]:
             npz = registry.embeddings_path(unit.task, model.model_id, unit.prefix + split, root=outputs_root)
             if npz.with_suffix(".json").is_file() and npz.is_file():
-                # The embedding path carries no data revision: one built from another processed directory is not done.
                 record = json.loads(npz.with_suffix(".json").read_text())
+                init_weights.add(record.get("init_fingerprint"))
+                # The embedding path carries no data revision: one built from another processed directory is not done.
                 built_from = Path(record.get("processed") or "").parent.name
                 if built_from != info["processed"][split].parent.name:
                     stale.append(f"{npz.name} built from processed directory {built_from!r}")
@@ -340,6 +341,12 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
         elif stale:
             plan["failed"].append((f"embed {unit.key}", f"{stale}, but the task reads "
                                    f"{info['processed'][info['splits'][0]].parent.name!r}; use a new OUTPUTS_ROOT"))
+        elif len(init_weights) > 1:
+            plan["failed"].append((f"embed {unit.key}", "cached splits come from different random-init weights "
+                                   f"(init_fingerprint {sorted(map(str, init_weights))}); use a new OUTPUTS_ROOT"))
+        elif missing and init_weights == {None} and model.model_id.endswith(registry.RANDOM_INIT_SUFFIX):
+            plan["failed"].append((f"embed {unit.key}", "cached random-init splits record no init_fingerprint, so "
+                                   f"the missing {missing} cannot be checked against them; use a new OUTPUTS_ROOT"))
         elif no_data:
             plan["failed"].append((f"embed {unit.key}", f"no processed data: {no_data}; build it with "
                                   f"`make ds-prepare TASKS={unit.task}`"))

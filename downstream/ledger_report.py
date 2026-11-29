@@ -218,6 +218,15 @@ def _cell_order(spec: dict, rows: list) -> list:
 _LITERATURE_SPLIT_TAG = re.compile(r"^split_tag=([^;]+);")
 
 
+def _cell_notes(spec: dict) -> dict:
+    """Catalog ``note`` of each cell (e.g. a known overlap of the published splits), shown beside its score."""
+    notes = {}
+    for cell in list(spec["required"]) + ([spec["primary"]] if spec.get("primary") else []):
+        if cell.get("note"):
+            notes[(cell["eval_split"], cell["subset"], cell["metric"])] = cell["note"]
+    return notes
+
+
 def _literature_cell(state: dict, task: str, eval_split: str, subset: str, metric: str,
                      split_tag: Optional[str] = None) -> str:
     """Best literature value of a cell. A row whose ``split_note`` starts with ``split_tag=<tag>;`` belongs to that fixed
@@ -258,7 +267,8 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
     spec = ledger.task_spec(state["catalog"], task)
     lines = header_lines(state, f"Task table: {task}")
     lines += [f"Family: {spec['family']} | kind: {spec['kind']} | required protocols: {spec['required_protocols']}",
-              "Cell: mean ± std (n_seeds, n_samples). † missing provenance (footnote), ‡ note/caveat, NO-CODE: the "
+              "Cell: mean ± std (n_seeds, n_samples). † missing provenance (footnote), ‡ note/caveat, ¶ catalog note on "
+              "the data or protocol of the cell, NO-CODE: the "
               "paper asks for it but our code does not compute it. The literature column is a separate protocol "
               "(mostly full fine-tuning), in its own unit.", ""]
     out_rows = []
@@ -280,8 +290,11 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
         footnotes = [f"§ {m}: input is a fingerprint, not a pooled embedding ({_describe_feature(r)}); listed in this "
                      f"setting beside the encoder probes (the ledger keeps pooling {r['input_pooling']})"
                      for m, r in sorted(features.items())]
+        notes = _cell_notes(spec)
         for cell in _cell_order(spec, section["rows"]):
             info = ledger.metric_info(state["catalog"], task, cell[2])
+            if cell in notes:
+                footnotes.append(f"¶ {'/'.join(cell)}: {notes[cell]}")
             texts = []
             for model in models:
                 cell_rows = by_cell.get((cell, model))
@@ -312,6 +325,7 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                                  "n_seeds": stats["n_seeds"] if stats else 0,
                                  "expected_seeds": stats["expected"] if stats else None, "cell": text})
             label = "not in catalog" if not info["is_catalog_metric"] else info["direction"]
+            label += " ¶" if cell in notes else ""
             lines.append(f"| {cell[0]} | {cell[1]} | {cell[2]} | {label} | {info['unit'] or '-'} | "
                          + " | ".join(texts) + f" | {_literature_cell(state, task, *cell, split_tag=section['split_tag'])} |")
         lines.append("")
@@ -491,6 +505,7 @@ def summary_page(state: dict, models: list) -> str:
               "| task | primary metric | " + " | ".join(f"`{m}`" for m in models)
               + " | literature (best; separate protocol) |",
               "|" + "---|" * (3 + len(models))]
+    notes = []
     for task in tasks:
         spec = catalog["tasks"][task]
         primary = spec["primary"]
@@ -503,9 +518,14 @@ def summary_page(state: dict, models: list) -> str:
             cells = [f"{cell} [{context['label']}: {text}]" for cell, text in zip(cells, shown)]
         if spec.get("summary_context"):
             label += f"; context cells beside each value, all splits in tasks/{task}.md (baseline_* rows)"
+        if primary.get("note"):
+            label += " ¶"
+            notes.append(f"¶ {task} {primary['eval_split']}/{primary['subset']}/{primary['metric']}: {primary['note']}")
         lines.append(f"| {task} | {label} | " + " | ".join(cells) + " | "
                      + _literature_cell(state, task, primary["eval_split"], primary["subset"], primary["metric"],
                                         split_tag=_summary_split_tag(spec)) + " |")
+    if notes:
+        lines += [""] + notes
     baselines = catalog.get("fingerprint_baselines") or {}
     own = [(m, baselines[m]["protocol"]) for m in models if m in baselines and baselines[m].get("protocol")]
     if own:

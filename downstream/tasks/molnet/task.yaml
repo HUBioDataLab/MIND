@@ -101,7 +101,7 @@ finetune:
   patience: null
   max_atoms_per_batch: 15000
   max_samples_per_batch: 32         # molecules per optimizer step (Uni-Mol fine-tuning: 32 per process)
-  lr_encoder: 0.00001
+  lr_encoder: 0.0001
   lr_encoder_random_init: 0.0003
   lr_head: 0.001
   weight_decay: 0.0001

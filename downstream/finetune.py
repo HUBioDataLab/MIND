@@ -496,6 +496,7 @@ def run(args: argparse.Namespace) -> list:
             model = mind_encoder.load_mind_encoder(str(resolved.ckpt_path), device,
                                                    random_init=args.random_init, init_seed=seed,
                                                    domains=mind_encoder.geometry_domains(config.get("modality")))
+            init_weights = mind_encoder.init_fingerprint(model) if args.random_init else None
             mean, std = (residue_feature_statistics(model, splits[train_split], device, seed=eval_seed, settings=settings)
                          if per_residue else
                          feature_statistics(split_features(model, splits[train_split], device, seed=eval_seed,
@@ -547,7 +548,7 @@ def run(args: argparse.Namespace) -> list:
             (out / "config.json").write_text(json.dumps({
                 "args": {k: str(v) for k, v in vars(args).items()}, "finetune": settings,
                 "snapshot": resolved.model_id, "sha256": resolved.card["sha256"], "git": git_commit(),
-                "eval_seed": eval_seed, "run": record, "processed": processed,
+                "eval_seed": eval_seed, "run": record, "processed": processed, "init_fingerprint": init_weights,
             }, indent=1))
             write_text_atomic(out / "metrics.json", json.dumps(metrics, indent=1))  # last: marks the seed finished
             log(f"seed {seed}: {headline} (best epoch {best['epoch']}) -> {out}")

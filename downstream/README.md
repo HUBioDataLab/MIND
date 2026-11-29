@@ -276,6 +276,14 @@ downstream/<task>/<model_id>/<protocol>.<pooling>/seed<k>/{metrics.json,predicti
 control, or the ESM-2 / SaProt name. Literature EC numbers in the report are fine-tuned
 results under other protocols and are labelled as such.
 
+The untrained control is built from the snapshot's saved config with a fixed seed, so its path names no weights.
+Each of its embedding records holds `init_fingerprint`, the sha256 of the initial state dict
+(`downstream.common.encoder.init_fingerprint`). `embed` refuses to add a split next to records with another (or no)
+fingerprint, `run_all` reports such a cache as an error, and the probe and the ledger refuse splits that disagree.
+A fine-tune records the fingerprint of its starting weights in `config.json`. Saved configs that contain the
+graph readout layer 'P' keep the initial weights earlier code built for the same seed (see
+`Docs/architecture/MODEL_OVERVIEW.md`), so their existing complete caches remain valid.
+
 
 ## LBA (ATOM3D ligand binding affinity)
 
@@ -412,9 +420,16 @@ Id matching does not detect homologs. `make ds-leakage ...` (see the Makefile he
 `downstream/tasks/ss/` (`task.yaml`, `dataset.py`, `mapping.py`, `tape_lmdb.py`, `structures.py`, `prepare.py`); one data directory,
 one download and one processed directory serve both tasks.
 
-- Protocol (the TAPE / PEER one): train and valid from Klausen et al. (NetSurfP-2.0), 25 % identity filtered against the test sets;
-  tests CB513, TS115, CASP12; per-residue accuracy. Labels are the release's own: `ss8` index 0..7 is DSSP `GHIBESTL`, `ss3` is
-  helix {G,H,I} / strand {B,E} / coil {S,T,L}; the code checks `ss3 == collapse(ss8)` for every chain and never recomputes DSSP.
+- Protocol (the TAPE / PEER one): train and valid from Klausen et al. (NetSurfP-2.0), described there as 25 % identity filtered
+  against the test sets; tests CB513, TS115, CASP12; per-residue accuracy. The splits are used as published, and the published
+  splits are not fully disjoint: chain 1tii-C (53 residues, 36 of them evaluated here) is in train and in CB513 with an identical
+  sequence, and TS115 and CASP12 share four chains (5j4a-A, 5j4a-B, 5j5v-C, 5kkp-A). The CB513 scores (the primary cell of ss_q3
+  and ss_q8) therefore include one training chain; the ledger catalog prints this note beside them. `prepare.py` groups release
+  ids by the structure chain they name (`1abc-A`, `1ABC_A` and a CB513 region `1abc-A#2` are one chain; an id that does not parse
+  is compared as an exact string), records every overlap in `download` and `validate` with the sequence-identical region pairs,
+  and refuses any chain shared by train and valid before it writes the records.
+- Labels are the release's own: `ss8` index 0..7 is DSSP `GHIBESTL`, `ss3` is helix {G,H,I} / strand {B,E} / coil {S,T,L}; the
+  code checks `ss3 == collapse(ss8)` for every chain and never recomputes DSSP.
   The TAPE LMDB values are pickles of numpy arrays: `tape_lmdb.py` unpickles with an allow-list of four numpy globals.
 - Structure mapping (`mapping.py`): each chain id `<pdb>-<chain>` is fetched from RCSB (`files.rcsb.org/download/<ID>.cif.gz`,
   current coordinates, author chain id), its standard residues are aligned to the dataset sequence (global, end gaps free, `X` neutral)

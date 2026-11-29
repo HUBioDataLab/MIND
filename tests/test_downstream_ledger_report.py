@@ -243,3 +243,30 @@ def test_recomputed_row_stays_in_the_same_setting(tmp_path):
     assert len(sections) == 1
     assert {r["metric"] for r in sections[0]["rows"] if r["subset"] == "all" and r["eval_split"] == "test"} >= {
         "fmax", "macro_aupr"}
+
+
+def test_a_catalog_note_is_printed_beside_the_score(tmp_path):
+    state = ledger_report.load_state(_ingest(tmp_path, lambda outputs: write_probe(outputs, ec_metrics("model_a", 0, 0.5))))
+    primary = state["catalog"]["tasks"]["ec"]["primary"]
+    state["catalog"]["tasks"]["ec"]["primary"] = {**primary, "note": "the test split shares one chain with train"}
+    cell = "/".join((primary["eval_split"], primary["subset"], primary["metric"]))
+    summary = ledger_report.summary_page(state, ["model_a"])
+    assert re.search(r"\| ec \| [^|]* ¶ \|", summary)
+    assert f"¶ ec {cell}: the test split shares one chain with train" in summary
+    markdown, _ = ledger_report.task_report(state, "ec")
+    assert f"¶ {cell}: the test split shares one chain with train" in markdown
+
+
+def test_the_cb513_cells_disclose_the_chain_shared_with_train(tmp_path):
+    catalog = ledger.load_catalog()
+    for task in ("ss_q3", "ss_q8"):
+        primary = catalog["tasks"][task]["primary"]
+        assert primary["eval_split"] == "cb513" and "1tii-C" in primary["note"]
+    import yaml
+
+    values = yaml.safe_load(ledger.CATALOG_PATH.read_text())
+    values["tasks"]["ss_q3"]["primary"]["note"] = " "
+    path = tmp_path / "catalog.yaml"
+    path.write_text(yaml.safe_dump(values))
+    with pytest.raises(ValueError, match="note must be a non-empty string"):
+        ledger.load_catalog(path)

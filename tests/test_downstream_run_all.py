@@ -155,12 +155,12 @@ def _events(world):
     return [json.loads(line) for line in world.events.read_text().splitlines()] if world.events.exists() else []
 
 
-def _write_embedding(world, task, model_id, split, *, json_too=True, seconds=None, revision=REVISION):
+def _write_embedding(world, task, model_id, split, *, json_too=True, seconds=None, revision=REVISION, **extra):
     out = registry.embeddings_path(task, model_id, split, root=world.outputs)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(b"npz")
     if json_too:
-        record = {"processed": f"/data/{task}/processed/{revision}/{split}.pt"}
+        record = {"processed": f"/data/{task}/processed/{revision}/{split}.pt", **extra}
         out.with_suffix(".json").write_text(json.dumps(record if seconds is None else {**record, "seconds": seconds}))
 
 
@@ -214,6 +214,28 @@ def test_embedding_of_another_processed_revision_is_an_error_never_already_compl
     assert re.search(r"ERROR  embed ec: .*built from processed directory 'rev_v1'.*reads 'rev_v2'", out)
     assert "WILL SKIP  embed ec" not in out and "WILL RUN  embed ec" not in out
     assert "WILL SKIP  embed mn_bace: already complete" in out
+
+
+def test_random_init_splits_of_different_initial_weights_are_an_error(world, capsys):
+    world.processed("ec")
+    for split, weights in (("train", "a"), ("valid", "a"), ("test", "b")):
+        _write_embedding(world, "ec", "model_a.random_init", split, random_init=True, init_fingerprint=weights)
+    assert world.main("--model", "model_a", "--random-init", "--tasks", "ec", "--gpus", "2", "--plan") == 1
+    out = capsys.readouterr().out
+    assert re.search(r"ERROR  embed ec: cached splits come from different random-init weights", out)
+    assert "WILL SKIP  embed ec" not in out
+
+
+def test_random_init_splits_without_a_fingerprint_are_complete_but_cannot_be_extended(world, capsys):
+    world.processed("ec", "mn_bace")
+    for split in ("train", "valid", "test"):
+        _write_embedding(world, "ec", "model_a.random_init", split, random_init=True)
+    for split in ("train", "valid"):
+        _write_embedding(world, "mn_bace", "model_a.random_init", split, random_init=True)
+    assert world.main("--model", "model_a", "--random-init", "--tasks", "ec,mn_bace", "--gpus", "2", "--plan") == 1
+    out = capsys.readouterr().out
+    assert "WILL SKIP  embed ec: already complete" in out
+    assert re.search(r"ERROR  embed mn_bace: cached random-init splits record no init_fingerprint.*'test'", out)
 
 
 def test_real_task_configs_describe_every_unit_of_all():

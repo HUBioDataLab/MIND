@@ -142,7 +142,7 @@ finetune:
   max_atoms_per_batch: 15000
   max_samples_per_batch: null
   lr_encoder: 0.0001
-  lr_encoder_random_init: 0.0003
+  lr_encoder_random_init: 0.000003   # a random encoder emits near-identical features; 3e-4 collapsed to a constant prediction
   lr_head: 0.001
   weight_decay: 0.0001
   grad_clip_norm: 0.5                # global gradient norm, as in pretraining

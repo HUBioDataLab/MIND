@@ -158,7 +158,13 @@ def test_qm9_entry_pins_the_three_targets_the_counts_and_the_angstrom_unit():
     assert config["processed_revision"] == "v1" and config["primary_metric"] == "mae"
     assert config["finetune_seconds_per_epoch"] > 0
     catalog = ledger.load_catalog()
-    assert catalog["tasks"]["mn_qm9"] == catalog["tasks"]["mn_qm8"] and catalog["tasks"]["mn_qm9"]["primary"]["metric"] == "mae"
+    spec = catalog["tasks"]["mn_qm9"]
+    assert spec["primary"]["metric"] == "mae" and spec["target_unit"] == config["target_unit"]
+    # Ledger rows carry the unit of the targets, not the 'native' placeholder of the QM7/QM8 entry.
+    for metric in ("mae", "rmse"):
+        assert ledger.metric_info(catalog, "mn_qm9", metric)["unit"] == "hartree"
+    sources = {cell["metric"]: cell["source"] for cell in spec["required"]}
+    assert sources["mae"].startswith("Uni-Mol T2") and "MoleculeNet" not in sources["rmse"]
 
 
 def test_target_names_must_match_the_number_of_targets(tmp_path):

@@ -478,6 +478,10 @@ def main(argv=None) -> int:
         fingerprint = {"fingerprint" in record for record in provenance.values()}
         if len(fingerprint) != 1:
             parser.error("the embedding splits disagree on being a fingerprint")
+        init_weights = {record.get("init_fingerprint") for record in provenance.values()}
+        if len(init_weights) != 1:
+            parser.error(f"the embedding splits come from different random-init weights (init_fingerprint "
+                         f"{sorted(map(str, init_weights))})")
         if fingerprint.pop() != (args.feature_scaling == "none"):
             parser.error("fingerprint features need --feature-scaling none and encoder embeddings --feature-scaling "
                          "standardize (the ledger groups probes by their settings and cannot tell the two apart)")

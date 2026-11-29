@@ -48,8 +48,9 @@ conda environment given by `MIND_CONDA_ENV`; override `MIND_CONDA_ENV`,
 `multidomain_1m`, `multidomain_1m_coconut`, `fast_1m_coconut` and the two
 `unimol_hidden` files) and 4 single-domain `*_only` files (`protein_only`, `rna_only`,
 `unimol_only`, `coconut_only`). All of them share one model and task
-setup (7 layers, width 256, 16 heads, `pretraining_tasks` long-range distance,
-short-range distance and MLM, `use_bfloat16: true`) and differ in data and sampling.
+setup (6 layers M, S, M, S, M, S without the graph readout `P`, width 256, 16 heads,
+`pretraining_tasks` long-range distance, short-range distance and MLM,
+`use_bfloat16: true`) and differ in data and sampling.
 The attention backend is `flash_varlen`, the only one supported; it is the code
 default, so the YAMLs no longer set it. A YAML key that no config field or known
 reader accepts is refused at start-up (a typo is an error, not ignored), and the
