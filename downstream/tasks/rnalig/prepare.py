@@ -12,9 +12,14 @@ a ``MANIFEST.json`` (size and sha256 of every extracted file, read from the veri
 ``archive_members.tsv``; the staging directory becomes ``raw/extracted`` by one rename. Every other member is skipped
 without being extracted or loaded: the archive also holds pickles and checkpoints, and a pickle runs code when loaded. A
 link, a special file or a path leaving the destination stops the run. An existing ``extracted`` tree is checked against its
-manifest (rebuilt from the archive when only the manifest is missing) and must match it file by file. ``validate`` and
-``process`` verify the tree against the manifest before reading it. ``--recover`` removes the leftovers of an
-interrupted download or extraction. A record goes to ``<source_root>/provenance.json``. ``--task`` only selects the config.
+manifest (rebuilt from the archive when only the manifest is missing) and must match it file by file. The canonical
+digest of the manifest is pinned in task.yaml (``source_file.manifest_sha256``): ``download`` (reuse and rebuild),
+``validate`` and ``process`` all refuse a manifest that differs from it, so editing a file and its manifest entry together
+is detected. Fetch, extraction, recovery and the download provenance record run under one advisory lock
+(``raw/.release.lock``, ``flock``, dropped when the process ends); a second caller, ``--recover`` included, is refused while
+a live process holds it. ``--recover`` removes the leftovers of an interrupted download or extraction.
+``--rebuild-manifest`` replaces an invalid or half-written manifest of an existing tree, after the archive and every file
+of the tree verified against the pins. A record goes to ``<source_root>/provenance.json``. ``--task`` only selects the config.
 
 ``validate`` reads the extracted data without writing and checks every contract listed in ``release.py`` and
 ``structures.py`` (CSV schema and labels, pair sets of the four files, the disjoint entity axes of each split tag, fasta,
@@ -32,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -54,7 +60,7 @@ from data_loading.cache_to_pyg import element_to_atomic_number
 from downstream.common import rna_graph as rg
 from downstream.common.prepare_spec import Archive, DownloadSpec, disk_estimate
 from downstream.common.provenance import append_run, record_process_run
-from downstream.common.registry import git_commit, sha256_file
+from downstream.common.registry import git_commit, sha256_file, write_text_atomic
 from downstream.tasks.npass.common import generate_conformer
 from downstream.tasks.rnalig import common, release as rel, structures
 from downstream.tasks.rnalig.baselines import rate_lookup_baseline
@@ -189,7 +195,7 @@ def check_extraction(config: dict, tree: Path) -> dict:
 MANIFEST_FORMAT = "rnalig_extraction_v1"
 MANIFEST_NAME = "MANIFEST.json"
 MEMBERS_NAME = "archive_members.tsv"
-METADATA_FILES = (MANIFEST_NAME, MEMBERS_NAME)
+METADATA_FILES = (MANIFEST_NAME, MEMBERS_NAME, MANIFEST_NAME + ".partial")
 
 
 def build_manifest(spec: dict, configs: Sequence[dict], files: Dict[str, dict], archive_sha256: str) -> dict:
@@ -204,13 +210,23 @@ def build_manifest(spec: dict, configs: Sequence[dict], files: Dict[str, dict], 
             "files": {name: files[name] for name in sorted(files)}}
 
 
+def manifest_digest(manifest: dict) -> str:
+    """Canonical digest of a manifest (sorted keys, compact separators), the value task.yaml pins."""
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def read_manifest(root: Path) -> dict:
     path = Path(root) / MANIFEST_NAME
     if not path.is_file() or path.is_symlink():
         raise FileNotFoundError(f"{path} not found: this extraction is not bound to the pinned archive; run "
                                 "`make ds-download TASK=<rnalig task>` (it rebuilds the manifest from the archive)")
-    manifest = json.loads(path.read_text())
-    if manifest.get("format") != MANIFEST_FORMAT or not isinstance(manifest.get("files"), dict):
+    try:
+        manifest = json.loads(path.read_text())
+    except ValueError as exc:
+        raise ValueError(f"{path} is not valid JSON ({exc}); an interrupted write can leave this. Rebuild it from the "
+                         "verified archive with `download --rebuild-manifest`") from exc
+    if not isinstance(manifest, dict) or manifest.get("format") != MANIFEST_FORMAT or not isinstance(
+            manifest.get("files"), dict):
         raise ValueError(f"{path}: not a {MANIFEST_FORMAT} manifest")
     return manifest
 
@@ -218,7 +234,8 @@ def read_manifest(root: Path) -> dict:
 def verify_extracted(root: Path, manifest: dict, spec: dict) -> dict:
     """Check the extracted tree against ``manifest`` and the manifest against the pins of task.yaml; raises on any difference.
 
-    The manifest must name the pinned archive (bytes, md5 and, when pinned, sha256). The tree must hold exactly the manifest's
+    The manifest must name the pinned archive (bytes, md5 and, when pinned, sha256) and its canonical digest must equal
+    the ``manifest_sha256`` pinned in the release definition. The tree must hold exactly the manifest's
     files (plus the two metadata files), each a regular file that is not a link, inside ``root``, with the recorded size and
     sha256. Returns the number of files and their total bytes.
     """
@@ -228,6 +245,12 @@ def verify_extracted(root: Path, manifest: dict, spec: dict) -> dict:
             spec.get("sha256") is not None and archive.get("sha256") != spec["sha256"]):
         raise RuntimeError(f"{root}: the manifest describes another archive ({archive}) than the pinned one "
                            f"(bytes {spec['bytes']}, md5 {spec['md5']}, sha256 {spec.get('sha256')})")
+    pinned = spec.get("manifest_sha256")
+    if not pinned:
+        raise RuntimeError(f"{root}: the release definition pins no manifest_sha256, so the manifest cannot be trusted")
+    if manifest_digest(manifest) != pinned:
+        raise RuntimeError(f"{root}: the manifest digest {manifest_digest(manifest)} differs from the pinned {pinned}; it does "
+                           "not describe the pinned release (rebuild it with `download --rebuild-manifest` if the tree is intact)")
     resolved = root.resolve()
     present = {}
     for directory, folders, names in os.walk(root, followlinks=False):
@@ -306,51 +329,71 @@ def check_pins(path: Path, spec: dict, earlier_sha256: Optional[str]) -> dict:
     return found
 
 
-class DownloadLock:
-    """One downloader at a time: an exclusive lock file next to the archive (removed on exit)."""
+LOCK_NAME = ".release.lock"
 
-    def __init__(self, target: Path):
-        self.path = target.with_name(target.name + ".lock")
+
+class ReleaseLock:
+    """One process at a time may fetch, extract, recover or record the release: an exclusive ``flock`` on a lock file.
+
+    The kernel drops the lock when the process ends, so a killed holder never blocks a later run, and a live holder is
+    never displaced (recovery needs the lock too, so it cannot remove the staging of a running extraction).
+    """
+
+    def __init__(self, directory: Path):
+        self.path = Path(directory) / LOCK_NAME
+        self.handle = None
 
     def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "a+")
         try:
-            handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError as exc:
-            raise RuntimeError(f"{self.path} exists: another download is running, or one was killed; if none is "
-                               "running, rerun with --recover") from exc
-        os.write(handle, str(os.getpid()).encode())
-        os.close(handle)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.seek(0)
+            holder = handle.read().strip() or "unknown"
+            handle.close()
+            raise RuntimeError(f"{self.path} is locked by a running process (pid {holder}): another download, extraction or "
+                               "recovery is in progress; wait for it") from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self.handle = handle
         return self
 
     def __exit__(self, *exc):
-        self.path.unlink(missing_ok=True)
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+        self.handle = None
 
 
 def fetch_archive(spec: dict, target: Path, earlier_sha256: Optional[str]) -> dict:
-    """The pinned archive at ``target``: verified when present, else downloaded to ``<target>.partial`` under a lock,
-    verified there and only then published under its final name (a failed pin check leaves nothing behind)."""
+    """The pinned archive at ``target``: verified when present, else downloaded to ``<target>.partial``, verified there and
+    only then published under its final name (a failed pin check leaves nothing behind). The caller holds the release lock."""
     if target.exists():
         return {"downloaded": False, **check_pins(target, spec, earlier_sha256)}
-    with DownloadLock(target):
-        partial = target.with_name(target.name + ".partial")
-        if partial.exists():
-            raise RuntimeError(f"{partial} exists from an interrupted download; rerun with --recover to remove it")
-        try:
-            _download_to(spec["url"], partial)
-            found = check_pins(partial, spec, earlier_sha256)
-        except BaseException:
-            partial.unlink(missing_ok=True)
-            raise
-        os.replace(partial, target)
+    partial = target.with_name(target.name + ".partial")
+    if partial.exists():
+        raise RuntimeError(f"{partial} exists from an interrupted download; rerun with --recover to remove it")
+    try:
+        _download_to(spec["url"], partial)
+        found = check_pins(partial, spec, earlier_sha256)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    os.replace(partial, target)
     return {"downloaded": True, **found}
 
 
 def recover(config: dict) -> list:
-    """Remove the leftovers of an interrupted download or extraction (staging directory, partial archive, stale lock)."""
+    """Remove the leftovers of an interrupted download or extraction (staging directory, partial archive).
+
+    The caller holds the release lock, so no live process is using them.
+    """
     paths = common.task_paths(config)
     archive = paths["raw"] / config["source_file"]["name"]
     removed = []
-    for path in (archive.with_name(archive.name + ".partial"), archive.with_name(archive.name + ".lock")):
+    for path in (archive.with_name(archive.name + ".partial"),):
         if path.exists():
             path.unlink()
             removed.append(str(path))
@@ -378,22 +421,28 @@ def _dataset_configs(config: dict) -> List[dict]:
 
 
 def _write_generation(partial: Path, manifest: dict, audit: dict) -> None:
-    (partial / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1))
+    write_text_atomic(partial / MANIFEST_NAME, json.dumps(manifest, indent=1))
     with open(partial / MEMBERS_NAME, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
         writer.writerow(("member", "bytes", "action"))
         writer.writerows(audit["members"])
 
 
-def download(config: dict, *, recover_first: bool = False) -> dict:
+def download(config: dict, *, recover_first: bool = False, rebuild_manifest: bool = False) -> dict:
+    """``_download_locked`` under the release lock (a second caller is refused while the first one runs)."""
+    with ReleaseLock(common.task_paths(config)["raw"]):
+        return _download_locked(config, recover_first=recover_first, rebuild_manifest=rebuild_manifest)
+
+
+def _download_locked(config: dict, *, recover_first: bool, rebuild_manifest: bool) -> dict:
     """Fetch (unless present), verify and extract the allowlisted members; returns the fields of the provenance record.
 
     The extraction is staged in ``raw/extracted.partial`` with its manifest and member list and published by one rename
     to ``raw/extracted``: a visible ``extracted`` always carries the manifest that binds it to the pinned archive. An
-    existing tree is verified against that manifest (rebuilt from the archive when only the manifest is missing).
+    existing tree is verified against that manifest (rebuilt from the archive when it is missing, or on request when it
+    is invalid); the manifest must equal the digest pinned in task.yaml, and it is written by a temporary sibling and a rename.
     """
     spec, paths = config["source_file"], common.task_paths(config)
-    paths["raw"].mkdir(parents=True, exist_ok=True)
     removed = recover(config) if recover_first else []
     target = paths["raw"] / spec["name"]
     fetched = fetch_archive(spec, target, _previous_archive_sha256(paths["source_provenance"]))
@@ -410,18 +459,20 @@ def download(config: dict, *, recover_first: bool = False) -> dict:
         if len(present) != len(configs):
             raise RuntimeError(f"extracted trees exist for {present} but not for all of "
                                f"{sorted(c['dir'] for c in configs)}; extraction never overwrites: move them aside and rerun")
-        if (root / MANIFEST_NAME).exists():
+        if (root / MANIFEST_NAME).exists() and not rebuild_manifest:
             manifest, how = read_manifest(root), "kept existing trees (verified against the manifest)"
-        else:  # a tree without a manifest: rebuild it from the pinned archive and require the tree to match it
+        else:  # no (or an invalid) manifest: rebuild it from the pinned archive and require the tree to match it
             audit = extract_allowlisted(target, None, configs)
             manifest = build_manifest(spec, configs, audit["files"], fetched["sha256"])
             verify_extracted(root, manifest, {**spec, "sha256": fetched["sha256"]})
-            (root / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1))
+            write_text_atomic(root / MANIFEST_NAME, json.dumps(manifest, indent=1))
             how = "kept existing trees (manifest rebuilt from the archive; every file matches it)"
         record.update(extraction=how, verified=verify_extracted(root, manifest, {**spec, "sha256": fetched["sha256"]}),
                       checked={c["dir"]: check_extraction(c, root) for c in configs},
                       manifest_sha256=sha256_file(root / MANIFEST_NAME))
         return record
+    if rebuild_manifest:
+        raise RuntimeError(f"--rebuild-manifest needs the extracted trees under {root}; none exists (plain `download` extracts)")
     partial = paths["raw"] / "extracted.partial"
     if partial.exists():
         raise RuntimeError(f"{partial} exists from an interrupted extraction; inspect it, or rerun with --recover to remove it")
@@ -778,11 +829,14 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--recover", action="store_true",
                         help="download: first remove the leftovers of an interrupted download or extraction "
                              "(partial archive, lock file, staging directory)")
+    parser.add_argument("--rebuild-manifest", action="store_true",
+                        help="download: replace an invalid or half-written MANIFEST.json of an existing tree, after the "
+                             "archive and every file verified against the pins")
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be at least 1")
-    if args.recover and args.command != "download":
-        parser.error("--recover applies to `download` only")
+    if (args.recover or args.rebuild_manifest) and args.command != "download":
+        parser.error("--recover and --rebuild-manifest apply to `download` only")
     if args.task == ALL and (args.data_root is not None or args.command == "download"):
         parser.error("--task rnalig takes neither --data-root nor `download` (one shared download: use any rnalig_* task)")
     tasks = sorted(common.DATASET_OF_TASK) if args.task == ALL else [args.task]
@@ -792,11 +846,12 @@ def main(argv: Optional[list] = None) -> int:
         print(f"== {task}", flush=True)
         if args.command == "download":
             started = datetime.now(timezone.utc).isoformat()
-            result = download(config, recover_first=args.recover)
-            record = {"command": " ".join(sys.argv), "kind": "download", "started_utc": started,
-                      "finished_utc": datetime.now(timezone.utc).isoformat(), "config": str(args.config),
-                      "config_sha256": sha256_file(args.config), "git": git_commit(), **result}
-            append_run(common.task_paths(config)["source_provenance"], record)
+            with ReleaseLock(common.task_paths(config)["raw"]):    # the record is part of the serialised release step
+                result = _download_locked(config, recover_first=args.recover, rebuild_manifest=args.rebuild_manifest)
+                record = {"command": " ".join(sys.argv), "kind": "download", "started_utc": started,
+                          "finished_utc": datetime.now(timezone.utc).isoformat(), "config": str(args.config),
+                          "config_sha256": sha256_file(args.config), "git": git_commit(), **result}
+                append_run(common.task_paths(config)["source_provenance"], record)
             print(json.dumps({k: v for k, v in record.items() if k != "allowlist"}, indent=1))
             return 0
         if args.command == "validate":

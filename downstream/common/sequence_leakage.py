@@ -20,7 +20,10 @@ thresholds but does not maximise the score is not searched, so a hit that needs 
 missed. ``heuristic`` (``--mode heuristic``) first keeps only chains that share ``min_shared`` k-mers with the query
 (queries with fewer than ``full_scan_below`` k-mers are scanned against every chain); a related chain that shares fewer exact
 k-mers is never aligned, so its result is ``no_hit_detected`` with the parameters printed, not "unseen". No score threshold
-removes candidates in either mode. Exact equality and containment are tested against every chain in both modes.
+removes candidates in either mode. Exact equality and containment are tested against every chain in both modes and are
+treated globally as identity = coverage = 1 without running the aligner. The alignment reported for any other chain is the
+first score-optimal traceback only (it is read without enumerating the optimal alignments, whose number can be astronomical).
+Report keys of the levels are unambiguous decimal strings; levels that coincide as keys are refused.
 
 Identity = identical aligned positions / the longer aligned span; coverage = aligned query span / query length. Levels default
 to 1.00, 0.90, 0.80, 0.70 with ``min_coverage`` 0.9. A query counts as ``seen_train`` when any train chain hits, else
@@ -237,9 +240,10 @@ def _aligner():
 def best_local_alignment(aligner, query: str, reference: str) -> Optional[dict]:
     """Identity and query coverage of the best local alignment (None when nothing aligns)."""
     alignments = aligner.align(query, reference)
-    if not len(alignments):
+    first = next(iter(alignments), None)
+    if first is None:
         return None
-    blocks = np.asarray(alignments[0].aligned)
+    blocks = np.asarray(first.aligned)
     if blocks.size == 0:
         return None
     identical = sum(int(query[qs + i] == reference[rs + i]) for (qs, qe), (rs, re) in zip(blocks[0], blocks[1])
@@ -248,6 +252,12 @@ def best_local_alignment(aligner, query: str, reference: str) -> Optional[dict]:
     reference_span = int(blocks[1][-1][1] - blocks[1][0][0])
     return {"identity": identical / max(query_span, reference_span), "coverage": query_span / len(query),
             "score": float(alignments.score)}
+
+
+def level_key(level: float) -> str:
+    """Report key of an identity level: the shortest decimal text (at least two places) that parses back to the level."""
+    text = repr(float(level))
+    return text if len(text.split(".")[1]) >= 2 else f"{level:.2f}"
 
 
 def screen_query(query: str, reference: Reference, aligner, *, levels: Sequence[float], min_coverage: float,
@@ -281,7 +291,7 @@ def screen_query(query: str, reference: Reference, aligner, *, levels: Sequence[
     for level in levels:
         splits = sorted({reference.splits[p] for identity, coverage, p in good if identity >= level - 1e-12},
                         key=SPLITS.index)
-        by_level[f"{level:.2f}"] = splits
+        by_level[level_key(level)] = splits
     return {"prefilter": route, "candidates": int(len(positions)), "aligned": aligned, "exact_matches": len(exact),
             "contained_in": len(contained), "best_identity": None if best is None else round(best[0], 4),
             "best_coverage": None if best is None else round(best[1], 4),
@@ -308,6 +318,9 @@ def screen(queries: Mapping[str, str], reference: Reference, *, levels: Sequence
         raise SequenceLeakageError(f"mode must be one of {MODES}, got {mode!r}")
     if not 0 < min_coverage <= 1 or not levels or any(not 0 < level <= 1 for level in levels):
         raise SequenceLeakageError("levels and min_coverage must lie in (0, 1]")
+    keys = [level_key(level) for level in levels]
+    if len(set(keys)) != len(keys):
+        raise SequenceLeakageError(f"levels {list(levels)} repeat or collide as report keys {keys}")
     clean = {name: normalize_sequence(sequence, where=f"query {name!r}") for name, sequence in queries.items()}
     aligner = _aligner()
     rows = []
@@ -317,12 +330,12 @@ def screen(queries: Mapping[str, str], reference: Reference, *, levels: Sequence
         rows.append({"query": name, "length": len(sequence), **result})
     counts = {}
     for level in levels:
-        key = f"{level:.2f}"
+        key = level_key(level)
         counts[key] = dict(Counter(category(row["splits_by_level"][key]) for row in rows))
         for label in ("seen_train", "seen_val", "seen_test", UNSEEN):
             counts[key].setdefault(label, 0)
     summary = {"queries": len(rows), "reference_chains": len(reference), "reference_by_split": reference.counts_by_split(),
-               "mode": mode, "alignment": ALIGNMENT, "levels": [f"{level:.2f}" for level in levels],
+               "mode": mode, "alignment": ALIGNMENT, "levels": [level_key(level) for level in levels],
                "min_coverage": min_coverage,
                "screening_parameters": ({"kmer": reference.kmer, "min_shared": min_shared,
                                          "full_scan_below": full_scan_below} if mode == "heuristic"

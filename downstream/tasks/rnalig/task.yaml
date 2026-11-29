@@ -46,6 +46,8 @@ source_file:
   bytes: 1458700226
   md5: aa495f59b83378dbba8e23313dedaa80
   sha256: c8766285bbc2f6b0f30dd9e3d61e3ec5c5c09d873ea546a1589fdcec6b235230
+  # canonical digest of the extraction manifest (prepare.manifest_digest): every allowlisted member with its size and sha256
+  manifest_sha256: 7df67147e098ee34f269ecbbf8c95a4112a2249de6c0a01a32f8d6f824501a00
 
 archive_layout:
   prefix: data

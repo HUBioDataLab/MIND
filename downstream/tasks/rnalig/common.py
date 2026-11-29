@@ -42,7 +42,7 @@ REQUIRED_KEYS = (
     "finetune_seconds_per_epoch", "metrics", "primary_metric", "datasets", "disk_estimate_gib",
 )
 DATASET_KEYS = ("task", "dir", "rnas", "ligands", "pairs", "positives", "expected_counts", "expected_positives")
-SOURCE_KEYS = ("url", "name", "record", "bytes", "md5")
+SOURCE_KEYS = ("url", "name", "record", "bytes", "md5", "manifest_sha256")
 LAYOUT_KEYS = ("prefix", "fasta", "csv", "structure_dir", "structure_file", "log_file")
 PAIR_PAYLOAD_KEYS = ("schema", "kind", "task", "dataset", "split", "split_tag", "ids", "rna_index", "ligand_index",
                      "labels", "qc")
@@ -85,7 +85,7 @@ def load_task_config(path: Path = TASK_YAML, *, data_root: Optional[Path] = None
         raise ValueError(f"unknown RNA-ligand dataset {dataset!r}; choose from {sorted(config['datasets'])}")
     absent = [key for key in SOURCE_KEYS if not config["source_file"].get(key)]
     if absent:
-        raise ValueError(f"{path}: source_file lacks {absent} (url, size and md5 must be pinned)")
+        raise ValueError(f"{path}: source_file lacks {absent} (url, size, md5 and the manifest digest must be pinned)")
     absent = [key for key in LAYOUT_KEYS if not config["archive_layout"].get(key)]
     if absent:
         raise ValueError(f"{path}: archive_layout lacks {absent}")
@@ -370,6 +370,13 @@ class ProcessedPairs:
             raise ValueError(f"{self.path}: labels must be 0 or 1")
         if len(set(zip(rna.tolist(), ligand.tolist()))) != count:
             raise ValueError(f"{self.path}: a pair occurs twice")
+        if payload["split"] != self.path.stem:
+            raise ValueError(f"{self.path}: the file holds split {payload['split']!r}, its name says {self.path.stem!r}")
+        derived = [f"{self.entities.rna_ids[r]}|{l}" for r, l in zip(rna.tolist(), ligand.tolist())]
+        if list(payload["ids"]) != derived:
+            bad = next(i for i, (a, b) in enumerate(zip(payload["ids"], derived)) if a != b)
+            raise ValueError(f"{self.path}: pair id {payload['ids'][bad]!r} at row {bad} is not the one its entity indices "
+                             f"give ({derived[bad]!r})")
         self.payload = payload
         self.kind, self.task, self.dataset = payload["kind"], payload["task"], payload["dataset"]
         self.split, self.split_tag = payload["split"], payload["split_tag"]

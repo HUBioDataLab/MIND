@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -64,6 +65,8 @@ def test_config_pins_the_counts_of_both_data_sets():
     assert biosensor["pinned"] and biosensor["positives"] == 1533 and biosensor["expected_counts"]["both"]["test"] == 612
     assert sum(biosensor["expected_counts"]["mol"].values()) == 16999 and sum(biosensor["expected_positives"]["rna"].values()) == 1533
     assert robin["source_file"]["sha256"] and robin["source_file"]["sha256"] == biosensor["source_file"]["sha256"]
+    assert robin["source_file"]["manifest_sha256"] == biosensor["source_file"]["manifest_sha256"]
+    assert len(robin["source_file"]["manifest_sha256"]) == 64
 
 
 def test_config_refuses_inconsistent_pins(tmp_path):
@@ -209,6 +212,10 @@ def _download_config(tmp_path, monkeypatch):
     config["source_file"] = {**config["source_file"], "bytes": source.stat().st_size, "md5": digest, "sha256": None}
     monkeypatch.setattr(prepare, "_download_to", lambda url, path: path.write_bytes(source.read_bytes()))
     monkeypatch.setattr(prepare, "_dataset_configs", lambda cfg: [cfg])
+    sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    files = prepare.extract_allowlisted(source, None, [config])["files"]
+    pin = prepare.manifest_digest(prepare.build_manifest(config["source_file"], [config], files, sha256))
+    config["source_file"]["manifest_sha256"] = pin
     return config
 
 
@@ -243,25 +250,64 @@ def test_download_refuses_wrong_size_md5_and_changed_sha256_and_publishes_nothin
         with pytest.raises(RuntimeError, match=message):
             prepare.download(wrong)
         assert not (raw / "data.tar.gz").exists() and not (raw / "data.tar.gz.partial").exists()   # staged, never published
-        assert not (raw / "data.tar.gz.lock").exists() and not (raw / "extracted").exists()
+        assert not (raw / "extracted").exists()
 
 
-def test_download_refuses_a_concurrent_downloader_and_recover_clears_leftovers(tmp_path, monkeypatch):
+def test_download_refuses_a_concurrent_holder_even_with_recover_and_recover_clears_leftovers(tmp_path, monkeypatch):
     config = _download_config(tmp_path, monkeypatch)
     raw = common.task_paths(config)["raw"]
     raw.mkdir(parents=True)
-    (raw / "data.tar.gz.lock").write_text("1")
-    with pytest.raises(RuntimeError, match="another download is running"):
-        prepare.download(config)
-    (raw / "data.tar.gz.lock").unlink()
     (raw / "data.tar.gz.partial").write_bytes(b"half")
-    with pytest.raises(RuntimeError, match="interrupted download"):
-        prepare.download(config)
     (raw / "extracted.partial").mkdir()
-    (raw / "data.tar.gz.lock").write_text("1")
+    with prepare.ReleaseLock(raw):                                   # a live holder
+        for flags in ({}, {"recover_first": True}, {"rebuild_manifest": True}):
+            with pytest.raises(RuntimeError, match="locked by a running process"):
+                prepare.download(config, **flags)
+        assert (raw / "data.tar.gz.partial").exists() and (raw / "extracted.partial").is_dir()    # nothing removed
+    with pytest.raises(RuntimeError, match="interrupted download"):   # the lock was dropped on exit; leftovers need --recover
+        prepare.download(config)
     record = prepare.download(config, recover_first=True)
-    assert len(record["recovered"]) == 3 and record["extraction"] == "streamed"
-    assert not (raw / "extracted.partial").exists() and not (raw / "data.tar.gz.lock").exists()
+    assert len(record["recovered"]) == 2 and record["extraction"] == "streamed"
+    assert not (raw / "extracted.partial").exists() and not (raw / "data.tar.gz.partial").exists()
+
+
+def test_release_lock_is_dropped_when_its_process_ends(tmp_path):
+    import subprocess
+    import sys
+
+    lock = tmp_path / prepare.LOCK_NAME
+    code = ("import sys, time; from pathlib import Path; from downstream.tasks.rnalig import prepare; "
+            "lock = prepare.ReleaseLock(Path(sys.argv[1])); lock.__enter__(); print('held', flush=True); time.sleep(60)")
+    holder = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], stdout=subprocess.PIPE, text=True,
+                              cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO)})
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(RuntimeError, match=f"pid {holder.pid}"):
+            prepare.ReleaseLock(tmp_path).__enter__()
+    finally:
+        holder.kill()
+        holder.wait()
+    with prepare.ReleaseLock(tmp_path):                              # killed holder: no stale lock to clear
+        assert lock.is_file()
+
+
+def test_a_running_extraction_is_not_displaced_by_a_recovering_call(tmp_path, monkeypatch):
+    config = _download_config(tmp_path, monkeypatch)
+    paths = common.task_paths(config)
+    real, inner = prepare.check_extraction, []
+
+    def interleaved(cfg, tree):
+        if not inner:
+            try:
+                prepare.download(config, recover_first=True)       # another caller arrives while staging exists
+            except RuntimeError as exc:
+                inner.append(str(exc))
+        return real(cfg, tree)
+
+    monkeypatch.setattr(prepare, "check_extraction", interleaved)
+    record = prepare.download(config)
+    assert inner and "locked by a running process" in inner[0]
+    assert record["extraction"] == "streamed" and (paths["extracted"] / "MANIFEST.json").is_file()
 
 
 def test_an_interrupted_extraction_publishes_nothing_and_recovers(tmp_path, monkeypatch):
@@ -305,6 +351,7 @@ def _seal(config):
     archive_sha256 = config["source_file"]["sha256"]
     manifest = prepare.build_manifest(config["source_file"], [config], files, archive_sha256)
     (root / prepare.MANIFEST_NAME).write_text(json.dumps(manifest))
+    config["source_file"] = {**config["source_file"], "manifest_sha256": prepare.manifest_digest(manifest)}
     return manifest
 
 
@@ -392,6 +439,116 @@ def test_download_rebuilds_a_missing_manifest_from_the_archive_and_refuses_a_cha
     with pytest.raises(RuntimeError, match="content differs from the pinned archive"):
         prepare.download(config)
     assert not manifest.exists()                           # a tree that does not match is never sealed
+
+
+def _forge_same_length_csv_and_manifest(config):
+    """Change one pair CSV byte-for-byte in length and update only its manifest entry (the archive stays genuine)."""
+    root = common.task_paths(config)["extracted"]
+    csv_file = rel.csv_path(config, "random")
+    text = csv_file.read_bytes()
+    forged = text.replace(b",train", b",valid", 1)
+    assert forged != text and len(forged) == len(text)
+    csv_file.write_bytes(forged)
+    manifest = json.loads((root / prepare.MANIFEST_NAME).read_text())
+    name = csv_file.relative_to(root).as_posix()
+    digest = prepare.file_digests(csv_file)
+    manifest["files"][name] = {"bytes": digest["bytes"], "sha256": digest["sha256"]}
+    (root / prepare.MANIFEST_NAME).write_text(json.dumps(manifest))
+    return manifest
+
+
+def test_a_manifest_edited_together_with_a_file_is_refused_by_reuse_validate_and_process(tree):
+    config, extracted = tree
+    assert prepare.verify_release(config)
+    _forge_same_length_csv_and_manifest(config)
+    for action in (lambda: prepare.verify_release(config), lambda: prepare.validate(config),
+                   lambda: prepare.build_processed(config, config_path=CONFIG_PATH, dry_run=True)):
+        with pytest.raises(RuntimeError, match="differs from the pinned"):
+            action()
+
+
+def test_download_reuse_refuses_a_forged_manifest_and_an_unpinned_release(tmp_path, monkeypatch):
+    config = _download_config(tmp_path, monkeypatch)
+    paths = common.task_paths(config)
+    prepare.download(config)
+    root = paths["extracted"]
+    original = (root / prepare.MANIFEST_NAME).read_text()
+    manifest = json.loads(original)
+    name = next(iter(manifest["files"]))
+    manifest["files"][name]["sha256"] = "0" * 64
+    (root / prepare.MANIFEST_NAME).write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="differs from the pinned"):
+        prepare.download(config)
+    (root / prepare.MANIFEST_NAME).write_text(original)
+    assert prepare.download(config)["extraction"].startswith("kept existing trees (verified")
+    unpinned = {**config, "source_file": {k: v for k, v in config["source_file"].items() if k != "manifest_sha256"}}
+    with pytest.raises(RuntimeError, match="pins no manifest_sha256"):
+        prepare.verify_release(unpinned)
+    wrong = {**config, "source_file": {**config["source_file"], "manifest_sha256": "1" * 64}}
+    with pytest.raises(RuntimeError, match="differs from the pinned"):
+        prepare.download(wrong)
+    assert not (paths["raw"] / "extracted.partial").exists()
+
+
+def test_a_half_written_manifest_gets_a_clear_error_and_an_explicit_verified_recovery(tmp_path, monkeypatch):
+    config = _download_config(tmp_path, monkeypatch)
+    paths = common.task_paths(config)
+    prepare.download(config)
+    manifest = paths["extracted"] / prepare.MANIFEST_NAME
+    original = manifest.read_text()
+    manifest.write_text(original[: len(original) // 2])
+    for action in (lambda: prepare.verify_release(config), lambda: prepare.validate(config), lambda: prepare.download(config)):
+        with pytest.raises(ValueError, match="not valid JSON.*--rebuild-manifest"):
+            action()
+    csv_file = paths["extracted"] / "Robin/Robin_mol.csv"
+    text = csv_file.read_bytes()
+    csv_file.write_bytes(text.replace(b",train", b",valid", 1))             # tree no longer matches the archive
+    with pytest.raises(RuntimeError, match="content differs from the pinned archive"):
+        prepare.download(config, rebuild_manifest=True)
+    assert manifest.read_text() == original[: len(original) // 2]           # nothing was replaced
+    csv_file.write_bytes(text)
+    record = prepare.download(config, rebuild_manifest=True)
+    assert "manifest rebuilt from the archive" in record["extraction"] and manifest.read_text() == original
+    assert prepare.verify_release(config)["files"] == record["verified"]["files"]
+
+
+def test_rebuild_manifest_needs_an_existing_tree(tmp_path, monkeypatch):
+    config = _download_config(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match="needs the extracted trees"):
+        prepare.download(config, rebuild_manifest=True)
+
+
+def test_the_manifest_is_published_by_a_temporary_sibling_and_a_rename(tmp_path, monkeypatch):
+    config = _download_config(tmp_path, monkeypatch)
+    paths = common.task_paths(config)
+    prepare.download(config)
+    manifest = paths["extracted"] / prepare.MANIFEST_NAME
+    original = manifest.read_text()
+    manifest.unlink()
+    monkeypatch.setattr(os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("killed before the rename")))
+    with pytest.raises(OSError, match="killed"):
+        prepare.download(config)
+    assert not manifest.exists()                                           # never a half-written final file
+    monkeypatch.undo()
+    monkeypatch.setattr(prepare, "_download_to", lambda url, path: None)
+    monkeypatch.setattr(prepare, "_dataset_configs", lambda cfg: [cfg])
+    assert "manifest rebuilt" in prepare.download(config)["extraction"] and manifest.read_text() == original
+    assert (paths["extracted"] / (prepare.MANIFEST_NAME + ".partial")).exists() is False
+
+
+def test_provenance_appends_from_concurrent_processes_are_all_kept(tmp_path):
+    import subprocess
+    import sys
+
+    path = tmp_path / "provenance.json"
+    code = ("import sys; from pathlib import Path; from downstream.common.provenance import append_run; "
+            "[append_run(Path(sys.argv[1]), {'kind': 'x', 'writer': sys.argv[2], 'n': n}) for n in range(15)]")
+    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    writers = [subprocess.Popen([sys.executable, "-c", code, str(path), str(k)], cwd=REPO, env=env) for k in range(4)]
+    assert [w.wait() for w in writers] == [0, 0, 0, 0]
+    runs = json.loads(path.read_text())["runs"]
+    assert len(runs) == 60 and {(r["writer"], r["n"]) for r in runs} == {(str(k), n) for k in range(4) for n in range(15)}
+    assert not list(tmp_path.glob("*.partial"))
 
 
 def test_download_spec_lists_one_shared_archive_and_both_trees():
@@ -840,8 +997,10 @@ def write_pair_embeddings(config, outputs, monkeypatch, model_id="snap"):
     import hashlib as _hashlib
 
     from downstream.common.registry import embeddings_path
+    from ledger_helpers import SHA_A, card
 
     embed = _stub_entity_embeddings(monkeypatch)
+    card(outputs, model_id, SHA_A)
     for tag in config["split_tags"]:
         for split in config["splits"]:
             source = common.processed_dir(config, tag) / f"{split}.pt"
@@ -852,8 +1011,9 @@ def write_pair_embeddings(config, outputs, monkeypatch, model_id="snap"):
             np.savez(out, chains=np.array(pairs.chains), labels=pairs.labels, emb_mean_atoms=arrays["mean_atoms"], **extra)
             out.with_suffix(".json").write_text(json.dumps({
                 "task": config["task"], "split": split, "split_tag": tag, "model_id": model_id, "snapshot": model_id,
-                "sha256": "0" * 64, "random_init": False, "processed": str(source),
+                "sha256": SHA_A, "random_init": False, "processed": str(source), "poolings": ["mean_atoms"], "chains": len(pairs),
                 "processed_sha256": _hashlib.sha256(source.read_bytes()).hexdigest(), "git": "test",
+                "embedding_sha256": _hashlib.sha256(out.read_bytes()).hexdigest(),
                 "entities_sha256": dict(pairs.schema["entities_sha256"])}))
 
 
@@ -889,10 +1049,32 @@ def test_probe_trains_pair_heads_and_stores_the_prior_baselines(processed, tmp_p
                     "--outputs-root", str(outputs)])
 
 
+def test_pair_ranking_uses_logits_so_saturated_probabilities_do_not_tie(tmp_path):
+    from downstream import probe
+    from downstream.common.metrics import evaluate_pair_classification
+
+    head = torch.nn.Linear(1, 1, bias=False)
+    head.weight.data.fill_(1.0)
+    features = torch.tensor([[20.0], [40.0]])
+    labels = np.array([0.0, 1.0])
+    scores = probe.predict(head, features, kind="pair_classification")
+    assert scores.dtype == np.float64 and scores.tolist() == [20.0, 40.0]
+    assert evaluate_pair_classification(labels, scores)["roc_auc"] == 1.0
+    saturated = torch.sigmoid(head(features)).detach().squeeze(-1).numpy()          # the former float32 convention
+    assert saturated[0] == saturated[1] and evaluate_pair_classification(labels, saturated)["roc_auc"] == 0.5
+    assert probe.validation_score("pair_classification", labels.reshape(-1, 1), scores.reshape(-1, 1)) == 1.0
+    path = tmp_path / "predictions.npz"
+    probe.save_predictions(path, "pair_classification", test_chains={"test": ["a", "b"]}, test_labels={"test": labels},
+                           test_scores={"test": scores}, val_scores=scores)
+    saved = np.load(path)
+    assert saved["test_logits"].tolist() == [20.0, 40.0] and saved["valid_logits"].tolist() == [20.0, 40.0]
+    assert saved["test_scores"].dtype == np.float32 and saved["test_scores"][0] == saved["test_scores"][1] == 1.0
+
+
 def test_probe_pair_scores_loss_and_validation_rule():
     from downstream import probe
 
-    assert np.allclose(probe.output_scores(torch.zeros(3, 1), kind="pair_classification"), 0.5)
+    assert np.allclose(probe.output_scores(torch.zeros(3, 1), kind="pair_classification"), 0.0)   # logits, not probabilities
     assert probe.output_scores(torch.zeros(3, 1), kind="pair_classification").shape == (3,)
     assert isinstance(probe.build_loss("pair_classification", {}), torch.nn.BCEWithLogitsLoss)
     with pytest.raises(ValueError, match="bce loss only"):
@@ -955,14 +1137,8 @@ def test_run_all_expands_tag_units_and_refuses_pair_finetuning(monkeypatch):
 def pair_results(processed, tmp_path, monkeypatch):
     """Probe results of the synthetic snapshot for all four tags (mlp head, seeds 0 and 1) and the ledger of them."""
     from downstream import ledger, probe
-    from ledger_helpers import SHA_A, card
-
     outputs = tmp_path / "outputs"
-    card(outputs, "snap", SHA_A)
     write_pair_embeddings(processed, outputs, monkeypatch)
-    for path in outputs.glob("downstream/*/snap/embeddings/*.json"):
-        record = json.loads(path.read_text())
-        path.write_text(json.dumps({**record, "sha256": SHA_A}))
     for tag in processed["split_tags"]:
         probe.main(["--task", "rnalig_robin", "--model-id", "snap", "--head", "mlp", "--split-tag", tag, "--seeds", "0", "1",
                     "--outputs-root", str(outputs), "--data-root", str(processed["data_root"])])
@@ -1092,11 +1268,20 @@ def _embedding_files(outputs, tag, split):
     return npz, npz.with_suffix(".json")
 
 
-def _rewrite_npz(npz, **changes):
+def _reseal(npz):
+    """Record the digest of the current bytes of ``npz`` in its sidecar (content checks are then tested on their own)."""
+    import hashlib
+
+    _rewrite_json(npz.with_suffix(".json"), embedding_sha256=hashlib.sha256(npz.read_bytes()).hexdigest())
+
+
+def _rewrite_npz(npz, *, seal=True, **changes):
     with np.load(npz) as data:
         arrays = {key: data[key] for key in data}
     arrays.update(changes)
     np.savez(npz, **arrays)
+    if seal:
+        _reseal(npz)
 
 
 @pytest.fixture()
@@ -1167,11 +1352,147 @@ def _drop_json(path, key):
     path.write_text(json.dumps(record))
 
 
-def _truncate(npz):
+def _truncate(npz, *, seal=True):
     with np.load(npz) as data:
         arrays = {key: (data[key][:-1] if data[key].ndim and data[key].shape[0] == len(data["chains"]) else data[key])
                   for key in data}
     np.savez(npz, **arrays)
+    if seal:
+        _reseal(npz)
+
+
+@pytest.mark.parametrize("name,edit,message", [
+    ("features reversed, digest not updated",
+     lambda r: _rewrite_npz(r[0], seal=False, emb_mean_atoms=np.load(r[0])["emb_mean_atoms"][::-1].copy()), "differs from the digest"),
+    ("truncated file, digest not updated", lambda r: _truncate(r[0], seal=False), "differs from the digest"),
+    ("no digest recorded", lambda r: _drop_json(r[1], "embedding_sha256"), "no digest was recorded"),
+    ("non-finite features",
+     lambda r: _rewrite_npz(r[0], emb_mean_atoms=np.full_like(np.load(r[0])["emb_mean_atoms"], np.nan)), "non-finite"),
+    ("feature vector instead of a matrix",
+     lambda r: _rewrite_npz(r[0], emb_mean_atoms=np.load(r[0])["emb_mean_atoms"][:, 0].copy()), "float matrix"),
+    ("integer features",
+     lambda r: _rewrite_npz(r[0], emb_mean_atoms=np.load(r[0])["emb_mean_atoms"].astype(np.int64)), "float matrix"),
+    ("pooling not named by the sidecar", lambda r: _rewrite_json(r[1], poolings=["max_atoms"]), "poolings"),
+])
+def test_probe_validates_the_feature_bytes_it_consumes(embedded, name, edit, message):
+    from downstream import probe
+
+    config, outputs = embedded
+    edit(_embedding_files(outputs, "rna", "train"))
+    with pytest.raises(ValueError, match=message):
+        probe.main(_probe_args(config, outputs))
+    assert not list((outputs / "downstream/rnalig_robin/snap").glob("linear_probe*"))
+
+
+def test_probe_reads_the_features_from_the_verified_bytes(embedded, monkeypatch):
+    """The arrays fitted are the ones read once and digested; the file is not opened a second time for features."""
+    from downstream import probe
+
+    config, outputs = embedded
+    opened = []
+    real = np.load
+
+    def counting(path, *args, **kwargs):
+        opened.append(str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(probe.np, "load", counting)
+    assert probe.main(_probe_args(config, outputs)) == 0
+    assert not [p for p in opened if p.endswith(".npz")]
+
+
+def _sidecar_edit(outputs, **changes):
+    for split in ("train", "valid", "test"):
+        _rewrite_json(_embedding_files(outputs, "rna", split)[1], **changes)
+
+
+@pytest.mark.parametrize("changes,message", [
+    ({"sha256": "c" * 64}, "checkpoint sha256"),
+    ({"snapshot": "other"}, "snapshot 'other'"),
+    ({"random_init": True, "init_fingerprint": "f" * 8}, "random_init"),
+    ({"init_fingerprint": "f" * 8}, "random-initialization fields"),
+])
+def test_probe_binds_the_sidecar_checkpoint_to_the_requested_snapshot(embedded, changes, message):
+    from downstream import probe
+
+    config, outputs = embedded
+    _sidecar_edit(outputs, **changes)
+    with pytest.raises(ValueError, match=message):
+        probe.main(_probe_args(config, outputs))
+    assert not list((outputs / "downstream/rnalig_robin/snap").glob("linear_probe*"))
+
+
+def test_probe_refuses_a_pair_embedding_whose_snapshot_card_is_missing(embedded):
+    from downstream import probe
+
+    config, outputs = embedded
+    (outputs / "models/snap/card.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        probe.main(_probe_args(config, outputs))
+
+
+def test_model_identity_reads_snapshot_and_random_init_seed():
+    from downstream.tasks.rnalig import embedding_check as ec
+
+    assert ec.model_identity("snap") == ("snap", False, 0)
+    assert ec.model_identity("snap.random_init") == ("snap", True, 0)
+    assert ec.model_identity("snap.random_init_s7") == ("snap", True, 7)
+    with pytest.raises(ec.EmbeddingCheckError, match="random-init seed"):
+        ec.model_identity("snap.random_initx")
+    record = {"snapshot": "snap", "sha256": "a" * 64, "random_init": True, "init_seed": 7, "init_fingerprint": "f"}
+    assert ec.checkpoint_problem(record, model_id="snap.random_init_s7", sha256="a" * 64) is None
+    assert "seed" in ec.checkpoint_problem({**record, "init_seed": 8}, model_id="snap.random_init_s7", sha256="a" * 64)
+    assert "fingerprint" in ec.checkpoint_problem({k: v for k, v in record.items() if k != "init_fingerprint"},
+                                                  model_id="snap.random_init_s7", sha256="a" * 64)
+
+
+def test_embed_records_the_feature_digest_and_the_probe_accepts_the_published_set(processed, tmp_path, monkeypatch):
+    """``downstream.embed`` on a pair task (stubbed encoder, CUDA check bypassed) writes digest, poolings and checkpoint hash."""
+    import hashlib
+
+    from downstream import embed, probe
+    from ledger_helpers import card
+
+    outputs = tmp_path / "outputs"
+    (outputs / "models" / "snap").mkdir(parents=True)
+    (outputs / "models" / "snap" / "model.ckpt").write_bytes(b"synthetic checkpoint")
+    sha = hashlib.sha256(b"synthetic checkpoint").hexdigest()
+    card(outputs, "snap", sha)
+    _stub_entity_embeddings(monkeypatch)
+    monkeypatch.setattr(embed.mind_encoder, "load_mind_encoder", lambda *args, **kwargs: object())
+    monkeypatch.setattr(embed, "enable_deterministic_algorithms", lambda: None)
+    assert embed.main(["--task", "rnalig_robin", "--model", "snap", "--split-tag", "rna", "--device", "cuda:0",
+                       "--outputs-root", str(outputs), "--data-root", str(processed["data_root"])]) == 0
+    for split in ("train", "valid", "test"):
+        npz, sidecar = _embedding_files(outputs, "rna", split)
+        record = json.loads(sidecar.read_text())
+        assert record["embedding_sha256"] == hashlib.sha256(npz.read_bytes()).hexdigest()
+        assert record["sha256"] == sha and record["snapshot"] == "snap" and record["poolings"]
+    assert probe.main(_probe_args(processed, outputs)) == 0
+
+
+def _planner_state(config, outputs, model_sha="a" * 64):
+    from downstream import run_all
+    from downstream.run_all import ModelPlan, Unit
+
+    unit = Unit("rnalig_robin", "rna", tagged=True)
+    splits = ["train", "valid", "test"]
+    info = {"modality": "rna_small_molecule", "kind": "pair_classification", "splits": splits, "replicated": False,
+            "pooling": "mean_atoms", "processed": {s: common.processed_dir(config, "rna") / f"{s}.pt" for s in splits}}
+    model = ModelPlan("snap", "snap", model_sha, ["rna", "unimol"], "snapshot exists")
+    return run_all.plan_units([unit], True, model, heads=["linear"], seeds=[0], outputs_root=outputs,
+                              describe=lambda u: info)
+
+
+def test_planner_counts_an_embedding_as_done_only_for_the_requested_checkpoint_and_the_recorded_bytes(embedded):
+    config, outputs = embedded
+    plan = _planner_state(config, outputs)
+    assert len(plan["embed_done"]) == 1 and not plan["failed"]
+    bad = _planner_state(config, outputs, model_sha="b" * 64)
+    assert not bad["embed_done"] and "checkpoint sha256" in bad["failed"][0][1]
+    _truncate(_embedding_files(outputs, "rna", "train")[0], seal=False)
+    truncated = _planner_state(config, outputs)
+    assert not truncated["embed_done"] and "differs from the digest" in truncated["failed"][0][1]
 
 
 def test_embedding_check_disjointness_and_overlap_checks_are_enforced_before_fitting(processed):
@@ -1225,6 +1546,89 @@ def test_ledger_refuses_results_whose_tag_protocol_and_embeddings_disagree(pair_
     config_path.write_text(config_text)
     rows, _ = ledger.flatten_run(metrics_path, catalog, outputs)
     assert rows
+
+
+def _flatten_with(pair_results, edit):
+    """``flatten_run`` of the mlp/rna seed 0 result after ``edit(config)`` on its config.json."""
+    from downstream import ledger
+
+    _, outputs = pair_results
+    metrics_path = outputs / "downstream/rnalig_robin/snap/mlp_probe.rna.mean_atoms/seed0/metrics.json"
+    config_path = metrics_path.with_name("config.json")
+    original = config_path.read_text()
+    config = json.loads(original)
+    edit(config)
+    config_path.write_text(json.dumps(config))
+    try:
+        return ledger.flatten_run(metrics_path, ledger.load_catalog(), outputs)
+    finally:
+        config_path.write_text(original)
+
+
+def _copy_test_record_into_train(config):
+    config["embeddings"]["train"] = dict(config["embeddings"]["test"])
+    config["pair_embedding_check"]["splits"]["train"] = dict(config["pair_embedding_check"]["splits"]["test"])
+
+
+def test_ledger_accepts_the_audited_pair_result_and_refuses_one_without_its_record(pair_results):
+    rows, _ = _flatten_with(pair_results, lambda config: None)
+    assert rows and not any("pair_embedding_digest" in row["missing_provenance"] for row in rows)
+    with pytest.raises(ValueError, match="has none"):
+        _flatten_with(pair_results, lambda config: config.pop("pair_embedding_check"))
+
+
+@pytest.mark.parametrize("name,edit,message", [
+    ("train record copied from test, audit kept", _copy_test_record_into_train, "built from|for split"),
+    ("train record copied from test, audit removed",
+     lambda c: (_copy_test_record_into_train(c), c.pop("pair_embedding_check")), "has none"),
+    ("train record claims the test split",
+     lambda c: c["embeddings"]["train"].update(split="test"), "for split 'test'"),
+    ("processed basename of another split",
+     lambda c: c["embeddings"]["train"].update(processed=c["embeddings"]["train"]["processed"].replace("train.pt", "test.pt")),
+     "built from 'test.pt'"),
+    ("a split missing from both records",
+     lambda c: (c["embeddings"].pop("valid"), c["pair_embedding_check"]["splits"].pop("valid")), "exactly"),
+    ("an extra split", lambda c: c["embeddings"].update(extra=dict(c["embeddings"]["test"])), "exactly"),
+    ("audit of another tag", lambda c: c["pair_embedding_check"].update(split_tag="mol"), "not for this result"),
+    ("audit of another checkpoint", lambda c: c["pair_embedding_check"].update(checkpoint_sha256="d" * 64), "checkpoint sha256"),
+    ("processed hash differs from the audit",
+     lambda c: c["embeddings"]["test"].update(processed_sha256="e" * 64), "processed file hash"),
+    ("feature digest differs from the audit",
+     lambda c: c["embeddings"]["test"].update(embedding_sha256="e" * 64), "feature digest"),
+    ("audit names another processed file",
+     lambda c: c["pair_embedding_check"]["splits"]["test"].update(processed_file="train.pt"), "audit names processed file"),
+    ("two splits share one embedding file",
+     lambda c: (c["embeddings"]["train"].update(embedding_sha256=c["embeddings"]["test"]["embedding_sha256"]),
+                c["pair_embedding_check"]["splits"]["train"].update(embedding_sha256=c["embeddings"]["test"]["embedding_sha256"])),
+     "share one embedding_sha256"),
+])
+def test_ledger_refuses_pair_results_whose_records_disagree_with_the_audit(pair_results, name, edit, message):
+    with pytest.raises(ValueError, match=message):
+        _flatten_with(pair_results, edit)
+
+
+def test_ledger_lists_a_pair_audit_without_feature_digests_as_missing_provenance(pair_results):
+    def legacy(config):
+        for entry in config["pair_embedding_check"]["splits"].values():
+            entry.pop("embedding_sha256"), entry.pop("processed_file")
+
+    rows, _ = _flatten_with(pair_results, legacy)
+    assert rows and all("pair_embedding_digest" in row["missing_provenance"] for row in rows)
+
+
+def test_processed_split_must_name_its_own_split_and_derive_its_ids_from_the_entity_tables(processed):
+    path = common.processed_dir(processed, "random") / "valid.pt"
+    payload = torch.load(path, weights_only=False)
+    torch.save({**payload, "split": "test"}, path)
+    with pytest.raises(ValueError, match="holds split 'test'"):
+        common.ProcessedPairs(path)
+    forged = list(payload["ids"])
+    forged[0] = "FORGED|0"
+    torch.save({**payload, "ids": forged}, path)
+    with pytest.raises(ValueError, match="pair id 'FORGED\\|0' at row 0"):
+        common.ProcessedPairs(path)
+    torch.save(payload, path)
+    assert len(common.ProcessedPairs(path)) == len(payload["ids"])
 
 
 # ---------------------------------------------------------------------------
@@ -1283,6 +1687,26 @@ def test_global_runs_skip_unsupported_pair_finetuning_instead_of_failing(tmp_pat
         text = run_all.plan_text(model, plan, outputs_root=tmp_path, results_root=None, gpus=["0"], per_gpu=1, probe_jobs=1,
                                  heads=heads, seeds=[0])
         assert "Skipped (unsupported mode):" in text and "SKIPPED  rnalig_robin.random" in text
+
+
+def test_summary_shows_no_finetune_row_for_units_skipped_as_unsupported(pair_results):
+    from downstream import run_all
+    from downstream.run_all import ModelPlan, Unit
+
+    root, outputs = pair_results
+    config = common.load_task_config(dataset="robin")
+    unit = Unit("rnalig_robin", "rna", tagged=True)
+    info = {"modality": "rna_small_molecule", "kind": "pair_classification", "splits": ["train"], "replicated": False,
+            "pooling": "mean_atoms", "processed": {"train": outputs / "absent.pt"}}
+    model = ModelPlan("snap", "snap", "a" * 64, ["rna", "unimol"], "snapshot exists")
+    heads = ["mlp", "finetune"]
+    plan = run_all.plan_units([unit], False, model, heads=heads, seeds=[0, 1], outputs_root=outputs, describe=lambda u: info)
+    assert plan["mode_skips"] and plan["units"] == [unit]
+    text, _ = run_all.summary(root, model, plan, heads, [])
+    table = [line for line in text.splitlines() if line.startswith("| rnalig_robin")]
+    assert any("mlp_probe.rna" in line for line in table)
+    assert not [line for line in table if "finetune" in line.split("|")[2]]
+    assert any("SKIPPED: unsupported mode" in line for line in table)
 
 
 def test_a_named_pair_task_with_finetune_is_an_explicit_error(tmp_path):
