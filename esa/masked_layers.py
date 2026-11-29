@@ -686,6 +686,11 @@ class ESA(nn.Module):
         require_flash_varlen(xformers_or_torch_attn)
 
         assert len(layer_types) == len(dim_hidden) and len(layer_types) == len(num_heads)
+        unknown_layers = sorted(set(layer_types) - {"M", "S", "P"})
+        if unknown_layers:
+            raise ValueError(f"unknown ESA layer type(s) {unknown_layers}; expected 'M', 'S' or 'P'")
+        if "P" in layer_types and "M" in layer_types[layer_types.index("P"):]:
+            raise ValueError(f"layer_types {list(layer_types)}: an 'M' layer after 'P' would not be built")
 
         self.dim_hidden = dim_hidden
         self.num_heads = num_heads
@@ -865,10 +870,11 @@ class ESA(nn.Module):
                 layer_tracker += 1
 
         self.encoder = nn.Sequential(*self.encoder)
+        # The graph readout (PMA decoder plus ``decoder_linear``) exists only when
+        # layer_types contains 'P'. Without it ``forward`` returns no graph embedding.
         if pma_encountered:
             self.decoder = nn.Sequential(*self.decoder)
-
-        self.decoder_linear = nn.Linear(dim_hidden[-1], dim_output, bias=True)
+            self.decoder_linear = nn.Linear(dim_hidden[-1], dim_output, bias=True)
 
         if has_pma and dim_hidden[0] != dim_pma:
             self.out_proj = nn.Linear(dim_hidden[0], dim_pma)
@@ -914,6 +920,11 @@ class ESA(nn.Module):
         return dense
 
     def forward(self, X, edge_index, batch_mapping, num_max_items, pos=None):
+        """Return ``(graph_embeddings, node_embeddings)``.
+
+        ``node_embeddings`` are the encoder (M/S) node states. ``graph_embeddings`` is the
+        pooled PMA readout when layer_types contains 'P', otherwise ``None``.
+        """
 
         packed = X.dim() == 2
         if packed:
@@ -1004,10 +1015,6 @@ class ESA(nn.Module):
                 out, _, _, _, _ = self.decoder((enc, edge_index, batch_mapping, num_max_items, adj_mask))
             out = out.mean(dim=1)
             graph_embeddings = F.mish(self.decoder_linear(out))
-            # Return both: graph-level embeddings (for downstream) and node-level embeddings (for pretraining)
             return graph_embeddings, node_embeddings_before_pma
-        else:
-            out = enc
-            graph_embeddings = F.mish(self.decoder_linear(out))
-            # No PMA, so out is already node-level
-            return graph_embeddings, out
+        # No graph readout: the node states are the only output.
+        return None, node_embeddings_before_pma

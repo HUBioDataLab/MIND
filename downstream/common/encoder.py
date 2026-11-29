@@ -1,7 +1,8 @@
 """Load a MIND checkpoint as a frozen (or random-init) encoder and pool node states.
 
-Only the pre-PMA node states of ``PretrainingESAModel.forward`` are used; the
-graph embedding comes from the PMA decoder, which no pretraining loss trains.
+Only the node states of ``PretrainingESAModel.forward`` are used. Its graph
+embedding is ``None`` for models without a terminal 'P' layer; checkpoints that
+have one carry a PMA graph readout that no pretraining loss trains.
 
 Encoder input contract (``core.virtual_slot_graph.build_geometry_neutral_graph_view``):
 ``batch.original_types`` holds the pre-mask ids and ``batch.mlm_mask`` the

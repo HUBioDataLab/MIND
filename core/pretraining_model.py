@@ -115,6 +115,93 @@ def _migrate_legacy_invariant_sab_state_dict(state_dict, expected_keys):
     return migrated, len(legacy_keys)
 
 
+# Graph readout of a terminal 'P' layer (PMA decoder and its output projection).
+_GRAPH_READOUT_PREFIXES = ("esa_backbone.decoder.", "esa_backbone.decoder_linear.")
+# Heads built only when their task is enabled (core.pretraining_tasks.PretrainingTasks).
+_OPTIONAL_HEAD_PREFIXES = ("pretraining_tasks.coordinate_denoising_head.",)
+
+
+def _drop_unbuilt_module_keys(state_dict, expected_keys):
+    """Drop checkpoint tensors of optional modules the model does not build.
+
+    A model whose layer_types has no 'P' builds no graph readout, and the
+    coordinate-denoising head is built only when its task is enabled. No pretraining
+    loss reads the graph readout and a disabled task's head receives no gradient, so
+    their tensors are dropped. Any other key difference raises.
+
+    Returns the filtered state dict and the dropped keys in checkpoint order.
+    """
+    expected_keys = set(expected_keys)
+    unbuilt_prefixes = tuple(
+        prefix
+        for prefix in _GRAPH_READOUT_PREFIXES + _OPTIONAL_HEAD_PREFIXES
+        if not any(key.startswith(prefix) for key in expected_keys)
+    )
+    dropped = [
+        key for key in state_dict
+        if key not in expected_keys and key.startswith(unbuilt_prefixes)
+    ]
+    unexpected = [
+        key for key in state_dict
+        if key not in expected_keys and not key.startswith(unbuilt_prefixes)
+    ]
+    missing = sorted(expected_keys - set(state_dict))
+    if unexpected or missing:
+        raise RuntimeError(
+            "checkpoint does not match the model architecture: "
+            f"{len(unexpected)} unexpected key(s) {unexpected[:8]}, "
+            f"{len(missing)} missing key(s) {missing[:8]}"
+        )
+    if not dropped:
+        return state_dict, dropped
+    dropped_set = set(dropped)
+    filtered = state_dict.__class__(
+        (key, value) for key, value in state_dict.items() if key not in dropped_set
+    )
+    metadata = getattr(state_dict, "_metadata", None)
+    if metadata is not None:
+        filtered._metadata = metadata
+    return filtered, dropped
+
+
+def _drop_optimizer_entries(optimizer_states, checkpoint_param_names, dropped):
+    """Remove dropped parameters from saved optimizer states and renumber the rest.
+
+    ``checkpoint_param_names`` lists the checkpoint's parameters in the order the
+    optimizer saw them (``model.parameters()`` order, i.e. state-dict order without
+    buffers). A dropped parameter must have no optimizer state: dropping trained
+    optimizer state would change a resumed run, so that case raises.
+    """
+    dropped = set(dropped)
+    remapped_states = []
+    for opt_state in optimizer_states:
+        param_ids = [pid for group in opt_state["param_groups"] for pid in group["params"]]
+        if len(param_ids) != len(checkpoint_param_names):
+            raise RuntimeError(
+                f"optimizer state covers {len(param_ids)} parameters but the checkpoint "
+                f"state dict has {len(checkpoint_param_names)}"
+            )
+        name_of = dict(zip(param_ids, checkpoint_param_names))
+        trained = sorted(
+            name_of[pid] for pid in param_ids if name_of[pid] in dropped and pid in opt_state["state"]
+        )
+        if trained:
+            raise RuntimeError(
+                f"checkpoint has optimizer state for {len(trained)} parameter(s) of unbuilt "
+                f"modules {trained[:8]}; refusing to drop trained state"
+            )
+        new_id = {}
+        for pid in param_ids:
+            if name_of[pid] not in dropped:
+                new_id[pid] = len(new_id)
+        groups = []
+        for group in opt_state["param_groups"]:
+            groups.append({**group, "params": [new_id[pid] for pid in group["params"] if pid in new_id]})
+        state = {new_id[pid]: value for pid, value in opt_state["state"].items() if pid in new_id}
+        remapped_states.append({**opt_state, "param_groups": groups, "state": state})
+    return remapped_states
+
+
 class PretrainingESAModel(pl.LightningModule):
     """
     Universal pretraining ESA model for all molecular systems.
@@ -255,6 +342,27 @@ class PretrainingESAModel(pl.LightningModule):
                 f"{migrated_count} legacy invariant SAB checkpoint keys "
                 "to the direct invariant layout."
             )
+        model_keys = self.state_dict().keys()
+        filtered, dropped = _drop_unbuilt_module_keys(state_dict, model_keys)
+        if not dropped:
+            return
+        if "optimizer_states" in checkpoint:
+            buffers = set(model_keys) - {name for name, _ in self.named_parameters()}
+            checkpoint_params = [key for key in state_dict if key not in buffers]
+            checkpoint["optimizer_states"] = _drop_optimizer_entries(
+                checkpoint["optimizer_states"], checkpoint_params, dropped
+            )
+        dropped_numel = sum(int(state_dict[key].numel()) for key in dropped)
+        modules = sorted(
+            prefix.rstrip(".")
+            for prefix in _GRAPH_READOUT_PREFIXES + _OPTIONAL_HEAD_PREFIXES
+            if any(key.startswith(prefix) for key in dropped)
+        )
+        checkpoint["state_dict"] = filtered
+        print(
+            f"Dropped {len(dropped)} checkpoint tensors ({dropped_numel:,} values) of modules "
+            f"this model does not build: {modules}"
+        )
 
     def _inject_latent_slot_readouts(
         self,
@@ -455,8 +563,10 @@ class PretrainingESAModel(pl.LightningModule):
         Forward pass for pretraining.
 
         Returns:
-            (graph_embeddings, node_embeddings): graph_embeddings for graph-level tasks,
-            node_embeddings (pre-PMA) for node-level losses.
+            (graph_embeddings, node_embeddings): node_embeddings are the ESA node
+            states every pretraining loss and downstream task reads. graph_embeddings
+            is the PMA graph readout when layer_types contains 'P' (no loss reads it),
+            otherwise None.
         """
         edge_index, batch_mapping = batch.edge_index, batch.batch
         attention_edge_index = edge_index
@@ -1808,6 +1918,27 @@ class PretrainingESAModel(pl.LightningModule):
         """Get embeddings for downstream tasks (no gradient)."""
         with torch.no_grad():
             return self.forward(batch)
+
+    def parameter_counts(self) -> Dict[str, int]:
+        """Parameter count by role.
+
+        ``downstream_encoder``: everything on the path to the node states that
+        ``forward`` returns (atom encoder, node MLP and norm, ESA M/S layers); this is
+        what downstream tasks use. ``pretraining_heads``: loss heads of the enabled
+        tasks. ``graph_readout``: the PMA decoder and its projection, built only when
+        layer_types contains 'P'; no loss reads it.
+        """
+        counts = {"downstream_encoder": 0, "pretraining_heads": 0, "graph_readout": 0}
+        for name, parameter in self.named_parameters():
+            if name.startswith(_GRAPH_READOUT_PREFIXES):
+                role = "graph_readout"
+            elif name.startswith("pretraining_tasks."):
+                role = "pretraining_heads"
+            else:
+                role = "downstream_encoder"
+            counts[role] += parameter.numel()
+        counts["total"] = sum(counts.values())
+        return counts
 
 
 if __name__ == "__main__":

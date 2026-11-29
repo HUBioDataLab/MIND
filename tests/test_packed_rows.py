@@ -22,7 +22,7 @@ from test_geometry_neutral_virtual_slots import _settings, _two_alanine_batch
 DIM = 16
 
 
-def _esa(layer_types=("M", "S", "M", "S", "P"), dim=DIM, **overrides):
+def _esa(layer_types=("M", "S", "M", "S"), dim=DIM, **overrides):
     torch.manual_seed(0)
     kwargs = dict(
         num_outputs=1,
@@ -65,7 +65,7 @@ def _graphs(sizes, seed=0, dim=DIM):
 
 
 @pytest.mark.parametrize("sizes", [(9, 5, 12, 3), (7,), (1, 1, 1), (2, 30, 1, 4)])
-@pytest.mark.parametrize("layer_types", [("M", "S", "M", "S", "P"), ("M", "S")])
+@pytest.mark.parametrize("layer_types", [("M", "S", "M", "S"), ("M", "S", "M", "S", "P")])
 def test_esa_node_embeddings_match_on_real_rows(cpu_flash, sizes, layer_types):
     model = _esa(layer_types)
     rows, dense, valid, edge_index, batch_mapping, max_items = _graphs(sizes, seed=sum(sizes))
@@ -77,16 +77,14 @@ def test_esa_node_embeddings_match_on_real_rows(cpu_flash, sizes, layer_types):
     torch.testing.assert_close(
         packed_nodes.float(), dense_nodes[valid].float(), atol=2e-2, rtol=2e-2
     )
-    assert torch.isfinite(packed_graph.float()).all()
     if "P" in layer_types:
         # Pooling attends over the padded layout: dense padding is garbage, packed padding is zero,
         # so only the shape is comparable (no loss reads the pooled graph embedding).
+        assert torch.isfinite(packed_graph.float()).all()
         assert packed_graph.shape == dense_graph.shape
     else:
-        # Without pooling the "graph embedding" is per row.
-        torch.testing.assert_close(
-            packed_graph.float(), dense_graph[valid].float(), atol=2e-2, rtol=2e-2
-        )
+        # Without a 'P' layer there is no graph readout.
+        assert packed_graph is None and dense_graph is None
 
 
 def test_packed_run_builds_no_dense_tensor_before_the_pooling_layer(cpu_flash, monkeypatch):
@@ -129,7 +127,8 @@ def test_packed_flash_self_attention_equals_the_padded_path(cpu_flash):
 
 
 def test_packed_inputs_are_validated_loudly(cpu_flash):
-    model = _esa()
+    # With a 'P' layer the packed rows are padded once; num_max_items must cover every graph.
+    model = _esa(("M", "S", "M", "S", "P"))
     rows, dense, _, edge_index, batch_mapping, max_items = _graphs((4, 3))
 
     with pytest.raises(ValueError, match="rows but batch_mapping"):
@@ -197,7 +196,7 @@ def test_model_forward_gives_the_same_node_embeddings_with_packed_rows(cpu_flash
     dummy.encoder.domain_local_slot_embedding = nn.Embedding(38, 8).to(torch.bfloat16)
     dummy.node_mlp = ToBF16()
     dummy.mlp_norm = nn.Identity()
-    dummy.esa_backbone = _esa(("M", "S", "P"), dim=8)
+    dummy.esa_backbone = _esa(("M", "S"), dim=8)
 
     seen_dims = []
     dummy.esa_backbone.register_forward_pre_hook(lambda _m, args: seen_dims.append(args[0].dim()))
@@ -212,4 +211,4 @@ def test_model_forward_gives_the_same_node_embeddings_with_packed_rows(cpu_flash
 
     assert packed_nodes.shape == dense_nodes.shape
     torch.testing.assert_close(packed_nodes.float(), dense_nodes.float(), atol=2e-2, rtol=2e-2)
-    assert packed_graph.shape == dense_graph.shape
+    assert packed_graph is None and dense_graph is None

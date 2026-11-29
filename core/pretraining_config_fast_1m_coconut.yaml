@@ -91,9 +91,9 @@ log_every_n_steps: 25
 
 apply_attention_on: node
 graph_dim: 256
-hidden_dims: [256, 256, 256, 256, 256, 256, 256]
-num_heads: [16, 16, 16, 16, 16, 16, 16]
-layer_types: ["M", "S", "M", "S", "M", "S", "P"]
+hidden_dims: [256, 256, 256, 256, 256, 256]
+num_heads: [16, 16, 16, 16, 16, 16]
+layer_types: ["M", "S", "M", "S", "M", "S"]  # no terminal "P" (PMA graph readout): forward returns node states only
 esa_packed_rows: true  # same as the full four-domain config
 norm_type: LN
 use_3d_coordinates: true

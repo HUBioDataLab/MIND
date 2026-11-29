@@ -15,9 +15,11 @@ from esa.masked_layers import ESA
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION_CONFIGS = (
-    REPO_ROOT / "core" / "pretraining_config_fast.yaml",
-    REPO_ROOT / "core" / "pretraining_config_multidomain.yaml",
+# Every config that defines the ESA stack itself (the others inherit through base_config).
+PRODUCTION_CONFIGS = tuple(
+    path
+    for path in sorted((REPO_ROOT / "core").glob("pretraining_config*.yaml"))
+    if "layer_types" in yaml.safe_load(path.read_text(encoding="utf-8"))
 )
 
 
@@ -189,7 +191,10 @@ def test_nested_and_legacy_flat_hparams_reconstruct_invariant_models():
 
 
 @pytest.mark.parametrize("config_path", PRODUCTION_CONFIGS, ids=lambda path: path.stem)
-def test_production_pretraining_config_has_one_terminal_p(config_path: Path):
+def test_production_pretraining_config_builds_no_graph_readout(config_path: Path):
+    """No pretraining loss reads the PMA graph embedding, so production configs have no 'P'.
+
+    Configs with a terminal 'P' (stored in older checkpoints) still build and load."""
     with config_path.open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
 
@@ -198,7 +203,7 @@ def test_production_pretraining_config_has_one_terminal_p(config_path: Path):
     layer_types = config["layer_types"]
 
     assert len(hidden_dims) == len(num_heads) == len(layer_types)
-    assert layer_types.count("P") == 1
-    assert layer_types[-1] == "P"
+    assert "P" not in layer_types
+    assert set(layer_types) == {"M", "S"}
     assert config["use_3d_coordinates"] is True
     assert config["use_equivariant_features"] is False

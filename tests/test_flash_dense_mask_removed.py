@@ -20,9 +20,9 @@ def _esa(**overrides):
     kwargs = dict(
         num_outputs=1,
         dim_output=DIM,
-        dim_hidden=[DIM] * 5,
-        num_heads=[2] * 5,
-        layer_types=["M", "S", "M", "S", "P"],
+        dim_hidden=[DIM] * 4,
+        num_heads=[2] * 4,
+        layer_types=["M", "S", "M", "S"],
         node_or_edge="node",
         xformers_or_torch_attn="flash_varlen",
         pre_or_post="pre",
@@ -34,7 +34,20 @@ def _esa(**overrides):
         use_bfloat16=True,
     )
     kwargs.update(overrides)
+    layers = len(kwargs["layer_types"])
+    kwargs.update(dim_hidden=[DIM] * layers, num_heads=[2] * layers)
     return ESA(**kwargs).to(torch.bfloat16).eval()
+
+
+# Production stack (no graph readout) and a stack with the optional terminal PMA readout.
+LAYER_TYPES = (["M", "S", "M", "S"], ["M", "S", "M", "S", "P"])
+
+
+def _assert_same_graph_output(new, old):
+    if new is None:
+        assert old is None
+    else:
+        torch.testing.assert_close(new, old, atol=1e-5, rtol=0)
 
 
 def _batch(seed=0, sizes=(9, 5, 12, 3)):
@@ -71,30 +84,36 @@ def _forbid(monkeypatch):
     monkeypatch.setattr(masked_layers, "get_adj_mask_from_edge_index_edge", boom)
 
 
-def test_flash_forward_never_builds_the_dense_mask(monkeypatch, cpu_flash):
+@pytest.mark.parametrize("layer_types", LAYER_TYPES)
+def test_flash_forward_never_builds_the_dense_mask(monkeypatch, cpu_flash, layer_types):
     _forbid(monkeypatch)
 
-    graph_embeddings, node_embeddings = _run(_esa(), _batch())
+    graph_embeddings, node_embeddings = _run(_esa(layer_types=layer_types), _batch())
 
-    assert torch.isfinite(graph_embeddings.float()).all()
+    if "P" in layer_types:
+        assert torch.isfinite(graph_embeddings.float()).all()
+    else:
+        assert graph_embeddings is None
     assert torch.isfinite(node_embeddings.float()).all()
 
 
-def test_flash_output_is_unchanged_without_the_unused_mask(monkeypatch, cpu_flash):
+@pytest.mark.parametrize("layer_types", LAYER_TYPES)
+def test_flash_output_is_unchanged_without_the_unused_mask(monkeypatch, cpu_flash, layer_types):
     """Compare against the previous behaviour: build the mask on CPU and pass it along."""
-    model, batch = _esa(), _batch(seed=3)
+    model, batch = _esa(layer_types=layer_types), _batch(seed=3)
     new_graph, new_nodes = _run(model, batch)
 
     monkeypatch.setattr(ESA, "_flash_varlen_ignores_dense_mask", lambda self: False)
     old_graph, old_nodes = _run(model, batch)
 
     torch.testing.assert_close(new_nodes, old_nodes, atol=1e-5, rtol=0)
-    torch.testing.assert_close(new_graph, old_graph, atol=1e-5, rtol=0)
+    _assert_same_graph_output(new_graph, old_graph)
 
 
-def test_distance_bias_branch_still_works_without_a_mask(monkeypatch, cpu_flash):
+@pytest.mark.parametrize("layer_types", LAYER_TYPES)
+def test_distance_bias_branch_still_works_without_a_mask(monkeypatch, cpu_flash, layer_types):
     """use_distance_bias with adj_mask=None takes the existing ``adj_mask is None`` branch."""
-    model, batch = _esa(), _batch(seed=5)
+    model, batch = _esa(layer_types=layer_types), _batch(seed=5)
     model.use_distance_bias = True
     pos = batch[4]
     new_graph, new_nodes = _run(model, batch, pos=pos)
@@ -103,7 +122,7 @@ def test_distance_bias_branch_still_works_without_a_mask(monkeypatch, cpu_flash)
     old_graph, old_nodes = _run(model, batch, pos=pos)
 
     torch.testing.assert_close(new_nodes, old_nodes, atol=1e-5, rtol=0)
-    torch.testing.assert_close(new_graph, old_graph, atol=1e-5, rtol=0)
+    _assert_same_graph_output(new_graph, old_graph)
 
 
 def test_equivariant_flag_keeps_building_the_mask_on_the_input_device(monkeypatch, cpu_flash):

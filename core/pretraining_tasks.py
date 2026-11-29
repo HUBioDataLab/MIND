@@ -41,7 +41,11 @@ class PretrainingTasks(nn.Module):
         self.long_range_distance_head = self._create_long_range_distance_head()
         self.distance_head = self._create_distance_head()  # short-range, output = short_range_distance_bins
         self.mlm_head = self._create_mlm_head()
-        self.coordinate_denoising_head = self._create_coordinate_denoising_head()
+        # The coordinate-denoising head is optional: built only when its task is enabled,
+        # since it would otherwise receive no gradient. Checkpoint tensors of an unbuilt
+        # head are dropped on load (PretrainingESAModel.on_load_checkpoint).
+        if "coordinate_denoising" in (getattr(config, "pretraining_tasks", None) or ()):
+            self.coordinate_denoising_head = self._create_coordinate_denoising_head()
         # Legitimate empty cases return a graph-connected zero loss and are
         # counted here; the model drains and logs them as loss_skipped/*.
         self._pending_loss_skips = Counter()

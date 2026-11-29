@@ -176,7 +176,7 @@ and is valid for that processed revision only.
 - Graphs are built with the training functions (`_standardize_residue_to_14_atoms`,
   `_universal_to_pyg`, `preposition_visible_virtuals`, edge-free encode/decode,
   `attach_runtime_template_metadata`, protein random edges under a fixed per-chain seed).
-- Only pre-PMA node states are used; the PMA graph embedding is untrained.
+- Only the ESA node states are used; a PMA graph embedding (checkpoints with a `P` layer) is untrained.
   Pooling covers real atoms the encoder saw with their true type
   (`active_node_mask & ~mlm_mask`): `mean_atoms`, `ca`, `mean_residues`.
 - Chains longer than 1024 residues are skipped and recorded (`length_policy: skip`)

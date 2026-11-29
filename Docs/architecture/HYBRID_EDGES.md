@@ -55,7 +55,7 @@ graphs have no explicit bonds and use the proxy.
 This is sparse graph routing, not a claim that every computation is O(NK):
 global S attention can still scale with the largest graph in a batch, and so do
 the padded intermediate tensors unless `esa_packed_rows: true` is set (the COCONUT-enabled four-domain configs and the four
-`*_only` configs), in which case ESA pads only once, before PMA. An optional distance-bias path exists but is disabled
+`*_only` configs), in which case ESA builds no padded tensor (a `P` layer would pad once, before PMA). An optional distance-bias path exists but is disabled
 by default.
 
 ## Configuration reference

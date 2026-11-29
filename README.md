@@ -45,8 +45,9 @@ block / atom masking  →  geometry-neutral graph view  →  molecular encoder
 - **Backbone: ESA graph transformer** ([esa/](esa/)), adapted from the Edge-Set Attention
   codebase (Buterez et al.) and applied to atom nodes. `M` layers
   attend over graph edges within one molecule, `S` layers attend globally within a
-  molecule, `P` is attention pooling. Default: 7 layers, width 256, 16 heads,
-  **6.3 M parameters**, FlashAttention variable-length kernels, bf16.
+  molecule; an optional terminal `P` (attention pooling) is not built by default because no
+  loss reads it. Default: 6 layers, width 256, 16 heads, **5.4 M parameters**,
+  FlashAttention variable-length kernels, bf16.
 - **Shared fixed-slot layout.** Protein and RNA are padded to a fixed number of atom
   slots per block; padding is a dedicated virtual type `V`, so every block is a
   constant-size prediction target. Details: [data representation](Docs/data/DATA_REPRESENTATION.md).

@@ -46,13 +46,23 @@ features computed from the runtime graph. Coordinates are centered per graph;
 the geometry summaries are intended to be translation/rotation-invariant.
 
 The ESA implementation is in `esa/masked_layers.py`. In the default
-multidomain config, `layer_types` is `['M', 'S', 'M', 'S', 'M', 'S', 'P']`,
-with width 256 and 16 heads per layer (6,271,600 parameters for the multidomain
-configs):
+multidomain config, `layer_types` is `['M', 'S', 'M', 'S', 'M', 'S']`,
+with width 256 and 16 heads per layer:
 
 - `M` is graph-local attention over the supplied edge index.
 - `S` is global self-attention within each molecule.
-- `P` is PMA pooling to 32 learned seed outputs for graph-level embeddings.
+- `P` (optional, terminal) is PMA pooling to 32 learned seed outputs plus a linear
+  projection, giving one graph embedding per molecule. No pretraining loss reads it
+  and downstream tasks pool node states, so the production configs omit it and the
+  model's graph output is `None`. Configs that contain `P` (for example those stored
+  in older checkpoints) still build and load; loading such a checkpoint into a
+  model without `P` drops its readout tensors, and the tensors of heads of disabled
+  pretraining tasks, with a log line.
+
+`PretrainingESAModel.parameter_counts()` splits the parameters by role. For the
+four-domain config: 5,374,573 in total, of which 5,056,730 are the encoder that
+downstream tasks use and 317,843 the three pretraining heads. A terminal `P` adds
+863,744 readout parameters.
 
 With the `flash_varlen` backend (the only one, and the code default of the
 `xformers_or_torch_attn` field, so the YAMLs do not set it), graph-local M attention uses the
@@ -63,7 +73,7 @@ backend; the torch and xformers backends were removed. With
 three-domain and `fast` configs) the model still creates padded
 `[B, N, D]` intermediate representations, so “padding-free” should be read as an
 attention-path detail. With `esa_packed_rows: true` (the COCONUT-enabled four-domain configs and the four `*_only` configs)
-ESA runs on packed `[T, D]` rows and pads once, before PMA; this mode is not
+ESA runs on packed `[T, D]` rows (a `P` layer would pad once, before PMA); this mode is not
 supported together with equivariant features or the distance bias.
 
 The default production setting is `use_equivariant_features: false`. An

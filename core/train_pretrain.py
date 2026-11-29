@@ -940,6 +940,7 @@ def train_universal_pretraining(
     # Create model
     print("🔄 Creating model...")
     model = PretrainingESAModel(config)
+    print(f"Parameters: {model.parameter_counts()}")
 
     # Custom callback for chunk-aware sampler epoch updates
     class ChunkSamplerEpochCallback(Callback):
