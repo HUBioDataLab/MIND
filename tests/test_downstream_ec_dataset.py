@@ -199,3 +199,25 @@ def test_run_record_names_commit_time_and_command():
 
     record = registry.run_record()
     assert record["git"] == registry.git_commit() and record["argv"] and "T" in record["started_utc"]
+
+
+def test_probe_refuses_embedding_splits_of_different_random_init_weights(tmp_path, capsys):
+    data_root = tmp_path / "data"
+    _write_task(data_root)
+    outputs = tmp_path / "outputs"
+    chains = {"train": [f"T{i}" for i in range(40)], "valid": [f"V{i}" for i in range(10)], "test": ["3AAA-A", "3AAA-B"]}
+    for split, ids in chains.items():
+        labels = np.zeros((len(ids), 3), dtype=np.uint8)
+        labels[np.arange(len(ids)), np.arange(len(ids)) % 3] = 1
+        path = outputs / "downstream" / "ec" / "toy.random_init" / "embeddings" / f"{split}.npz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, chains=np.array(ids), labels=labels, emb_mean_atoms=labels.astype(np.float32))
+        weights = "b" if split == "test" else "a"
+        path.with_suffix(".json").write_text(json.dumps({"split": split, "random_init": True,
+                                                          "init_fingerprint": weights}))
+    args = ["--task", "ec", "--model-id", "toy.random_init", "--head", "linear", "--seeds", "0",
+            "--data-root", str(data_root), "--outputs-root", str(outputs)]
+    with pytest.raises(SystemExit):
+        probe.main(args)
+    assert "different random-init weights" in capsys.readouterr().err
+    assert not (outputs / "downstream" / "ec" / "toy.random_init" / "linear_probe.mean_atoms").exists()

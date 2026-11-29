@@ -158,3 +158,29 @@ def test_non_lba_embedding_record_has_no_split_tag(tmp_path, tiny_esm, monkeypat
     record = json.loads(embeddings_path("ec", "esm2_t6_8M_UR50D", "valid", root=tmp_path / "out")
                         .with_suffix(".json").read_text())
     assert record["split_tag"] is None and record["representation"] is None
+
+
+def test_random_init_embedding_refuses_cached_splits_of_other_initial_weights(tmp_path):
+    import json
+
+    from downstream.common.registry import embeddings_path
+    from downstream.embed import check_sibling_init_fingerprints
+
+    model_id, splits = "model_a.random_init", ["train", "valid", "test"]
+
+    def cache(split, **record):
+        path = embeddings_path("ec", model_id, split, root=tmp_path).with_suffix(".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"random_init": True, **record}))
+        return path
+
+    check_sibling_init_fingerprints("ec", model_id, "", splits, "aaa", root=tmp_path)  # nothing cached
+    cache("train", init_fingerprint="aaa")
+    check_sibling_init_fingerprints("ec", model_id, "", splits, "aaa", root=tmp_path)  # same weights
+    with pytest.raises(ValueError, match="different weights"):
+        check_sibling_init_fingerprints("ec", model_id, "", splits, "bbb", root=tmp_path)
+    cache("valid")  # written before fingerprints were recorded: cannot be verified
+    with pytest.raises(ValueError, match="valid.json records init_fingerprint None"):
+        check_sibling_init_fingerprints("ec", model_id, "", splits, "aaa", root=tmp_path)
+    # Another split prefix (e.g. an LBA split tag) is not a sibling.
+    check_sibling_init_fingerprints("ec", model_id, "identity30.joint.", splits, "ccc", root=tmp_path)

@@ -63,29 +63,48 @@ def _id_census(records_by_split: dict) -> dict:
     return census
 
 
-def split_overlaps(records_by_split: dict) -> dict:
-    """Chains present in two splits, per split pair, with whether their sequences are identical.
+def _structural_chain(record_id: str) -> str:
+    """The structure chain a release id names (``dataset.parse_chain_id``: PDB id upper-cased, '-' or '_', any ``#k``
+    region suffix ignored), as ``<PDB>-<chain>``; an id that does not parse stands for itself (exact string)."""
+    parsed = dataset.parse_chain_id(record_id)
+    return f"{parsed[0]}-{parsed[1]}" if parsed is not None else record_id
 
-    The TAPE/PEER release is used as published, so overlaps involving a test split are recorded, not removed;
-    train and valid must be disjoint (validation drives checkpoint selection) and raise.
+
+def split_overlaps(records_by_split: dict) -> dict:
+    """Structure chains present in two splits, per split pair.
+
+    Release ids are grouped by the structure chain they name, so ``1abc-A``, ``1ABC_A`` and the CB513 region
+    ``1abc-A#2`` are one chain. Each shared chain lists the release ids of both splits and every cross-split pair
+    of regions whose sequences are identical. The TAPE/PEER release is used as published, so overlaps involving a
+    test split are recorded, not removed; train and valid must be disjoint (validation drives checkpoint
+    selection) and raise.
     """
-    by_id = {s: {r["id"]: r for r in records} for s, records in records_by_split.items()}
+    groups = {}
+    for split, records in records_by_split.items():
+        groups[split] = {}
+        for r in records:
+            groups[split].setdefault(_structural_chain(r["id"]), []).append(r)
     overlaps = {}
     for a, b in itertools.combinations(records_by_split, 2):
-        shared = sorted(by_id[a].keys() & by_id[b].keys())
+        shared = sorted(groups[a].keys() & groups[b].keys())
         if not shared:
             continue
         if {a, b} == set(TRAINING_SPLITS):
-            raise ValueError(f"{len(shared)} chains are in both {a} and {b}: {shared[:5]}")
-        overlaps[f"{a}&{b}"] = [{"id": i, "identical_sequence": bool(by_id[a][i]["primary"] == by_id[b][i]["primary"])} for i in shared]
+            examples = [{a: [r["id"] for r in groups[a][c]], b: [r["id"] for r in groups[b][c]]} for c in shared[:5]]
+            raise ValueError(f"{len(shared)} structure chains are in both {a} and {b}: {examples}")
+        overlaps[f"{a}&{b}"] = [
+            {"chain": chain, "ids": {a: [r["id"] for r in groups[a][chain]], b: [r["id"] for r in groups[b][chain]]},
+             "identical_sequence_pairs": [[ra["id"], rb["id"]] for ra in groups[a][chain] for rb in groups[b][chain]
+                                          if ra["primary"] == rb["primary"]]}
+            for chain in shared]
     return overlaps
 
 
 def convert_archive(config: dict) -> dict:
-    """LMDB -> records and split lists (idempotent; differing existing content raises)."""
+    """LMDB -> records and split lists (idempotent; differing existing content raises).
+
+    Every split is read and checked (counts, labels, cross-split overlaps) before any file is written."""
     paths, source = dataset.task_paths(config), config["sources"][config["source"]]
-    paths["records"].mkdir(parents=True, exist_ok=True)
-    paths["splits"].mkdir(parents=True, exist_ok=True)
     records_by_split, duplicates = {}, {}
     for split in config["splits"]:
         lmdb_path = paths["raw"] / source["lmdb_pattern"].format(split=split)
@@ -99,17 +118,20 @@ def convert_archive(config: dict) -> dict:
             if seen[r["id"]] > 1:
                 r["id"] = f"{r['id']}#{seen[r['id']]}"
         duplicates[split] = int(sum(c - 1 for c in seen.values()))
-        ids = [r["id"] for r in records]
         for r in records:
             dataset.M.check_label_arrays(r["id"], r["primary"], r["ss3"], r["ss8"], r["observed"])
-        dataset.write_records(paths["records"] / f"{split}.jsonl.gz", records)
-        content = "\n".join(ids) + "\n"
-        target = paths["splits"] / f"{split}.txt"
-        if target.exists() and target.read_text() != content:
-            raise FileExistsError(f"{target} exists with different content")
-        target.write_text(content)
         records_by_split[split] = records
     overlaps = split_overlaps(records_by_split)
+    split_lists = {split: paths["splits"] / f"{split}.txt" for split in records_by_split}
+    contents = {split: "\n".join(r["id"] for r in records) + "\n" for split, records in records_by_split.items()}
+    for split, target in split_lists.items():
+        if target.exists() and target.read_text() != contents[split]:
+            raise FileExistsError(f"{target} exists with different content")
+    paths["records"].mkdir(parents=True, exist_ok=True)
+    paths["splits"].mkdir(parents=True, exist_ok=True)
+    for split, records in records_by_split.items():
+        dataset.write_records(paths["records"] / f"{split}.jsonl.gz", records)
+        split_lists[split].write_text(contents[split])
     return {"chains": {s: len(r) for s, r in records_by_split.items()}, "duplicate_chain_regions_renamed": duplicates,
             "id_census": _id_census(records_by_split),
             "split_overlaps": overlaps,
@@ -164,7 +186,7 @@ def download(config: dict, *, records_only: bool = False) -> dict:
 def validate(config: dict) -> dict:
     """Read-only: records, split lists and (when present) the structure manifest must agree with task.yaml."""
     paths = dataset.task_paths(config)
-    result = {"splits": {}}
+    result, records_by_split = {"splits": {}}, {}
     for split in config["splits"]:
         records = dataset.read_records(paths["records"] / f"{split}.jsonl.gz")
         ids = dataset.read_split_ids(config, split)
@@ -173,7 +195,7 @@ def validate(config: dict) -> dict:
         if len(ids) != int(config["expected_chain_counts"][split]):
             raise ValueError(f"{split}: {len(ids)} chains, expected {config['expected_chain_counts'][split]}")
         result["splits"][split] = len(ids)
-    records_by_split = {s: dataset.read_records(paths["records"] / f"{s}.jsonl.gz") for s in config["splits"]}
+        records_by_split[split] = records
     result["id_census"] = _id_census(records_by_split)
     result["split_overlaps"] = split_overlaps(records_by_split)
     ids = needed_pdb_ids(config)

@@ -90,6 +90,19 @@ def test_load_strict_and_random_init_and_deterministic_embeddings(cpu_flash, tmp
     assert not torch.equal(untrained["mean_atoms"], first["mean_atoms"])
 
 
+def test_init_fingerprint_identifies_the_random_init_weights(cpu_flash, tmp_path):
+    _tiny_checkpoint(tmp_path / "tiny.ckpt", seed=0)
+    def fingerprint(seed):
+        return enc.init_fingerprint(enc.load_mind_encoder(str(tmp_path / "tiny.ckpt"), "cpu", random_init=True,
+                                                          init_seed=seed))
+    assert fingerprint(1) == fingerprint(1)
+    assert fingerprint(1) != fingerprint(2)
+    model = enc.load_mind_encoder(str(tmp_path / "tiny.ckpt"), "cpu", random_init=True, init_seed=1)
+    with torch.no_grad():
+        next(model.parameters()).view(-1)[0] += 1e-6  # one value changed
+    assert enc.init_fingerprint(model) != fingerprint(1)
+
+
 def test_masked_residue_forward_on_cpu_is_deterministic(cpu_flash, tmp_path):
     _tiny_checkpoint(tmp_path / "tiny.ckpt")
     model = enc.load_mind_encoder(str(tmp_path / "tiny.ckpt"), "cpu")

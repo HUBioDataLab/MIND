@@ -41,10 +41,17 @@ class PretrainingTasks(nn.Module):
         self.long_range_distance_head = self._create_long_range_distance_head()
         self.distance_head = self._create_distance_head()  # short-range, output = short_range_distance_bins
         self.mlm_head = self._create_mlm_head()
-        # The coordinate-denoising head is optional: built only when its task is enabled,
-        # since it would otherwise receive no gradient. Checkpoint tensors of an unbuilt
-        # head are dropped on load (PretrainingESAModel.on_load_checkpoint).
-        if "coordinate_denoising" in (getattr(config, "pretraining_tasks", None) or ()):
+        # The coordinate-denoising head is built when its task is enabled, and also for
+        # every config whose layer_types contain 'P' (graph readout layout). Models of that
+        # layout always built the head; building it keeps their parameter layout and the
+        # random-number sequence of their construction, so a seeded model built from such a
+        # config (e.g. the random-init control of a saved snapshot) keeps the same initial
+        # weights in every later module. Other configs skip it, since a disabled task's head
+        # receives no gradient; checkpoint tensors of an unbuilt head are dropped on load
+        # (PretrainingESAModel.on_load_checkpoint).
+        tasks = getattr(config, "pretraining_tasks", None) or ()
+        readout_layout = "P" in (getattr(config, "layer_types", None) or ())
+        if "coordinate_denoising" in tasks or readout_layout:
             self.coordinate_denoising_head = self._create_coordinate_denoising_head()
         # Legitimate empty cases return a graph-connected zero loss and are
         # counted here; the model drains and logs them as loss_skipped/*.

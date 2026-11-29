@@ -141,6 +141,8 @@ def load_catalog(path: Path = CATALOG_PATH) -> dict:
                 raise ValueError(f"{path}: task {task!r} uses {cell['metric']!r} (unit: task) without target_unit")
             if cell.get("code", "present") not in ("present", "missing"):
                 raise ValueError(f"{path}: task {task!r} cell {cell} has code other than present|missing")
+            if "note" in cell and not (isinstance(cell["note"], str) and cell["note"].strip()):
+                raise ValueError(f"{path}: task {task!r} cell {cell}: note must be a non-empty string")
     catalog["sha256"] = sha256_path(path)
     return catalog
 
@@ -496,6 +498,10 @@ def _probe_provenance(config: dict, metrics: dict, where: str, missing: list) ->
         random_init = {bool(record.get("random_init")) for record in records.values()}
         if len(random_init) != 1:
             raise ValueError(f"{where}: embedding splits disagree on random_init")
+        init_weights = {record.get("init_fingerprint") for record in records.values()}
+        if len(init_weights) != 1:
+            raise ValueError(f"{where}: embedding splits come from different random-init weights "
+                             f"{sorted(map(str, init_weights))}")
         random_init = random_init.pop()
         fields.update(model_kind="mind_random_init" if random_init else "mind", model_sha256=first.get("sha256"),
                       hf_revision=None, hf_model=None, snapshot=first.get("snapshot"),

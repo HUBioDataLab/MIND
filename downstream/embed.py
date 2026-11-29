@@ -91,6 +91,24 @@ def embed_split_residues(model, split, device, *, seed: int, modes: Sequence[str
     return out, masked_rows
 
 
+def check_sibling_init_fingerprints(task: str, model_id: str, prefix: str, splits: Sequence[str],
+                                    fingerprint: str, *, root=None) -> None:
+    """Refuse to add a split to random-init embeddings that were built from other initial weights.
+
+    Every existing ``.json`` of the same task, model id and split prefix must record
+    ``fingerprint``; a record without one (written before fingerprints were recorded)
+    cannot be verified and also raises."""
+    for split in splits:
+        record = embeddings_path(task, model_id, f"{prefix}{split}", root=root).with_suffix(".json")
+        if not record.is_file():
+            continue
+        found = json.loads(record.read_text()).get("init_fingerprint")
+        if found != fingerprint:
+            raise ValueError(f"{record} records init_fingerprint {found!r}, but this random-init encoder has "
+                             f"{fingerprint!r}: the splits would come from different weights. Embed every split "
+                             "again under a new OUTPUTS_ROOT (or move this model's embeddings away).")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--task", required=True, choices=sorted(TASKS))
@@ -195,6 +213,10 @@ def main(argv=None) -> int:
             poolings = list(config["embedding"]["poolings_separate"])
         provenance.update(model_ref=args.model, snapshot=resolved.model_id, sha256=resolved.card["sha256"],
                           random_init=args.random_init, init_seed=args.init_seed)
+        if args.random_init:
+            provenance["init_fingerprint"] = mind_encoder.init_fingerprint(model)
+            check_sibling_init_fingerprints(args.task, model_id, embedding_prefix, config["splits"],
+                                            provenance["init_fingerprint"], root=args.outputs_root)
 
     for split_name in args.splits or config["splits"]:
         out = embeddings_path(args.task, model_id, f"{embedding_prefix}{split_name}", root=args.outputs_root)

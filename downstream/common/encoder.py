@@ -18,6 +18,7 @@ mask-token backbone of masked residues are excluded.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 from typing import Dict, Iterable, List
 
 import torch
@@ -56,7 +57,9 @@ def load_mind_encoder(ckpt_path: str, device, *, random_init: bool = False, init
                       domains=("protein",)) -> PretrainingESAModel:
     """Strictly load a checkpoint, or build the same architecture with untrained weights.
 
-    ``domains`` are the geometry-neutral domains the task's graphs need (``geometry_domains``)."""
+    ``domains`` are the geometry-neutral domains the task's graphs need (``geometry_domains``).
+    The random-init weights are a function of the saved config and ``init_seed``;
+    ``init_fingerprint`` identifies them."""
     device = torch.device(device)
     if random_init:
         checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -68,6 +71,21 @@ def load_mind_encoder(ckpt_path: str, device, *, random_init: bool = False, init
         model = PretrainingESAModel.load_from_checkpoint(ckpt_path, map_location=device, strict=True)
     _check_config(model.config, domains)
     return model.to(device).eval()
+
+
+def init_fingerprint(model: torch.nn.Module) -> str:
+    """sha256 over every state-dict tensor of ``model`` (name, dtype, shape and raw bytes).
+
+    Identifies the weights of a random-init encoder: the embedding splits of one
+    random-init model id must all carry the same value (``downstream.embed`` records it,
+    the probe, planner and ledger compare it).
+    """
+    digest = hashlib.sha256()
+    for name, tensor in model.state_dict().items():
+        tensor = tensor.detach().to("cpu").contiguous()
+        digest.update(f"{name}|{tensor.dtype}|{tuple(tensor.shape)}|".encode())
+        digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
 
 
 def autocast_for(model: PretrainingESAModel, device: torch.device):

@@ -1,8 +1,11 @@
+import contextlib
 import copy
+import io
 import math
 from types import SimpleNamespace
 import torch
 import pytorch_lightning as pl
+from pytorch_lightning.trainer.states import TrainerFn
 import bitsandbytes as bnb
 
 from torch import nn
@@ -117,7 +120,8 @@ def _migrate_legacy_invariant_sab_state_dict(state_dict, expected_keys):
 
 # Graph readout of a terminal 'P' layer (PMA decoder and its output projection).
 _GRAPH_READOUT_PREFIXES = ("esa_backbone.decoder.", "esa_backbone.decoder_linear.")
-# Heads built only when their task is enabled (core.pretraining_tasks.PretrainingTasks).
+# Heads built only when their task is enabled or the config has 'P'
+# (core.pretraining_tasks.PretrainingTasks).
 _OPTIONAL_HEAD_PREFIXES = ("pretraining_tasks.coordinate_denoising_head.",)
 
 
@@ -125,7 +129,7 @@ def _drop_unbuilt_module_keys(state_dict, expected_keys):
     """Drop checkpoint tensors of optional modules the model does not build.
 
     A model whose layer_types has no 'P' builds no graph readout, and the
-    coordinate-denoising head is built only when its task is enabled. No pretraining
+    coordinate-denoising head only when its task is enabled or layer_types has 'P'. No pretraining
     loss reads the graph readout and a disabled task's head receives no gradient, so
     their tensors are dropped. Any other key difference raises.
 
@@ -167,23 +171,38 @@ def _drop_unbuilt_module_keys(state_dict, expected_keys):
 def _drop_optimizer_entries(optimizer_states, checkpoint_param_names, dropped):
     """Remove dropped parameters from saved optimizer states and renumber the rest.
 
-    ``checkpoint_param_names`` lists the checkpoint's parameters in the order the
-    optimizer saw them (``model.parameters()`` order, i.e. state-dict order without
-    buffers). A dropped parameter must have no optimizer state: dropping trained
-    optimizer state would change a resumed run, so that case raises.
+    ``checkpoint_param_names`` lists the parameters of the model that wrote the
+    checkpoint in ``model.parameters()`` order. Only the layout ``configure_optimizers``
+    writes is supported: one parameter group whose ids are ``0..n-1`` in that order. Any
+    other layout (several groups, reordered or partial ids, saved ``param_names`` that
+    disagree) raises, since unnamed ids could otherwise pair a moment history with the
+    wrong parameter. State entries that are not parameter ids are kept unchanged. A
+    dropped parameter must have no optimizer state: dropping trained optimizer state
+    would change a resumed run, so that case raises.
     """
     dropped = set(dropped)
+    names = list(checkpoint_param_names)
+    expected_ids = list(range(len(names)))
     remapped_states = []
     for opt_state in optimizer_states:
-        param_ids = [pid for group in opt_state["param_groups"] for pid in group["params"]]
-        if len(param_ids) != len(checkpoint_param_names):
+        groups = opt_state["param_groups"]
+        if len(groups) != 1 or list(groups[0]["params"]) != expected_ids:
+            covered = [len(group["params"]) for group in groups]
             raise RuntimeError(
-                f"optimizer state covers {len(param_ids)} parameters but the checkpoint "
-                f"state dict has {len(checkpoint_param_names)}"
+                "unsupported optimizer layout: expected one parameter group with ids "
+                f"0..{len(names) - 1} in model.parameters() order (the checkpoint's model has "
+                f"{len(names)} parameters), got {len(groups)} group(s) covering {covered} ids"
             )
-        name_of = dict(zip(param_ids, checkpoint_param_names))
+        group = groups[0]
+        saved_names = group.get("param_names")
+        if saved_names is not None and list(saved_names) != names:
+            raise RuntimeError("optimizer param_names disagree with the checkpoint's parameter order")
+        state = opt_state["state"]
+        foreign = [key for key in state if isinstance(key, int) and key not in expected_ids]
+        if foreign:
+            raise RuntimeError(f"optimizer state has entries {foreign[:8]} outside the parameter ids")
         trained = sorted(
-            name_of[pid] for pid in param_ids if name_of[pid] in dropped and pid in opt_state["state"]
+            names[pid] for pid in expected_ids if names[pid] in dropped and pid in state
         )
         if trained:
             raise RuntimeError(
@@ -191,15 +210,44 @@ def _drop_optimizer_entries(optimizer_states, checkpoint_param_names, dropped):
                 f"modules {trained[:8]}; refusing to drop trained state"
             )
         new_id = {}
-        for pid in param_ids:
-            if name_of[pid] not in dropped:
+        for pid in expected_ids:
+            if names[pid] not in dropped:
                 new_id[pid] = len(new_id)
-        groups = []
-        for group in opt_state["param_groups"]:
-            groups.append({**group, "params": [new_id[pid] for pid in group["params"] if pid in new_id]})
-        state = {new_id[pid]: value for pid, value in opt_state["state"].items() if pid in new_id}
-        remapped_states.append({**opt_state, "param_groups": groups, "state": state})
+        new_group = {**group, "params": list(range(len(new_id)))}
+        if saved_names is not None:
+            new_group["param_names"] = [names[pid] for pid in new_id]
+        new_state = {
+            (new_id[key] if isinstance(key, int) else key): value
+            for key, value in state.items()
+            if not isinstance(key, int) or key in new_id
+        }
+        remapped_states.append({**opt_state, "param_groups": [new_group], "state": new_state})
     return remapped_states
+
+
+def _checkpoint_parameter_names(model_cls, checkpoint, state_keys):
+    """Parameter names of the model that wrote ``checkpoint``, in optimizer order.
+
+    The model is rebuilt from the checkpoint's saved hyperparameters (with the random
+    state restored afterwards), and must reproduce the checkpoint's state-dict keys
+    exactly; buffers are therefore never mistaken for parameters.
+    """
+    hparams = checkpoint.get("hyper_parameters")
+    if not hparams:
+        raise RuntimeError(
+            "cannot renumber the optimizer state: the checkpoint stores no hyper_parameters, "
+            "so the architecture that wrote it is unknown"
+        )
+    with torch.random.fork_rng(devices=[]), contextlib.redirect_stdout(io.StringIO()):
+        source = model_cls(**hparams)
+    source_keys = set(source.state_dict())
+    if source_keys != set(state_keys):
+        raise RuntimeError(
+            "the checkpoint's saved config does not rebuild its state dict: "
+            f"{sorted(source_keys - set(state_keys))[:8]} missing from the checkpoint, "
+            f"{sorted(set(state_keys) - source_keys)[:8]} not built by the config"
+        )
+    return [name for name, _ in source.named_parameters()]
 
 
 class PretrainingESAModel(pl.LightningModule):
@@ -346,11 +394,19 @@ class PretrainingESAModel(pl.LightningModule):
         filtered, dropped = _drop_unbuilt_module_keys(state_dict, model_keys)
         if not dropped:
             return
-        if "optimizer_states" in checkpoint:
-            buffers = set(model_keys) - {name for name, _ in self.named_parameters()}
-            checkpoint_params = [key for key in state_dict if key not in buffers]
+        # The optimizer state is read only when a fit resumes from this checkpoint
+        # (Lightning restores optimizers for TrainerFn.FITTING only); a weight-only
+        # load (load_from_checkpoint, validate/test) leaves it untouched.
+        if "optimizer_states" in checkpoint and self._restores_training_state():
+            if migrated_count:
+                raise RuntimeError(
+                    "resuming optimizer state of a checkpoint with legacy SAB keys into a model "
+                    "without its graph readout is not supported"
+                )
             checkpoint["optimizer_states"] = _drop_optimizer_entries(
-                checkpoint["optimizer_states"], checkpoint_params, dropped
+                checkpoint["optimizer_states"],
+                _checkpoint_parameter_names(type(self), checkpoint, state_dict.keys()),
+                dropped,
             )
         dropped_numel = sum(int(state_dict[key].numel()) for key in dropped)
         modules = sorted(
@@ -363,6 +419,11 @@ class PretrainingESAModel(pl.LightningModule):
             f"Dropped {len(dropped)} checkpoint tensors ({dropped_numel:,} values) of modules "
             f"this model does not build: {modules}"
         )
+
+    def _restores_training_state(self) -> bool:
+        """True while a Trainer fits this model, the only case Lightning restores optimizers."""
+        trainer = getattr(self, "_trainer", None)
+        return trainer is not None and trainer.state.fn == TrainerFn.FITTING
 
     def _inject_latent_slot_readouts(
         self,
@@ -1925,7 +1986,9 @@ class PretrainingESAModel(pl.LightningModule):
         ``downstream_encoder``: everything on the path to the node states that
         ``forward`` returns (atom encoder, node MLP and norm, ESA M/S layers); this is
         what downstream tasks use. ``pretraining_heads``: loss heads of the enabled
-        tasks. ``graph_readout``: the PMA decoder and its projection, built only when
+        tasks, plus the coordinate-denoising head that a config with 'P' always builds
+        (core.pretraining_tasks.PretrainingTasks). ``graph_readout``: the PMA decoder and
+        its projection, built only when
         layer_types contains 'P'; no loss reads it.
         """
         counts = {"downstream_encoder": 0, "pretraining_heads": 0, "graph_readout": 0}

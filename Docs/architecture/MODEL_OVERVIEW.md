@@ -59,10 +59,33 @@ with width 256 and 16 heads per layer:
   model without `P` drops its readout tensors, and the tensors of heads of disabled
   pretraining tasks, with a log line.
 
+Compatibility of the two layouts:
+
+- A config with `P` builds the full model with the PMA readout:
+  the PMA readout and the coordinate-denoising head (even with its task disabled) are
+  built in the same order, so the parameter layout and the seeded initial weights are
+  unchanged. A random-init downstream control built from such a saved config keeps
+  the weights it had (`tests/test_graph_readout_removal.py` pins them).
+- A config without `P` builds neither, so with the same seed every module built after
+  them (the loss heads, `node_mlp`) starts from other values than under a `P` config.
+- A checkpoint with `P` loads into a model without `P` (its readout and unused head
+  tensors are dropped; any other key difference raises, also with `strict=False`). On
+  a full training resume (Lightning `fit` with `ckpt_path`) the optimizer state is
+  renumbered with the parameter names of the model rebuilt from the checkpoint's saved
+  config, for the layout `configure_optimizers` writes (one parameter group); other
+  layouts, trained optimizer state of a dropped parameter and checkpoints with legacy
+  SAB keys raise. A weight-only load leaves the optimizer state untouched.
+- A checkpoint without `P` does not load under a config with `P`, nor into code from
+  before the readout became optional.
+- Training equivalence with and without `P` is tested for the same shared weights,
+  the same random state at the step and the zero-dropout production config: the PMA
+  consumes random numbers when its dropout is active, which shifts the edge sampling
+  of the distance losses. It is not a claim about independently seeded runs.
+
 `PretrainingESAModel.parameter_counts()` splits the parameters by role. For the
 four-domain config: 5,374,573 in total, of which 5,056,730 are the encoder that
 downstream tasks use and 317,843 the three pretraining heads. A terminal `P` adds
-863,744 readout parameters.
+863,744 readout parameters and the 33,283 of the coordinate-denoising head.
 
 With the `flash_varlen` backend (the only one, and the code default of the
 `xformers_or_torch_attn` field, so the YAMLs do not set it), graph-local M attention uses the

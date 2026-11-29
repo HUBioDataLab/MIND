@@ -6,7 +6,8 @@
 # tasks:    kind (metrics.json `kind`), required protocols (protocol ids as in the results path, e.g.
 #           mlp_probe or mlp_probe.identity30.joint), summary protocol (the summary page), primary cell,
 #           required cells (eval_split, subset, metric, source), optional derived averages and optional
-#           `split_replicates: true` (one split per run seed, tag seed<k>; see npass below).
+#           `split_replicates: true` (one split per run seed, tag seed<k>; see npass below). A cell may carry a
+#           `note` (a known property of the published data or protocol); reports print it beside the score.
 schema_version: 1
 
 metrics:
@@ -113,7 +114,8 @@ tasks:
     kind: multiclass
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
-    primary: {eval_split: cb513, subset: all, metric: accuracy}
+    primary: {eval_split: cb513, subset: all, metric: accuracy,
+              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; the score includes it (the splits and scores are kept as published)"}
     # Per residue, over the residues of each test set that have a structure; see residue_coverage (below 1 = a subset of
     # the literature set). Literature Q3 on CB513: PEER ESM-1b* 83.14 (frozen, 2-layer MLP), ProtTrans, Ankh; macro-F1 is
     # listed by another group's sheet, no paper row is attached to it here.
@@ -132,7 +134,8 @@ tasks:
     kind: multiclass
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
-    primary: {eval_split: cb513, subset: all, metric: accuracy}
+    primary: {eval_split: cb513, subset: all, metric: accuracy,
+              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; the score includes it (the splits and scores are kept as published)"}
     # Literature Q8 on CB513: ESM-1b paper T4 71.6 (BiLSTM head), ProtTrans SOM T8, Ankh T13, TAPE Table S2 (PEER reports Q3 only).
     required:
       - {eval_split: cb513, subset: all, metric: accuracy, source: "TAPE Table S2; ESM-1b T4; ProtTrans SOM T8; Ankh T13"}
@@ -217,7 +220,18 @@ tasks:
       - {eval_split: test, subset: all, metric: mae, source: "Uni-Mol T2; MoleculeNet T3"}
       - {eval_split: test, subset: all, metric: rmse, source: "MoleculeNet T3"}
   mn_qm8: *mn_reg_mae
-  mn_qm9: *mn_reg_mae
+  # QM9: HOMO, LUMO and gap in Hartree on the Uni-Mol split (three targets). Uni-Mol T2 reports MAE on this protocol;
+  # RMSE is an additional metric (MoleculeNet T3 reports MAE for QM9 under its own random split and target set).
+  mn_qm9:
+    family: molecule_property
+    kind: multitarget_regression
+    target_unit: hartree
+    required_protocols: [mlp_probe]
+    summary_protocol: mlp_probe
+    primary: {eval_split: test, subset: all, metric: mae}
+    required:
+      - {eval_split: test, subset: all, metric: mae, source: "Uni-Mol T2 (HOMO, LUMO, gap; mean over the three targets)"}
+      - {eval_split: test, subset: all, metric: rmse, source: "additional metric; no paper reports it on this protocol"}
   # NPASS (NaFM Table 2): RMSE is the paper's metric; MAE is an extra. The unit of activity_value is not documented.
   # split_replicates: the random split is redrawn per run seed (tag seed<k> = the split of seed k); the seeds of one
   # cell are the runs of the different tags, so reports group the tags into one setting.
