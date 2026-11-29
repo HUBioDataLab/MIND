@@ -34,6 +34,9 @@ tabulate==0.10.0
 tqdm==4.67.1
 requests==2.33.0
 scipy==1.16.0
+matplotlib==3.10.5
+joblib==1.5.1
+msgpack==1.1.1
 
 # LMDB readers (UniMol pretraining preprocessing, LBA and MoleculeNet downstream data)
 lmdb==3.0.0

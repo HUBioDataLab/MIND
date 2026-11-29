@@ -98,6 +98,12 @@ pip install -r requirements.txt
 pip install flash-attn==2.8.0.post2 --no-build-isolation
 ```
 
+`environment/lock.txt` pins every package (including transitive ones and the FlashAttention
+wheel). Install from it to reproduce the reported results and to keep every model size of a
+scaling series on identical software; see [environment/README.md](environment/README.md), and
+check an installation with `make env-check`. `requirements.txt` lists the direct dependencies
+only and pins newer patched releases for six of them.
+
 `pip install -r requirements-dev.txt` additionally installs `pytest`. Versions are pinned
 to the reference environment; other CUDA/torch combinations
 need matching PyG and FlashAttention builds. `rdkit-pypi` ships wheels only up to

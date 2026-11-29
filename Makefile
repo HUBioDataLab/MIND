@@ -131,12 +131,16 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train test-unit stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
+.PHONY: train test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
 
 PLAN_EPOCHS ?= 5
 
 test-unit:
 	$(CONDA_RUN) python -m pytest -q $(PYTEST_ARGS)
+
+# Compare the active environment with environment/lock.txt (CPU, read-only); ENV_CHECK_ARGS="--warn|--import-check".
+env-check:
+	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python tools/env_check.py $(ENV_CHECK_ARGS)
 
 # Natural batch plan of the first PLAN_EPOCHS epochs from chunk metadata (CPU, reads only);
 # fails when a fixed epoch_num_batches would be exceeded. Run it before a long run.
@@ -645,6 +649,7 @@ help:
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
 	@echo "    make test-unit                       Run the complete unit-test suite"
+	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"
 	@echo "    make eval-pretrain CKPT=<ckpt> SPLIT=test GPU=<id> OUT=<new dir>  Offline checkpoint eval (GPU)"
 	@echo "    make eval-counterfactual CKPT=<ckpt> SPLIT=test GPU=<id> OUT_ROOT=<new dir>  UniMol counterfactual sweep (GPU)"
 	@echo ""
