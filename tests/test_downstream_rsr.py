@@ -823,7 +823,7 @@ def test_finetune_selects_epochs_by_mean_puzzle_spearman_and_writes_ranking_metr
     recomputed = M.evaluate_ranking_regression(labels, scores, np.array(["rp03"] * 4))
     assert recomputed["global"]["rmse"] == pytest.approx(metrics["test"]["global"]["rmse"], rel=1e-6)
     random_out, = finetune.run(finetune_args("rsr", outputs, data_root=tmp_path / "data", epochs=1, random_init=True))
-    assert "lr_encoder 0.0003" in (random_out / "run.log").read_text()
+    assert f"lr_encoder {config['finetune']['lr_encoder_random_init']:g}" in (random_out / "run.log").read_text()
 
 
 def test_ds_run_knows_the_rna_modality_and_the_rsr_unit():
