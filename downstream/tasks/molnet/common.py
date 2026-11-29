@@ -27,7 +27,6 @@ accepts numpy array reconstruction; any other global raises ``pickle.UnpicklingE
 from __future__ import annotations
 
 import csv
-import io
 import json
 import pickle
 import re
@@ -45,6 +44,7 @@ import yaml
 from data_loading.data_root import expand_data_root
 from data_loading.atom_position_vocab import RARE_ATOMIC_NUMBER
 from data_loading.cache_to_pyg import element_to_atomic_number
+from data_loading.unimol_lmdb import load_record
 from downstream.common import complex_graph as cg
 from downstream.common.provenance import record_process_run
 
@@ -172,23 +172,6 @@ def lmdb_path(config: dict, split: str) -> Path:
 # ---------------------------------------------------------------------------
 # LMDB reading (restricted unpickler)
 # ---------------------------------------------------------------------------
-
-class _NumpyOnlyUnpickler(pickle.Unpickler):
-    ALLOWED = {
-        ("numpy.core.multiarray", "_reconstruct"), ("numpy.core.multiarray", "scalar"), ("numpy", "ndarray"),
-        ("numpy", "dtype"), ("numpy._core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "scalar"),
-        ("numpy.core.numeric", "_frombuffer"), ("numpy._core.numeric", "_frombuffer"),
-    }
-
-    def find_class(self, module, name):
-        if (module, name) in self.ALLOWED:
-            return super().find_class(module, name)
-        raise pickle.UnpicklingError(f"blocked global {module}.{name} in an LMDB value (numpy arrays only)")
-
-
-def load_record(raw: bytes) -> object:
-    return _NumpyOnlyUnpickler(io.BytesIO(raw)).load()
-
 
 def iter_lmdb(path: Path, *, expected: int) -> Iterator[Tuple[int, object]]:
     """Yield ``(index, record)`` for keys ``b"0" .. b"N-1"``; the entry count must equal ``expected``."""

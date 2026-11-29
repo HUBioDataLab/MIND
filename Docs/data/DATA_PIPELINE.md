@@ -97,11 +97,12 @@ manifest) and `filter_dataset.py` (a legacy length filter with hard-coded paths,
 workflow.
 
 COCONUT is built from the raw 3D SDF by one recorded command, `make build-coconut` (see
-[COCONUT build](#coconut-build)). UniMol still uses the two-stage pipeline orchestrated by
-[`data_loading/process_chunked_dataset.py`](../../data_loading/process_chunked_dataset.py).
-It creates a universal cache with
-[`data_loading/cache_universal_datasets.py`](../../data_loading/cache_universal_datasets.py)
-and converts it with [`data_loading/cache_to_pyg.py`](../../data_loading/cache_to_pyg.py).
+[COCONUT build](#coconut-build)), and UniMol from the raw LMDB shards by `make build-unimol` (see
+[UniMol build](UNIMOL_BUILD.md)). The two-stage pipeline orchestrated by
+[`data_loading/process_chunked_dataset.py`](../../data_loading/process_chunked_dataset.py)
+(universal cache with
+[`data_loading/cache_universal_datasets.py`](../../data_loading/cache_universal_datasets.py), then
+[`data_loading/cache_to_pyg.py`](../../data_loading/cache_to_pyg.py)) remains for the other datasets.
 
 Data processing is separate from training: the scripts above run on their own
 (`make build-edge-free` for protein and RNA) and never start a training run.
@@ -192,8 +193,8 @@ semantics and source immutability.
 
 `cache_universal_datasets.py` streams molecules into pickle rather than holding
 the whole source corpus in RAM. `cache_to_pyg.py` converts each molecule to a
-PyG graph (radius-graph edges) and writes the collated chunk; this is the route for
-UniMol and COCONUT. Protein and RNA do not use it: `make build-edge-free` writes
+PyG graph (radius-graph edges) and writes the collated chunk; the UniMol and COCONUT builders
+use its conversion. Protein and RNA do not use it: `make build-edge-free` writes
 edge-free chunks and the runtime rebuilds the three-tier protein graph (see
 [hybrid edges](../architecture/HYBRID_EDGES.md)).
 
