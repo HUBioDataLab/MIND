@@ -586,7 +586,8 @@ def _chunk_files(chunk_dir: Path) -> tuple[Path, Path]:
     return pts[0], sidecar
 
 
-def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = None) -> dict:
+def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = None,
+                 reason_names: dict = REASON_NAMES, label: str = "COCONUT") -> dict:
     """Check the finished build against its plan and record books; raise on any gap.
 
     Reads only files: the manifest (raw count, parameters), the plan, the rejected list and
@@ -611,7 +612,7 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
     rejected_by_reason = {
         reason: int(count) for reason, count in rejected["reason"].value_counts().items()
     }
-    for reason in REASON_NAMES.values():
+    for reason in reason_names.values():
         if rejected_by_reason.get(reason, 0) != manifest["counts"]["rejected_by_reason"][reason]:
             errors.append(f"rejected count for {reason} differs from the manifest")
 
@@ -684,7 +685,7 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
         errors.append(f"{failed_total} failures exceed {limit:.4%} of the {len(plan)} planned records")
     if errors:
         raise BuildVerificationError(
-            f"{len(errors)} problems in the COCONUT build {dest_prefix}:\n  " + "\n  ".join(errors[:50])
+            f"{len(errors)} problems in the {label} build {dest_prefix}:\n  " + "\n  ".join(errors[:50])
         )
 
     molecules = plan.groupby("split")["molecule"].nunique()
@@ -692,7 +693,7 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
         per_split[split]["unique_molecules"] = int(molecules.get(split, 0))
     return {
         "raw_records": raw_records, "rejected": int(len(rejected)),
-        "rejected_by_reason": {reason: rejected_by_reason.get(reason, 0) for reason in REASON_NAMES.values()},
+        "rejected_by_reason": {reason: rejected_by_reason.get(reason, 0) for reason in reason_names.values()},
         "failed": failed_total, "built": built_total, "kept_records": int(len(plan)),
         "chunks_planned": chunks_planned, "chunks_built": chunks_built,
         "unique_molecules": int(plan["molecule"].nunique()),

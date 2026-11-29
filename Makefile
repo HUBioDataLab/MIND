@@ -111,7 +111,6 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 #   make build-edge-free DOMAIN=protein MANIFEST=<csv> RAW_DIR=<dir> \
 #        DEST_PREFIX=<new prefix> CHUNK_SIZE=4000 WORKERS=32
 #   Optional: SPLIT_GROUP=pdb-entry (RNA), BUILD_ARGS="--no-split --chunks 0"
-# UniMol still uses data_loading/process_chunked_dataset.py.
 #
 # Raw COCONUT 3D SDF (or the official zip) -> recorded, resumable stored-edge chunks
 # (data_loading/build_coconut.py): filters with per-reason counts, molecule-level
@@ -121,12 +120,18 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 # Runs detached; the log is <LOG_MONTH_DIR>/build_coconut_<date>_<time>.log.
 #   make build-coconut INPUT=<coconut.sdf|coconut.zip> DEST_PREFIX=<new prefix> WORKERS=32
 #   Optional: BUILD_ARGS="--chunk-size 5000 --max-records 20000"
+#
+# Raw Uni-Mol LMDB shards -> recorded chunks (data_loading/build_unimol.py); detached, no overwrite.
+#   make build-unimol INPUT="<train.lmdb> [<valid.lmdb>]" DEST_PREFIX=<new prefix> WORKERS=32
+#   Optional: BUILD_ARGS="--chunk-size 20000 --max-records 20000"
+# First N samples of existing chunks vs. rebuilt from the shards (detached):
+#   make compare-unimol INPUT=<lmdb ...> CHUNKS=<chunk dir ...> NUM=100 REPORT=<new json>
 # ===================================================================
 
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train test-unit stop status logs help build-edge-free rna-prepare build-coconut check-epoch-plan eval-pretrain eval-counterfactual
+.PHONY: train test-unit stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
 
 PLAN_EPOCHS ?= 5
 
@@ -246,6 +251,21 @@ build-coconut:
 	$(CONDA_RUN) setsid nohup python -u -m data_loading.build_coconut \
 		--input "$(INPUT)" --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
 		> $(LOG_MONTH_DIR)/build_coconut_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
+build-unimol:
+	@test -n "$(INPUT)" -a -n "$(DEST_PREFIX)" || { echo "ERROR: set INPUT (LMDB shards) and DEST_PREFIX"; exit 1; }
+	@mkdir -p $(LOG_MONTH_DIR)
+	$(CONDA_RUN) setsid nohup python -u -m data_loading.build_unimol \
+		--input $(INPUT) --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
+		> $(LOG_MONTH_DIR)/build_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
+NUM ?= 100
+compare-unimol:
+	@test -n "$(INPUT)" -a -n "$(CHUNKS)" -a -n "$(REPORT)" || { echo "ERROR: set INPUT, CHUNKS and REPORT (new json)"; exit 1; }
+	@mkdir -p $(LOG_MONTH_DIR)
+	$(CONDA_RUN) setsid nohup python -u -m data_loading.compare_unimol_chunks \
+		--input $(INPUT) --chunk-dir $(CHUNKS) --num-molecules $(NUM) --report "$(REPORT)" \
+		> $(LOG_MONTH_DIR)/compare_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
 
 # Offline evaluation of a frozen checkpoint (GPU workload, user-started). Masks and the batch
 # plan depend only on the data selection, split and seed, so checkpoints evaluated with the same
@@ -672,5 +692,9 @@ help:
 	@echo "                                         RNA3DB release -> raw_structures + manifest (detached, CPU)"
 	@echo "    make build-coconut INPUT=<sdf|zip> DEST_PREFIX=.. WORKERS=32"
 	@echo "                                         Raw COCONUT SDF -> recorded chunks (detached, no overwrite)"
+	@echo "    make build-unimol INPUT=\"<train.lmdb> [<valid.lmdb>]\" DEST_PREFIX=.. WORKERS=32"
+	@echo "                                         Raw Uni-Mol LMDB -> recorded chunks (detached, no overwrite)"
+	@echo "    make compare-unimol INPUT=<lmdb> CHUNKS=<chunk dirs> NUM=100 REPORT=<new json>"
+	@echo "                                         First N chunk samples vs. rebuilt from the LMDB (detached)"
 	@echo ""
 	@echo "  CONFIG shortcuts: m=multidomain_1m_coconut, f=fast"
