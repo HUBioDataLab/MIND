@@ -344,18 +344,21 @@ def data_root(tmp_path, monkeypatch):
 
 
 def test_real_registry_every_task_has_a_spec_and_shares_the_expected_archives(data_root, capsys):
-    from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, TASKS
+    from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, RNALIG_TASKS, TASKS
 
     infos = [prepare_all.inspect_task(name) for name in TASKS]
     assert all(i.spec is not None for i in infos), "every registered task needs download_spec"
     plan = prepare_all.build_plan(infos, [], [], free_bytes=lambda p: 10 ** 15)
     downloads = {s.tasks: s for s in plan.downloads}
     assert ("go_mf", "go_bp", "go_cc") in downloads and tuple(MOLNET_TASKS) in downloads
-    assert len(plan.downloads) == 9 and len(plan.processes) == 4 + 1 + len(MOLNET_TASKS) + len(NPASS_TASKS) + 1 + 1
-    # downloads: ec lba go fold reaction + mn + npass + rsr + ss; processes: those five + mn + npass + rsr + one shared by ss_q3 and ss_q8
+    assert tuple(RNALIG_TASKS) in downloads                     # one archive for both RNA-ligand tasks
+    assert len(plan.downloads) == 10
+    assert len(plan.processes) == 4 + 1 + len(MOLNET_TASKS) + len(NPASS_TASKS) + 1 + 1 + len(RNALIG_TASKS)
+    # downloads: ec lba go fold reaction + mn + npass + rsr + ss + rnalig; processes: those five + mn + npass + rsr + one
+    # shared by ss_q3 and ss_q8 + one per RNA-ligand task
     assert ("ss_q3", "ss_q8") in downloads and any(s.tasks == ("ss_q3", "ss_q8") for s in plan.processes)
     pinned = sum(a.bytes for s in plan.downloads for a in s.spec.archives if a.bytes)
-    assert 9.0 * GIB < pinned < 9.3 * GIB
+    assert 10.3 * GIB < pinned < 10.7 * GIB
     assert downloads[("reaction",)].state == "unavailable" and plan.errors == []
     assert all(s.state in ("todo", "unavailable", "blocked") for s in plan.steps)
     # named: refused loudly, nothing written

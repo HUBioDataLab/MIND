@@ -545,6 +545,29 @@ def evaluate_multitask_classification(labels: np.ndarray, scores: np.ndarray) ->
     }
 
 
+def evaluate_pair_classification(labels: np.ndarray, scores: np.ndarray) -> Dict[str, object]:
+    """Pooled ROC-AUC and PRC-AUC (average precision) over all pairs of one split (RNA-ligand binding, one 0/1 label per pair).
+
+    The ranking is over every pair at once, not per RNA or per ligand. A split with a single class has no ROC
+    curve: it raises (the caller records the reason), it is never scored as 0.5. ``pairs`` and ``positives`` are the
+    counts behind the numbers.
+    """
+    labels = np.asarray(labels).reshape(-1)
+    scores = np.asarray(scores, dtype=np.float64).reshape(-1)
+    if labels.shape != scores.shape or labels.size == 0:
+        raise ValueError(f"labels {labels.shape} and scores {scores.shape} must be equal non-empty vectors")
+    if not np.isin(labels, (0, 1)).all():
+        raise ValueError("pair labels must be 0 or 1")
+    if not np.isfinite(scores).all():
+        raise ValueError("scores contain NaN or inf")
+    positives = int(labels.sum())
+    if positives == 0 or positives == labels.size:
+        raise ValueError(f"all {labels.size} pairs of the split have label {int(labels[0])}; ROC-AUC needs both classes")
+    truth = labels.astype(int)
+    return {"roc_auc": float(roc_auc_score(truth, scores)), "prc_auc": float(average_precision_score(truth, scores)),
+            "pairs": int(labels.size), "positives": positives}
+
+
 # ---------------------------------------------------------------------------
 # RNA metrics (rnaglib core tasks; pure functions, no task code yet).
 #

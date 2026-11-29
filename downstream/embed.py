@@ -3,6 +3,7 @@
     python -m downstream.embed --task ec --model current_best --device cuda:0
     python -m downstream.embed --task lba --model current_best --device cuda:0 [--representation joint]
     python -m downstream.embed --task npass_ptp1b --model current_best --device cuda:0 --split-tag seed0
+    python -m downstream.embed --task rnalig_robin --model current_best --device cuda:0 --split-tag random
     python -m downstream.embed --task ec --model current_best --random-init --device cuda:0
     python -m downstream.embed --task ec --model esm2_t12_35M_UR50D --hf-cache-dir DIR --device cuda:0
     python -m downstream.embed --task ec --model saprot_650m_pdb --hf-cache-dir DIR --device cuda:0
@@ -14,7 +15,10 @@ the cache must describe the same processed split (sha256 and chain list).
 Writes ``outputs/downstream/<task>/<model_id>/embeddings/<split>.npz`` (chains,
 labels, one ``emb_<pooling>`` array per pooling) plus a ``.json`` provenance
 record; existing files are never overwritten. A task with one split per seed (NPASS) needs ``--split-tag seed<k>``
-and writes ``<tag>.<split>.npz``; LBA writes ``<split tag>.<representation>.<split>.npz``.
+and writes ``<tag>.<split>.npz``; LBA writes ``<split tag>.<representation>.<split>.npz``. A pair task (RNA-ligand) needs
+``--split-tag`` (one of its fixed splits), writes ``<tag>.<split>.npz`` and embeds the distinct RNA graphs and ligand graphs
+of the split once each; the stored feature of a pair is ``[r, l, r*l]`` (``pair_rna_index`` / ``pair_ligand_index`` name the
+entities).
 """
 
 from __future__ import annotations
@@ -65,6 +69,19 @@ def embed_split_mind(model, split, device, *, seed: int, poolings: Sequence[str]
     return {mode: split.chain_embeddings(np.stack(rows)) for mode, rows in per_sample.items()}
 
 
+def embed_pair_split(model, split, device, *, seed: int, poolings: Sequence[str], max_atoms: int):
+    """``({pooling: [pairs, 3D]}, extra arrays)`` of a pair split: ``[r, l, r*l]`` from the pooled distinct entities.
+
+    The RNA graphs and the ligand graphs are embedded in separate batches (one domain per batch); every entity once,
+    however many pairs use it.
+    """
+    rna = embed_split_mind(model, split.rna_view, device, seed=seed, poolings=poolings, max_atoms=max_atoms)
+    ligand = embed_split_mind(model, split.ligand_view, device, seed=seed, poolings=poolings, max_atoms=max_atoms)
+    arrays = {mode: split.pair_embeddings(rna[mode], ligand[mode]) for mode in poolings}
+    extra = {"pair_rna_index": split.rna_index, "pair_ligand_index": split.ligand_index}
+    return arrays, extra
+
+
 def embed_split_residues(model, split, device, *, seed: int, modes: Sequence[str], max_atoms: int):
     """Residue vectors of the labelled residues of a per-residue split.
 
@@ -108,7 +125,8 @@ def main(argv=None) -> int:
     parser.add_argument("--esm-batch-size", type=int, default=8)
     parser.add_argument("--threads", type=int, default=8, help="CPU threads for torch; the machine is shared with training runs")
     parser.add_argument("--split-tag", default=None,
-                        help="LBA: identity30 (default) | identity60; NPASS: seed<k> (required)")
+                        help="LBA: identity30 (default) | identity60; NPASS: seed<k> (required); RNA-ligand: one of "
+                             "random | rna | mol | both (required)")
     parser.add_argument("--representation", default=None, help="LBA only: joint (default) | separate")
     args = parser.parse_args(argv)
     if args.threads < 1:
@@ -123,16 +141,26 @@ def main(argv=None) -> int:
     if per_residue and (args.model in saprot.SAPROT_MODELS or args.model in esm2.ESM2_MODELS):
         parser.error("per-residue tasks (ss_q3, ss_q8) embed MIND snapshots only")
     replicated = split_replicates.is_replicated(config)
+    pair = bool(getattr(task, "PAIR", False))
+    if pair and (args.model in saprot.SAPROT_MODELS or args.model in esm2.ESM2_MODELS):
+        parser.error("pair tasks embed MIND snapshots only")
     if args.representation and args.task != "lba":
         parser.error("--representation applies to the lba task only")
-    if args.split_tag and args.task != "lba" and not replicated:
-        parser.error("--split-tag applies to the lba task and to tasks with one split per seed only")
+    if args.split_tag and args.task != "lba" and not replicated and not getattr(task, "SPLIT_TAGGED", False):
+        parser.error("--split-tag applies to the lba task, to tasks with fixed split tags and to tasks with one split "
+                     "per seed only")
     ProcessedSplit = task.ProcessedSplit
     split_kwargs, embedding_prefix = {}, ""
     if replicated:
         split_tag, representation = args.split_tag, None
         if split_tag not in config["split_tags"]:
             parser.error(f"--split-tag must be one of {config['split_tags']} (the split of run seed k is seed<k>)")
+        embedding_prefix = f"{split_tag}."
+        processed_dir = lambda cfg: task.processed_dir(cfg, split_tag)  # noqa: E731
+    elif getattr(task, "SPLIT_TAGGED", False):
+        split_tag, representation = args.split_tag, None
+        if split_tag not in config["split_tags"]:
+            parser.error(f"--split-tag must be one of {config['split_tags']} (the fixed splits of {args.task})")
         embedding_prefix = f"{split_tag}."
         processed_dir = lambda cfg: task.processed_dir(cfg, split_tag)  # noqa: E731
     elif args.task == "lba":
@@ -221,6 +249,12 @@ def main(argv=None) -> int:
         elif is_esm:
             arrays = {esm2.POOLING: esm2.embed_sequences(tokenizer, model, split.sequences, device,
                                                        batch_size=args.esm_batch_size)}
+        elif pair:
+            arrays, pair_extra = embed_pair_split(model, split, device, seed=seed, poolings=poolings,
+                                                  max_atoms=int(config["embedding"]["max_atoms_per_batch"]))
+            split_provenance = {"pair_feature": list(config["pair_feature"]), "rnas": len(split.rna_view),
+                                "ligands": len(split.ligand_view),
+                                "entities_sha256": dict(split.schema["entities_sha256"])}
         elif per_residue:
             arrays, masked_rows = embed_split_residues(model, split, device, seed=seed, modes=poolings,
                                                        max_atoms=int(config["embedding"]["max_atoms_per_batch"]))
@@ -231,7 +265,7 @@ def main(argv=None) -> int:
                                       max_atoms=int(config["embedding"]["max_atoms_per_batch"]))
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out, chains=split.row_chains if per_residue else np.array(split.chains), labels=np.asarray(split.labels),
-                 **{f"emb_{mode}": value for mode, value in arrays.items()})
+                 **{f"emb_{mode}": value for mode, value in arrays.items()}, **(pair_extra if pair else {}))
         record = dict(provenance, **split_provenance, split=split_name, split_tag=split_tag,
                       representation=representation, model_id=model_id, processed=str(source),
                       processed_sha256=processed_sha256, chains=len(split.chains),

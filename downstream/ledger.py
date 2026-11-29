@@ -44,7 +44,7 @@ CATALOG_PATH = Path(__file__).with_name("ledger_catalog.yaml")
 LEDGER_FILES = ("measurements", "models", "annotations", "ingests")
 STATUSES = ("valid", "superseded", "invalid", "caveat", "smoke")
 DOWNSTREAM_KINDS = ("multilabel", "multiclass", "regression", "multilabel_masked", "multitarget_regression",
-                    "ranking_regression")
+                    "ranking_regression", "pair_classification")
 PROBE_HEADS = {"linear_probe": "linear", "mlp_probe": "mlp", "sklearn_tuned": "sklearn_tuned"}
 # Models without a MIND checkpoint card: a Hugging Face baseline and the fingerprint baseline (downstream.baselines.ecfp).
 UNTRAINED_KINDS = ("hf_baseline", "fingerprint_baseline")
@@ -55,8 +55,8 @@ _TOP_KEYS = {"task", "kind", "model_id", "protocol", "pooling", "seed", "best_ep
 _CONTEXT_KEYS = {"num_proteins", "num_samples", "molecules", "num_classes_present", "macro_aupr_num_terms",
                  "macro_aupr_num_terms_skipped", "target_mean", "target_std", "num_tasks", "num_tasks_evaluated",
                  "num_tasks_skipped", "num_targets", "fmax_threshold", "num_puzzles", "num_residues", "literature_residues",
-                 "literature_chains", "evaluated_chains"}
-_SAMPLE_KEYS = ("num_proteins", "num_samples", "molecules", "num_residues")
+                 "literature_chains", "evaluated_chains", "pairs", "positives", "unseen_pairs"}
+_SAMPLE_KEYS = ("num_proteins", "num_samples", "molecules", "num_residues", "pairs")
 _LIST_KEYS = {"per_task", "per_task_prc_auc", "skipped_task_indices", "rmse_per_target", "mae_per_target",
               "num_labeled_per_target", "puzzles", "per_puzzle_num_samples", "per_puzzle_spearman_rho",
               "per_puzzle_pearson_r", "per_puzzle_top1_loss"}
@@ -66,7 +66,7 @@ _KIND_METRICS = {"multilabel": ("fmax", "pair_aupr", "top1_accuracy", "macro_aup
                  "multiclass": ("accuracy", "balanced_accuracy"),
                  "regression": ("rmse", "mae", "pearson_r", "spearman_rho"),
                  "multilabel_masked": ("roc_auc", "prc_auc"), "multitarget_regression": ("rmse", "mae"),
-                 "ranking_regression": ("spearman_rho", "pearson_r")}
+                 "ranking_regression": ("spearman_rho", "pearson_r"), "pair_classification": ("roc_auc", "prc_auc")}
 
 
 class LedgerError(RuntimeError):
@@ -130,6 +130,18 @@ def load_catalog(path: Path = CATALOG_PATH) -> dict:
                 raise ValueError(f"{path}: task {task!r} lacks {key!r}")
         if not isinstance(spec.get("split_replicates", False), bool):
             raise ValueError(f"{path}: task {task!r}: split_replicates must be true or false")
+        for context in spec.get("summary_context") or []:
+            if not {"label", "eval_split", "subset", "metric"} <= set(context) or context["metric"] not in metrics:
+                raise ValueError(f"{path}: task {task!r}: summary_context entries need label, eval_split, subset and a "
+                                 f"catalog metric, got {context}")
+        tags = spec.get("protocol_split_tags")
+        if tags is not None:
+            expected = [f"{protocol.split('.')[0]}.{tag}" for protocol in {p.split('.')[0] for p in spec["required_protocols"]}
+                        for tag in tags]
+            if (not isinstance(tags, list) or not tags or sorted(spec["required_protocols"]) != sorted(expected)
+                    or spec.get("split_replicates")):
+                raise ValueError(f"{path}: task {task!r}: protocol_split_tags {tags!r} must be a list whose tags, joined "
+                                 f"to the protocol heads, are exactly required_protocols {spec['required_protocols']}")
         if spec.get("split_replicates") and any("." in protocol for protocol in spec["required_protocols"]):
             raise ValueError(f"{path}: task {task!r} has per-seed splits; its protocols carry no split tag "
                              "(the tag follows from the seed)")
@@ -356,7 +368,8 @@ def _eval_blocks(metrics: dict, kind: str, where: str) -> list:
     blocks = [("val", "all", metrics["val"])]
     if kind == "multiclass":
         blocks += [(name, "all", block) for name, block in test.items()]
-    elif kind in ("multilabel_masked", "multitarget_regression"):
+    elif kind in ("multilabel_masked", "multitarget_regression", "pair_classification"):
+        # pair_classification: the "subsets" are the prior baselines (separate scorers on the same test pairs)
         unknown = set(test) - {"all", "subsets"}
         if unknown:
             raise ValueError(f"{where}: unexpected test keys {sorted(unknown)}")
@@ -592,6 +605,18 @@ def flatten_run(metrics_path: Path, catalog: dict, outputs_root: Optional[Path])
             raise ValueError(f"{where}: the protocol settings list seeds {settings_seeds!r}, which must contain seed "
                              f"{metrics['seed']} of this per-seed-split task")
         prov = {**prov, "expected_seeds": list(settings_seeds)}
+    fixed_tags = spec.get("protocol_split_tags")
+    if fixed_tags:
+        # fixed splits of a release: the tag of the metrics, the protocol qualifier and every embedding the probe read agree
+        wanted = metrics.get("split_tag")
+        if wanted not in fixed_tags or qualifiers != [wanted] or metrics.get("representation") is not None:
+            raise ValueError(f"{where}: task {task!r} has the fixed split tags {fixed_tags}; metrics split_tag {wanted!r} "
+                             f"and protocol {metrics['protocol']!r} must name one of them as the only qualifier")
+        for name, record in (config.get("embeddings") or {}).items():
+            built = Path(record["processed"]).parent.parent.name if record.get("processed") else None
+            if record.get("split_tag") != wanted or record.get("task") != task or built != wanted:
+                raise ValueError(f"{where}: embedding record {name!r} is for task {record.get('task')!r}, split tag "
+                                 f"{record.get('split_tag')!r}, processed under {built!r}; the result claims split tag {wanted!r}")
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": metrics["model_id"], "model_kind": prov["model_kind"],
         "model_sha256": prov["model_sha256"], "hf_revision": prov["hf_revision"], "hf_model": prov["hf_model"],

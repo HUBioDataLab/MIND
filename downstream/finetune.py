@@ -395,7 +395,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+PAIR_FINETUNE_MESSAGE = ("fine-tuning of pair tasks (two graphs per sample, one shared encoder) is not implemented; "
+                         "use the frozen probes (--heads linear,mlp)")
+
+
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if load_task(args.task).KIND == "pair_classification":
+        raise NotImplementedError(f"{args.task}: {PAIR_FINETUNE_MESSAGE}")
     if args.threads < 1:
         parser.error("--threads must be at least 1")
     for name in ("lr_encoder", "lr_head", "epochs", "patience"):
@@ -423,6 +429,8 @@ def run(args: argparse.Namespace) -> list:
     record = run_record()
     task = load_task(args.task)
     kind = task.KIND
+    if kind == "pair_classification":
+        raise NotImplementedError(f"{args.task}: {PAIR_FINETUNE_MESSAGE}")
     per_residue = bool(getattr(task, "PER_RESIDUE", False))
     config = task.load_task_config(task.TASK_YAML, data_root=args.data_root)
     settings = resolve_settings(config["finetune"], random_init=args.random_init,

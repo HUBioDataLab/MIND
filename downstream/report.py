@@ -102,6 +102,56 @@ def _stat(values):
     return {"mean": float(np.mean(values)), "std": float(np.std(values)), "n": len(values)}
 
 
+PAIR_NOTE = (
+    "RNA-ligand binding (GerNA-Bind release; one 0/1 label per (RNA, ligand) pair; the four shipped splits are separate "
+    "rows, tagged in the protocol). Frozen-encoder probes on [r, l, r*l]. Test ROC-AUC and PRC-AUC are pooled over all pairs "
+    "(higher is better); PRC-AUC depends on the class balance, which differs between splits. Read every value against the "
+    "prior baselines in the same row: the train positive rate of the pair's RNA and of its ligand (no structure, no model; an "
+    "entity absent from train gets the global rate, `unseen` counts those test pairs) and the probe head on the ligand vector "
+    "or the RNA vector alone. A model that does not clear them shows no pair-specific signal. No confidence interval: pairs "
+    "share RNAs and ligands, so a pair bootstrap is invalid; the spread is over probe seeds only.")
+PAIR_BASELINES = (("baseline_rna_rate", "RNA rate"), ("baseline_ligand_rate", "ligand rate"),
+                  ("baseline_ligand_only", "ligand-only head"), ("baseline_rna_only", "RNA-only head"))
+
+
+def _pair_row(model_id: str, protocol: str, runs: list) -> dict:
+    """Row of a pair-classification probe over its seeds: pooled ROC-AUC / PRC-AUC and the prior baselines of the test split."""
+    row = {"kind": "pair_classification", "model_id": model_id, "protocol": protocol,
+           "seeds": sorted(run["seed"] for run in runs), "split_tag": sorted({run.get("split_tag") for run in runs}),
+           "val_roc_auc": _stat([run["val"]["roc_auc"] for run in runs]),
+           "test_roc_auc": _stat([run["test"]["all"]["roc_auc"] for run in runs]),
+           "test_prc_auc": _stat([run["test"]["all"]["prc_auc"] for run in runs]),
+           "test_pairs": sorted({run["test"]["all"]["pairs"] for run in runs}),
+           "test_positives": sorted({run["test"]["all"]["positives"] for run in runs}), "baselines": {}}
+    for name, _ in PAIR_BASELINES:
+        blocks = [run["test"].get("subsets", {}).get(name) for run in runs]
+        if any(block is None for block in blocks):
+            raise ValueError(f"{model_id}/{protocol}: a run lacks the prior baseline {name!r}; rerun the probe with the "
+                             "current code (the baselines are part of every pair-classification result)")
+        row["baselines"][name] = {
+            "roc_auc": _stat([block.get("roc_auc") for block in blocks]),
+            "prc_auc": _stat([block.get("prc_auc") for block in blocks]),
+            "unseen_pairs": sorted({block["unseen_pairs"] for block in blocks if "unseen_pairs" in block}),
+            "undefined": sorted({block["undefined"] for block in blocks if "undefined" in block})}
+    return row
+
+
+def pair_markdown(rows: list) -> str:
+    header = (["model_id", "protocol", "val ROC-AUC", "test ROC-AUC", "test PRC-AUC", "test pairs / positives"]
+              + [f"{label} ROC-AUC (unseen pairs)" for _, label in PAIR_BASELINES])
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    for row in rows:
+        cells = [row["model_id"], row["protocol"], _fmt(row["val_roc_auc"]), _fmt(row["test_roc_auc"]),
+                 _fmt(row["test_prc_auc"]), f"{'/'.join(map(str, row['test_pairs']))} / {'/'.join(map(str, row['test_positives']))}"]
+        for name, _ in PAIR_BASELINES:
+            entry = row["baselines"][name]
+            text = _fmt(entry["roc_auc"]) if entry["roc_auc"] is not None else "undefined: " + "; ".join(entry["undefined"])
+            unseen = f" (unseen {'/'.join(map(str, entry['unseen_pairs']))})" if entry["unseen_pairs"] else ""
+            cells.append(text + unseen)
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n\n" + PAIR_NOTE + "\n"
+
+
 def collect(task: str, root=None) -> list:
     base = outputs_root(root) / "downstream" / task
     groups = defaultdict(list)
@@ -113,6 +163,11 @@ def collect(task: str, root=None) -> list:
         if all(run.get("kind") in MASKED_KINDS for run in runs):
             rows.append(_masked_row(model_id, protocol, runs))
             continue
+        if all(run.get("kind") == "pair_classification" for run in runs):
+            rows.append(_pair_row(model_id, protocol, runs))
+            continue
+        if any(run.get("kind") == "pair_classification" for run in runs):
+            raise ValueError(f"{model_id}/{protocol}: runs of different kinds under one protocol")
         if all(run.get("kind") == "multiclass" for run in runs):
             test_splits = sorted({k for run in runs for k in run["test"]})
             row = {
@@ -323,6 +378,8 @@ def multiclass_markdown(task: str, rows: list) -> str:
 def to_markdown(task: str, rows: list) -> str:
     if rows and rows[0].get("kind") in MASKED_KINDS:
         return masked_markdown(rows, task)
+    if rows and rows[0].get("kind") == "pair_classification":
+        return pair_markdown(rows)
     if task in RANKING_TASKS:
         return ranking_markdown(task, rows)
     if task in REGRESSION_TASKS:

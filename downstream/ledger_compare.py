@@ -266,6 +266,9 @@ def _aligned(path: Path, eval_split: str, order: Optional[np.ndarray]):
 def _ci_reason(row: dict, spec: dict) -> Optional[str]:
     if spec.get("split_replicates"):
         return "the test molecules differ between seeds (one split per seed): no paired bootstrap over test samples"
+    if spec.get("kind") == "pair_classification":
+        return ("pairs share RNAs and ligands, so resampling pairs is not a valid bootstrap; a pair-level interval would "
+                "need resampling whole RNAs or ligands, which is not implemented")
     if row["eval_split"] == "val":
         return "validation labels are not in predictions.npz"
     if row["subset"] != "all":

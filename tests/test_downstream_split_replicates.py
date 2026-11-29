@@ -289,7 +289,7 @@ def test_embed_probe_and_finetune_refuse_a_tag_where_none_applies_or_one_is_miss
     monkeypatch.setenv("MIND_DATA_ROOT", str(tmp_path))
     with pytest.raises(SystemExit):
         embed.main(["--task", "ec", "--model", "x", "--split-tag", "seed0"])
-    assert "--split-tag applies to the lba task and to tasks with one split per seed only" in capsys.readouterr().err
+    assert "--split-tag applies to the lba task, to tasks with fixed split tags and to tasks with one split per seed only" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         embed.main(["--task", TASK, "--model", "x"])                      # the tag of an embedding set must be named
     assert "--split-tag must be one of ['seed0', 'seed1', 'seed2']" in capsys.readouterr().err

@@ -332,6 +332,10 @@ eval-counterfactual:
 #                                        md5 and sha256 pinned in npass/task.yaml; a file already in place is checked)
 #   make ds-process TASK=npass_ptp1b    (NPASS npass_ptp1b|ache|cox2|hivrt|tyrosinase|cyp3a4|mrp4|cox1, or TASK=npass for all 8;
 #   make ds-validate TASK=npass          RDKit conformers on the CPU, one split per seed 0 1 2; validate checks without writing)
+#   make ds-download TASK=rnalig_robin  (1.36 GiB GerNA-Bind release, one archive for rnalig_robin and rnalig_biosensor; read once,
+#                                        only CSVs, fasta, relaxed PDBs and logs are extracted, pickles never)
+#   make ds-process TASK=rnalig_robin   (or rnalig_biosensor, TASK=rnalig for both; CPU, WORKERS processes for the ligand
+#   make ds-validate TASK=rnalig         conformers; validate reads and checks without writing and prints the pins)
 #   make ds-embed TASK=ec MODEL=<snapshot|alias|esm2_t6_8M_UR50D|saprot_650m_pdb> GPU=<id> [RANDOM_INIT=1]
 #   make ds-probe TASK=ec MODEL_ID=<id> HEAD=linear|mlp [POOLING=mean_residues] [SEEDS="0 1 2"]
 #   make ds-finetune TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1] [SEEDS="0 1 2"] [OUTPUTS_ROOT=<dir>]
@@ -339,6 +343,8 @@ eval-counterfactual:
 #   make ds-report TASK=ec
 # LBA adds SPLIT_TAG=identity30|identity60 and REPRESENTATION=joint|separate to
 # ds-embed and ds-probe (ds-finetune takes SPLIT_TAG only; it is joint-only).
+# RNA-ligand pair tasks have four fixed splits (SPLIT_TAG=random|rna|mol|both): ds-embed and ds-probe need SPLIT_TAG, the
+#   probe protocol is mlp_probe.<tag>; fine-tuning of pair tasks is not implemented. ds-run runs the four tags itself.
 # NPASS has one split per seed (SPLIT_TAG=seed<k> is the split of run seed k): ds-embed needs SPLIT_TAG; ds-probe and
 # ds-finetune derive it from SEEDS; ds-run and ds-ecfp run every tag of SEEDS.
 # Results ledger (append-only JSONL + generated reports under MIND_RESULTS_ROOT, outside Git; CPU only;
@@ -363,7 +369,7 @@ eval-counterfactual:
 #   run longest first, FT_PER_GPU per GPU; every finished probe/fine-tune job is added to the ledger at once.
 #   PLAN=1 prints what would run and writes nothing. ds-run, ds-probe and ds-finetune run detached (setsid + nohup:
 #   closing the terminal does not stop them; the log ends with EXIT_CODE=<n>; make ds-status lists the logs);
-#   FOREGROUND=1 runs them in the terminal. TASKS=molnet stands for the 15 mn_* tasks, TASKS=npass for the 8 npass_* tasks (they may be combined: molnet,ec).
+#   FOREGROUND=1 runs them in the terminal. TASKS=molnet stands for the 15 mn_* tasks, TASKS=npass for the 8 npass_* tasks, TASKS=rnalig for the 2 rnalig_* tasks (they may be combined: molnet,ec).
 # ECFP4 fingerprint baseline of the MoleculeNet and NPASS tasks (downstream/baselines/ecfp.py; CPU only, no checkpoint):
 #   make ds-ecfp [TASKS=all|molnet|npass|mn_bbbp,mn_esol,...] [VARIANT=probe|tuned|both] [HEADS=linear,mlp] [PROBE_JOBS=1]
 #        [OUTPUTS_ROOT=<dir>] [PLAN=1] [NO_LEDGER=1] [FOREGROUND=1]
@@ -405,10 +411,11 @@ DS_LBA_ARGS := $(DS_SPLIT_TAG_ARGS) $(if $(strip $(REPRESENTATION)),--representa
 # NPASS tasks (npass_*, or npass for all eight) share the npass prepare module, which takes --task too.
 # Secondary structure (ss_q3, ss_q8) shares the ss prepare module; SS_ARGS passes --records-only (download) or
 # --max-failed-fraction F (process).
-DS_PREPARE_MODULE = $(if $(filter go_%,$(TASK)),go,$(if $(filter mn_%,$(TASK)),molnet,$(if $(filter npass npass_%,$(TASK)),npass,$(if $(filter ss_%,$(TASK)),ss,$(TASK)))))
-DS_MOLNET_ARGS = $(if $(filter mn_% npass npass_%,$(TASK)),--task $(TASK),)
-DS_PROCESS_ARGS = $(if $(filter mn_% npass npass_%,$(TASK)),$(DS_MOLNET_ARGS),$(if $(filter lba,$(TASK)),--threads $(DS_THREADS) $(if $(strip $(TAGS)),--tags $(TAGS),),--workers $(WORKERS) $(if $(filter ss_%,$(TASK)),$(SS_ARGS),)))
-DS_DOWNLOAD_ARGS = $(if $(filter mn_% npass_%,$(TASK)),$(DS_MOLNET_ARGS),$(if $(filter lba,$(TASK)),--threads $(DS_THREADS) $(if $(strip $(TAGS)),--tags $(TAGS),),$(if $(filter ss_%,$(TASK)),$(SS_ARGS),)))
+# RNA-ligand tasks (rnalig_*, or rnalig for both) share the rnalig prepare module (--task; process also takes --workers).
+DS_PREPARE_MODULE = $(if $(filter go_%,$(TASK)),go,$(if $(filter mn_%,$(TASK)),molnet,$(if $(filter npass npass_%,$(TASK)),npass,$(if $(filter rnalig rnalig_%,$(TASK)),rnalig,$(if $(filter ss_%,$(TASK)),ss,$(TASK))))))
+DS_MOLNET_ARGS = $(if $(filter mn_% npass npass_% rnalig rnalig_%,$(TASK)),--task $(TASK),)
+DS_PROCESS_ARGS = $(if $(filter rnalig rnalig_%,$(TASK)),$(DS_MOLNET_ARGS) --workers $(WORKERS),$(if $(filter mn_% npass npass_%,$(TASK)),$(DS_MOLNET_ARGS),$(if $(filter lba,$(TASK)),--threads $(DS_THREADS) $(if $(strip $(TAGS)),--tags $(TAGS),),--workers $(WORKERS) $(if $(filter ss_%,$(TASK)),$(SS_ARGS),))))
+DS_DOWNLOAD_ARGS = $(if $(filter mn_% npass_% rnalig_%,$(TASK)),$(DS_MOLNET_ARGS),$(if $(filter lba,$(TASK)),--threads $(DS_THREADS) $(if $(strip $(TAGS)),--tags $(TAGS),),$(if $(filter ss_%,$(TASK)),$(SS_ARGS),)))
 
 .PHONY: ds-snapshot ds-prepare ds-fetch-models ds-download ds-process ds-validate ds-leakage ds-embed ds-probe ds-finetune ds-report test-downstream \
 	ds-ledger-add ds-ledger-annotate ds-ledger-report ds-summary ds-missing ds-compare ds-ledger-verify ds-ledger-recompute \
@@ -540,13 +547,14 @@ PER_GPU ?= 1
 PROBE_JOBS ?= 1
 # Concurrent fine-tune jobs per GPU (separate processes and output directories; ledger adds stay sequential).
 FT_PER_GPU ?= 1
-# TASKS=molnet / TASKS=npass stand for the 15 MoleculeNet / 8 NPASS tasks (downstream.tasks.MOLNET_TASKS / NPASS_TASKS; a test keeps the lists equal).
+# TASKS=molnet / npass / rnalig stand for the 15 MoleculeNet / 8 NPASS / 2 RNA-ligand tasks (downstream.tasks.MOLNET_TASKS / NPASS_TASKS / RNALIG_TASKS; a test keeps the lists equal).
 MOLNET_TASKS := mn_bbbp,mn_bace,mn_clintox,mn_tox21,mn_toxcast,mn_sider,mn_hiv,mn_pcba,mn_muv,mn_esol,mn_freesolv,mn_lipo,mn_qm7,mn_qm8,mn_qm9
 NPASS_TASKS := npass_ptp1b,npass_ache,npass_cox2,npass_hivrt,npass_tyrosinase,npass_cyp3a4,npass_mrp4,npass_cox1
+RNALIG_TASKS := rnalig_robin,rnalig_biosensor
 _comma := ,
 _space := $(subst ,, )
 DS_RUN_TASKS = $(subst $(_space),$(_comma),$(strip $(foreach t,$(subst $(_comma), ,$(or $(strip $(TASKS)),all)),\
-	$(if $(filter molnet,$(t)),$(MOLNET_TASKS),$(if $(filter npass,$(t)),$(NPASS_TASKS),$(t))))))
+	$(if $(filter molnet,$(t)),$(MOLNET_TASKS),$(if $(filter npass,$(t)),$(NPASS_TASKS),$(if $(filter rnalig,$(t)),$(RNALIG_TASKS),$(t)))))))
 # $(1) = the model (MODEL, or each entry of MODELS).
 DS_RUN_CMD = python -u -m downstream.run_all --model "$(1)" $(if $(strip $(NAME)),--name "$(NAME)",) \
 	--tasks $(DS_RUN_TASKS) --gpus "$(GPU)" --per-gpu $(PER_GPU) --heads $(HEADS) --seeds $(SEEDS) \
@@ -623,7 +631,7 @@ help:
 	@echo "  Downstream (see downstream/README.md):"
 	@echo "    make ds-prepare [TASKS=all|molnet|ec,..] [EXCLUDE=\"reaction mn_pcba\"] [WORKERS=N] [PLAN=1]"
 	@echo "                                         Download + process the data of the selected tasks (CPU, network, detached)"
-	@echo "    make ds-run MODEL=<snapshot|ckpt> [NAME=<name>] GPU=<ids> [TASKS=all|molnet|npass|ec,go_mf,..] [PLAN=1]"
+	@echo "    make ds-run MODEL=<snapshot|ckpt> [NAME=<name>] GPU=<ids> [TASKS=all|molnet|npass|rnalig|ec,go_mf,..] [PLAN=1]"
 	@echo "                                         Embed + probe + ledger for one model (GPU, detached)"
 	@echo "                                         HEADS=linear,mlp,finetune adds fine-tuning; HEADS=finetune alone skips the probes"
 	@echo "    make ds-ecfp [TASKS=all|molnet|npass|mn_bbbp,..] [PLAN=1]   ECFP4 fingerprint baselines of the MoleculeNet and NPASS tasks (CPU, detached)"
@@ -633,6 +641,8 @@ help:
 	@echo "    make ds-validate TASK=go_mf          Re-check downloaded labels/splits (read-only)"
 	@echo "    MoleculeNet: make ds-download TASK=mn_bbbp (one archive for all mn_* tasks)"
 	@echo "         make ds-process TASK=mn_<bbbp|bace|clintox|tox21|toxcast|sider|hiv|pcba|muv|esol|freesolv|lipo|qm7|qm8|qm9>"
+	@echo "    RNA-ligand: make ds-download TASK=rnalig_robin (one archive for both); make ds-process TASK=rnalig (CPU)"
+	@echo "         make ds-embed TASK=rnalig_robin MODEL=<snapshot> GPU=<id> SPLIT_TAG=random|rna|mol|both   (probe: SPLIT_TAG too)"
 	@echo "    NPASS: make ds-download TASK=npass_ptp1b (one CSV for all npass_* tasks)"
 	@echo "         make ds-process TASK=npass_<ptp1b|ache|cox2|hivrt|tyrosinase|cyp3a4|mrp4|cox1> (or TASK=npass for all 8; one split per seed)"
 	@echo "         make ds-embed TASK=npass_ptp1b MODEL=<snapshot> GPU=<id> SPLIT_TAG=seed0   (per-seed split; probe and finetune use SEEDS)"

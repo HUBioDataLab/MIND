@@ -6,7 +6,9 @@
 # tasks:    kind (metrics.json `kind`), required protocols (protocol ids as in the results path, e.g.
 #           mlp_probe or mlp_probe.identity30.joint), summary protocol (the summary page), primary cell,
 #           required cells (eval_split, subset, metric, source), optional derived averages and optional
-#           `split_replicates: true` (one split per run seed, tag seed<k>; see npass below).
+#           `split_replicates: true` (one split per run seed, tag seed<k>; see npass below) and optional
+#           `protocol_split_tags: [...]` (fixed splits of the release, one result set per tag; the tag is the last part of the
+#           protocol id, e.g. mlp_probe.rna, and the required protocols must be exactly the heads joined to the tags).
 schema_version: 1
 
 metrics:
@@ -239,6 +241,28 @@ tasks:
   npass_cyp3a4: *npass
   npass_mrp4: *npass
   npass_cox1: *npass
+  # RNA-ligand binding (Robin, Biosensor; GerNA-Bind release): pooled test ROC-AUC over all pairs is the primary metric of
+  # the four shipped splits (random, RNA, mol = ligand fingerprint, both). PRC-AUC is an extra. The prior baselines of every
+  # result are stored as test subsets: the train positive rate of the pair's RNA (baseline_rna_rate) and of its ligand
+  # (baseline_ligand_rate), with their unseen-pair counts, and the head on the ligand vector only / the RNA vector only
+  # (baseline_ligand_only, baseline_rna_only). The two frequency priors are required cells (a split they cannot score has an
+  # explicit undefined reason) and the summary shows them beside the headline cell (summary_context).
+  rnalig_robin: &rnalig
+    family: rna_ligand
+    kind: pair_classification
+    protocol_split_tags: [random, rna, mol, both]
+    required_protocols: [mlp_probe.random, mlp_probe.rna, mlp_probe.mol, mlp_probe.both]
+    summary_protocol: mlp_probe.random
+    primary: {eval_split: test, subset: all, metric: roc_auc}
+    summary_context:       # cells shown beside the headline of the summary (label -> cell)
+      - {label: "RNA-rate prior", eval_split: test, subset: baseline_rna_rate, metric: roc_auc}
+      - {label: "ligand-rate prior", eval_split: test, subset: baseline_ligand_rate, metric: roc_auc}
+    required:
+      - {eval_split: test, subset: all, metric: roc_auc, source: "RiboSphere Table 3 (AUROC, four splits); GerNA-Bind pooled test AUROC"}
+      - {eval_split: test, subset: all, metric: prc_auc, source: "extra (average precision); no paper table attached"}
+      - {eval_split: test, subset: baseline_rna_rate, metric: roc_auc, source: "this repository: train positive rate of the pair's RNA"}
+      - {eval_split: test, subset: baseline_ligand_rate, metric: roc_auc, source: "this repository: train positive rate of the pair's ligand"}
+  rnalig_biosensor: *rnalig
   pretrain_eval:
     family: pretraining
     kind: pretrain_eval

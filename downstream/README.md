@@ -14,6 +14,7 @@ for MIND encoders.
 | `rsr` | ranking regression, RMSD of 3D RNA models | ATOM3D RNA Structure Ranking (Zenodo 4961085, candidates split by time): FARFAR2-Puzzles models of 21 RNA-Puzzles, 12,479 / 4,000 / 4,000 models (train / val / test; 13 / 4 / 4 puzzles) | mean per-puzzle Spearman (higher) |
 | `mn_bbbp` ... `mn_qm9` (15 MoleculeNet tasks) | `multilabel_masked` (BBBP, BACE, ClinTox, Tox21, ToxCast, SIDER, HIV, PCBA, MUV) or `multitarget_regression` (ESOL, FreeSolv, Lipo, QM7, QM8, QM9) | Uni-Mol LMDB release, scaffold split as shipped; first conformer, hydrogens dropped, no cropping | ROC-AUC + PRC-AUC (classification); RMSE + MAE (regression; primary: RMSE for ESOL/FreeSolv/Lipo, MAE for QM7/QM8/QM9; QM9 has three targets, HOMO, LUMO and gap, in Hartree) |
 | `npass_ptp1b`, `npass_ache`, `npass_cox2`, `npass_hivrt`, `npass_tyrosinase`, `npass_cyp3a4`, `npass_mrp4`, `npass_cox1` (8 NPASS tasks) | `multitarget_regression`, one target | NaFM data release (Figshare 10.6084/m9.figshare.28980254.v1, `regression_data.csv`, CC BY 4.0), 612 / 341 / 189 (paper: 190) / 186 / 186 / 178 / 177 / 140 molecules; random 80/10/10 split of the NaFM reference code, one per seed (0, 1, 2); RDKit ETKDGv3 + MMFF94 conformer, hydrogens dropped | RMSE (primary) + MAE |
+| `rnalig_robin`, `rnalig_biosensor` | `pair_classification`, one 0/1 label per (RNA, ligand) pair | GerNA-Bind release (Zenodo 17770641, `data.tar.gz`, CC-BY-4.0 record): Robin 26 RNAs x 1,908 ligands, 46,557 pairs; Biosensor 191 RNAs x 89 ligands, 16,999 pairs; four shipped splits per data set (random, RNA, mol, both), RNA graphs from the RhoFold+ models of the release | pooled test ROC-AUC (higher), PRC-AUC extra |
 
 ## Quick use
 
@@ -116,6 +117,71 @@ neighbours). The probe trains a masked BCE head (classification) or a masked MSE
 (regression), selects the epoch by the primary metric and also reports the QC-flagged subsets of the test set.
 `downstream.finetune` fine-tunes both kinds with the same losses and metrics. Embedding with a MIND checkpoint requires CUDA and a checkpoint trained with
 `geometry_neutral_virtual_slots` (protein flag set).
+
+### RNA-ligand binding (`rnalig_*`)
+
+Binding specificity of the Robin and Biosensor data sets of the GerNA-Bind release: is a given RNA / small molecule pair a
+binder. `make ds-download TASK=rnalig_robin` fetches the pinned archive once for both tasks (size, md5 and sha256 pinned in
+`downstream/tasks/rnalig/task.yaml`). A new download is written to `data.tar.gz.partial` under a lock file and gets its final
+name only after the pins verify. The archive is read in one streaming pass that extracts only the CSVs, fasta, relaxed PDB
+models and logs into a staging directory, together with `MANIFEST.json` (size and sha256 of every extracted file, read from the
+verified archive) and `archive_members.tsv` (what was skipped); one rename publishes the staging directory as
+`<source_root>/raw/extracted`. Every other archive member, the pickles in particular, is neither extracted nor loaded. An
+existing tree is checked against its manifest (rebuilt from the archive when only the manifest is missing, and the tree must
+then match it file by file), and `validate` and `process` verify the tree against the manifest first, so edited CSVs or models
+fail even when every count and split axis still holds. `download --recover` (`python -m downstream.tasks.rnalig.prepare download
+--task rnalig_robin --recover`) removes the leftovers of an interrupted download or extraction. `make ds-validate TASK=rnalig_robin`
+is the read-only check (CSV schema and labels, identical pair sets of the random / RNA / mol files, `both` a subset, the RNA
+axis disjoint in the `rna` and `both` splits and the ligand axis disjoint in `mol` and `both`, fasta, model-vs-fasta
+sequence, RNA completeness, SMILES); a data set whose counts are not pinned prints the block to paste into task.yaml and
+`process` refuses to run before. `make ds-process TASK=rnalig` writes
+`<data_root>/processed/entities/<revision>/{rna,ligand}.pt` (one compact RNA graph per RNA and one RDKit ETKDGv3 + MMFF94
+conformer per SMILES, hydrogens dropped, all fragments kept, a failed embedding kept as flat 2-D coordinates and counted) and
+per split tag `processed/<tag>/<revision>/{train,valid,test}.pt` (indices and labels), with `qc_<split>.json/.tsv`.
+
+Limits of the ligand input: the conformer is the NPASS routine (ETKDGv3 seed 0, one thread, MMFF94; a molecule without MMFF
+parameters keeps the ETKDG geometry and a not-converged optimization keeps the coordinates it stopped at), and the fragments
+of a salt share one spatial graph, so their relative placement is arbitrary conformer geometry; whether results depend on
+it was not measured.
+
+The CSV `rna` column is the sequence (the id comes from the fasta) and the ligand is its SMILES. RNA structures are
+single-sequence RhoFold+ predictions and ligands are one conformer each: there is no complex, so the task tests whether the
+pooled RNA and ligand embeddings carry binding information, not binding geometry. Each pair is embedded as `[r, l, r*l]`
+(pooled RNA vector, pooled ligand vector, their product; the distinct RNA and ligand graphs of a split are encoded once each).
+`embed` and `probe` take `--split-tag random|rna|mol|both` (required); the protocol of a result is `<head>_probe.<tag>`;
+`ds-run` schedules the four tags. Before a head is fitted, `probe` ties every embedding file to the processed split it claims
+to come from (task, checkpoint, split tag, split, processed file hash, entity-file hashes, and pair ids, labels and both entity
+index arrays equal to the processed split, in order), requires no pair shared by two splits and the entity axes disjoint that
+the tag promises; `ds-run` applies the same sidecar checks before it reuses an embedding, and the ledger refuses results whose
+split tag, protocol and embedding records disagree. Fine-tuning of pair tasks is not implemented: naming such a task together
+with the `finetune` head is an error, and `TASKS=all` with `finetune` skips the pair units with an "unsupported mode" line.
+
+The split tags are the shipped ones; their names are not guarantees beyond the checked axes. The `random` tag is not pair-random:
+in Robin, the validation split has 1 of 394 ligand ids (1 of 7,449 pairs) in train, while 80.4 % of the test pairs have a
+ligand that occurs in train (1,506 of 1,896 test ligands) and every RNA occurs in train; Biosensor `random` is the mirror
+image on the RNA axis (1 of 39 validation RNAs in train, 153 of 191 test RNAs, 79.2 % of the test pairs). The `rna`, `mol` and
+`both` tags keep the named axes disjoint across all three splits (checked at `validate`); the homology and fingerprint thresholds
+behind them are not documented, and the other axis is shared between the splits.
+
+Reading the numbers: the headline is the pooled test ROC-AUC over all pairs of a split (PRC-AUC is an extra; it depends on the
+class balance, which differs between splits). Every probe result also stores four prior baselines under `test.subsets`: the
+train positive rate of the pair's RNA (`baseline_rna_rate`) and of its ligand (`baseline_ligand_rate`), each with its count of
+unseen test pairs (an entity absent from train gets the global train rate), and the same head on `l` or `r` alone
+(`baseline_ligand_only`, `baseline_rna_only`). They need no structure; they are required cells of the catalog (a baseline that
+cannot be scored carries its reason), appear next to the headline in `summary.md` and in the task tables, and `make ds-report
+TASK=rnalig_robin` prints them in the same row as the model's ROC-AUC. Robin has 26 RNAs, so on the random and mol splits an
+RNA-identity lookup already scores about 0.64; Biosensor has 89 ligands, and the ligand frequency prior alone scores 0.84 on
+`random` and 0.78 on `rna`. Confidence intervals and `ds-compare` bootstraps over pairs are not valid (pairs share RNAs and
+ligands); the comparison reports no bootstrap interval for these tasks. Literature rows are RiboSphere's reproductions of each
+baseline (end-to-end training with the authors' recipes, seed count not reported, different protocol), shown beside the
+results of the matching split tag; the Robin release counts differ from the paper text (46,557 pairs and 1,908 ligands against
+46,052 and 1,893), so equal split names do not make the test populations the same.
+
+`downstream/common/sequence_leakage.py` screens the RNA sequences against the pretraining RNA chains (data audit, run on request).
+`--mode exhaustive` (default) aligns every query against every chain (guarantee: the score-optimal local alignment of each pair
+is checked against the identity and coverage thresholds); `--mode heuristic` prefilters by shared k-mers and reports
+`no_hit_detected` with its parameters, which is weaker than "unseen". The plan rows must be the positions of each chunk exactly
+once and carry the chunk's own ids.
 
 ### NPASS (`npass_*`)
 

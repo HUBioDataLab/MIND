@@ -20,6 +20,7 @@ import argparse
 import csv
 import io
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -214,11 +215,18 @@ def _cell_order(spec: dict, rows: list) -> list:
     return required + present
 
 
-def _literature_cell(state: dict, task: str, eval_split: str, subset: str, metric: str) -> str:
+_LITERATURE_SPLIT_TAG = re.compile(r"^split_tag=([^;]+);")
+
+
+def _literature_cell(state: dict, task: str, eval_split: str, subset: str, metric: str,
+                     split_tag: Optional[str] = None) -> str:
+    """Best literature value of a cell. A row whose ``split_note`` starts with ``split_tag=<tag>;`` belongs to that fixed
+    split only (RNA-ligand: one value per shipped split) and is shown beside results of that tag; other rows apply to all."""
     if state["literature"] is None:
         return "no literature file"
     rows = [r for r in state["literature"] if (r["task"], r["eval_split"], r["subset"], r["metric"]) ==
             (task, eval_split, subset, metric)]
+    rows = [r for r in rows if not (tagged := _LITERATURE_SPLIT_TAG.match(r["split_note"])) or tagged.group(1) == split_tag]
     if not rows:
         return "NONE"
     direction = state["catalog"]["metrics"][metric]["direction"]
@@ -305,7 +313,7 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                                  "expected_seeds": stats["expected"] if stats else None, "cell": text})
             label = "not in catalog" if not info["is_catalog_metric"] else info["direction"]
             lines.append(f"| {cell[0]} | {cell[1]} | {cell[2]} | {label} | {info['unit'] or '-'} | "
-                         + " | ".join(texts) + f" | {_literature_cell(state, task, *cell)} |")
+                         + " | ".join(texts) + f" | {_literature_cell(state, task, *cell, split_tag=section['split_tag'])} |")
         lines.append("")
         lines += sorted(set(footnotes)) + ([""] if footnotes else [])
     return "\n".join(lines) + "\n", out_rows
@@ -356,7 +364,9 @@ def summary_tasks(catalog: dict) -> list:
 def _hint(task: str, model: str, protocol: str, category: str, baseline_command: Optional[str] = None,
           replicated: bool = False) -> str:
     head, *qualifiers = protocol.split(".")
-    lba = f" SPLIT_TAG={qualifiers[0]} REPRESENTATION={qualifiers[1]}" if len(qualifiers) == 2 else ""
+    lba = (f" SPLIT_TAG={qualifiers[0]} REPRESENTATION={qualifiers[1]}" if len(qualifiers) == 2
+           else f" SPLIT_TAG={qualifiers[0]}" if len(qualifiers) == 1 else "")
+    embed_tag = f" SPLIT_TAG={qualifiers[0]}" if len(qualifiers) == 1 else ""
     probe = (f"make ds-probe TASK={task} MODEL_ID={model} HEAD={ledger.PROBE_HEADS.get(head, head)}{lba}"
              if head in ledger.PROBE_HEADS else f"make ds-finetune TASK={task} MODEL={model} GPU=<id>")
     if replicated and not baseline_command and category.startswith(("MISSING:not-run", "MISSING:model-not-in-ledger",
@@ -372,9 +382,9 @@ def _hint(task: str, model: str, protocol: str, category: str, baseline_command:
         return baseline_command.format(task=task)
     if category == "MISSING:model-not-in-ledger":
         return (f"model not in the ledger: make ds-snapshot CKPT=<ckpt> NAME={model}, make ds-embed TASK={task} "
-                f"MODEL={model} GPU=<id>, {probe}, then make ds-ledger-add")
+                f"MODEL={model} GPU=<id>{embed_tag}, {probe}, then make ds-ledger-add")
     if category == "MISSING:not-run":
-        return f"make ds-embed TASK={task} MODEL={model} GPU=<id>, then {probe}, then make ds-ledger-add"
+        return f"make ds-embed TASK={task} MODEL={model} GPU=<id>{embed_tag}, then {probe}, then make ds-ledger-add"
     if category == "MISSING:embedding-only":
         return f"{probe}, then make ds-ledger-add"
     if category == "MISSING:metric-not-in-file":
@@ -464,6 +474,13 @@ def missing_cells(state: dict, models: list, tasks: Optional[list] = None) -> li
     return out
 
 
+def _summary_split_tag(spec: dict) -> Optional[str]:
+    """Split tag of a task's summary protocol (``mlp_probe.rna`` -> ``rna``) when the task has fixed split tags."""
+    if not spec.get("protocol_split_tags"):
+        return None
+    return spec["summary_protocol"].split(".")[1]
+
+
 def summary_page(state: dict, models: list) -> str:
     catalog = state["catalog"]
     tasks = summary_tasks(catalog)
@@ -480,8 +497,15 @@ def summary_page(state: dict, models: list) -> str:
         cells = [lookup(state, task, model, summary_protocol(catalog, task, model), primary)["text"]
                  if applicable(catalog, task, model) else "n/a (no baseline for this family)" for model in models]
         label = f"{primary['metric']} ({primary['eval_split']}/{primary['subset']}, {spec['summary_protocol']})"
+        for context in spec.get("summary_context") or []:   # e.g. the prior baselines a headline must be read against
+            shown = [lookup(state, task, model, summary_protocol(catalog, task, model), context)["text"]
+                     if applicable(catalog, task, model) else "n/a" for model in models]
+            cells = [f"{cell} [{context['label']}: {text}]" for cell, text in zip(cells, shown)]
+        if spec.get("summary_context"):
+            label += f"; context cells beside each value, all splits in tasks/{task}.md (baseline_* rows)"
         lines.append(f"| {task} | {label} | " + " | ".join(cells) + " | "
-                     + _literature_cell(state, task, primary["eval_split"], primary["subset"], primary["metric"]) + " |")
+                     + _literature_cell(state, task, primary["eval_split"], primary["subset"], primary["metric"],
+                                        split_tag=_summary_split_tag(spec)) + " |")
     baselines = catalog.get("fingerprint_baselines") or {}
     own = [(m, baselines[m]["protocol"]) for m in models if m in baselines and baselines[m].get("protocol")]
     if own:

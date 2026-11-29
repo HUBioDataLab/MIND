@@ -20,6 +20,10 @@ the epoch with the best validation metric is kept (early stopping on
         Spearman / Pearson (+ mean top-1 loss, RMSE); the puzzle of a model is read from its id.
 ``ss_q3`` / ``ss_q8`` per-residue multi-class (rows = labelled residues, embeddings of ``downstream.embed``), same loss and
         validation accuracy as ``fold``; each test block also carries the coverage of its literature set.
+``rnalig_*`` pair classification (RNA-ligand binding): the feature of a pair is ``[r, l, r*l]`` (``downstream.embed``), one
+        logit, BCE loss, validation pooled ROC-AUC maximized, test pooled ROC-AUC and PRC-AUC. The protocol carries the fixed
+        split tag (``mlp_probe.<tag>``, ``--split-tag`` required) and every result also holds three prior baselines under
+        ``test.subsets`` (train positive rate of the RNA, the head on the ligand vector alone, the head on the RNA vector alone).
 ``mn_*`` MoleculeNet. ``multilabel_masked`` (classification, NaN = missing label): masked BCE loss, validation
         mean ROC-AUC maximized, test ROC-AUC + PRC-AUC. ``multitarget_regression``: masked MSE on targets
         standardized with train statistics, validation = the task's primary error (RMSE or MAE, original units)
@@ -51,11 +55,13 @@ from downstream.common import split_replicates
 from downstream.common.heads import HEADS, build_head
 from downstream.common.metrics import (
     accuracy, evaluate, evaluate_multiclass, evaluate_multitask_classification, evaluate_ranking_regression,
-    evaluate_regression, multitarget_regression_errors, multitask_roc_auc, protein_fmax, rmse, train_term_ic,
+    evaluate_pair_classification, evaluate_regression, multitarget_regression_errors, multitask_roc_auc, protein_fmax, rmse, train_term_ic,
 )
 from downstream.common.registry import embeddings_path, new_results_dir, run_record, write_text_atomic
 from downstream.tasks import KINDS, TASKS, load_task
 from downstream.tasks.multiclass import split_roles
+from downstream.tasks.rnalig import handoff
+from downstream.tasks.rnalig.baselines import HEAD_BASELINES, RATE_BASELINES, block_columns, rate_lookup_baseline
 from downstream.tasks.ss.dataset import coverage_text as task_coverage_text
 
 
@@ -71,7 +77,7 @@ def load_embeddings(task: str, model_id: str, split: str, pooling: str, root=Non
 
 MASKED_KINDS = ("multilabel_masked", "multitarget_regression")
 SCALED_KINDS = ("multitarget_regression", "ranking_regression")  # heads fitted on train-standardized targets
-SINGLE_VALUE_KINDS = ("regression", "ranking_regression")        # one output per sample
+SINGLE_VALUE_KINDS = ("regression", "ranking_regression", "pair_classification")  # one output per sample
 FEATURE_SCALINGS = ("standardize", "none")
 
 
@@ -150,6 +156,8 @@ def output_scores(output: torch.Tensor, *, kind: str, scale=None) -> np.ndarray:
     """Head output (CPU) -> the scores the metrics read: probabilities, or targets in their original units."""
     if kind in ("multilabel", "multilabel_masked"):
         return torch.sigmoid(output).numpy()
+    if kind == "pair_classification":
+        return torch.sigmoid(output).squeeze(-1).numpy()
     if kind == "multiclass":
         return torch.softmax(output, dim=-1).numpy()
     if kind in SCALED_KINDS:
@@ -228,6 +236,11 @@ def evaluate_task(kind: str, config: dict, *, train_labels: np.ndarray, val_labe
                     f"spearman {_format_optional(mean_block['spearman_rho'])} global spearman "
                     f"{_format_optional(pooled['spearman_rho'])} mean pearson {_format_optional(mean_block['pearson_r'])} "
                     f"global pearson {_format_optional(pooled['pearson_r'])} top1 loss {mean_block['top1_loss']:.3f}")
+    elif kind == "pair_classification":
+        metrics_val = evaluate_pair_classification(val_labels.reshape(-1), val_scores)
+        metrics_test = {"all": evaluate_pair_classification(labels.reshape(-1), scores)}
+        headline = (f"val roc_auc {metrics_val['roc_auc']:.4f} test roc_auc {metrics_test['all']['roc_auc']:.4f} "
+                    f"prc_auc {metrics_test['all']['prc_auc']:.4f}")
     elif kind == "regression":
         metrics_val = evaluate_regression(val_labels.reshape(-1), val_scores)
         metrics_test = {"all": evaluate_regression(labels.reshape(-1), scores)}
@@ -264,6 +277,10 @@ def build_loss(kind: str, settings: dict) -> nn.Module:
         return MaskedBCEWithLogitsLoss()
     if kind == "multitarget_regression":
         return MaskedMSELoss()
+    if kind == "pair_classification":
+        if settings.get("loss", "bce") != "bce":
+            raise ValueError(f"pair_classification supports the bce loss only, got {settings.get('loss')!r}")
+        return nn.BCEWithLogitsLoss()
     if kind not in SINGLE_VALUE_KINDS:
         raise ValueError(f"unknown task kind {kind!r}; choose from {KINDS}")
     loss = settings.get("loss", "mse")
@@ -294,6 +311,12 @@ def validation_score(kind: str, targets: np.ndarray, predictions: np.ndarray, me
         return accuracy(targets, predictions)
     if kind == "multilabel_masked":
         return multitask_roc_auc(targets, predictions)["roc_auc"]
+    if kind == "pair_classification":
+        truth = np.asarray(targets).reshape(-1)
+        if truth.size and (truth.min() == truth.max()):   # one class: no ROC curve, no epoch can be selected (the caller fails)
+            return -float("inf")
+        # malformed labels or non-finite scores are not "no epoch": evaluate_pair_classification raises with the cause
+        return evaluate_pair_classification(truth, np.asarray(predictions).reshape(-1))["roc_auc"]
     if kind == "multitarget_regression":
         if metric not in ("rmse", "mae"):
             raise ValueError(f"multitarget_regression validation needs metric 'rmse' or 'mae', got {metric!r}")
@@ -307,7 +330,7 @@ def validation_label(kind: str, score: float, metric: str = None) -> tuple:
     """``(name, value)`` of a ``validation_score`` for the run log; errors are shown with their own sign."""
     return (("val_fmax", score) if kind == "multilabel" else
             ("val_accuracy", score) if kind == "multiclass" else
-            ("val_roc_auc", score) if kind == "multilabel_masked" else
+            ("val_roc_auc", score) if kind in ("multilabel_masked", "pair_classification") else
             ("val_mean_spearman", score) if kind == "ranking_regression" else
             (f"val_{metric}", -score) if kind == "multitarget_regression" else ("val_rmse", -score))
 
@@ -359,6 +382,34 @@ def train_probe(train_x, train_y, val_x, val_y, *, head_kind, settings, seed, lo
     return head, best
 
 
+def pair_baseline_blocks(*, tensors: dict, entity_index: dict, splits: tuple, head_kind: str, settings: dict, seed: int,
+                         log) -> dict:
+    """The prior baselines of one pair-classification seed, as metric blocks keyed like test subsets.
+
+    ``splits`` = (train, valid, test); ``entity_index`` = ``{"rna": {split: pair -> RNA index}, "ligand": {...}}``. The two
+    rate baselines (train positive rate of the pair's RNA, of the pair's ligand) need no model (see
+    ``downstream.tasks.rnalig.baselines``); the two head baselines train the same head with the same settings, seed and validation rule on the ligand block or
+    the RNA block of the ``[r, l, r*l]`` features. An unscorable block is recorded with the reason, never dropped.
+    """
+    train, valid, test = splits
+    (train_x, train_y), (val_x, val_y), (test_x, test_y) = tensors[train], tensors[valid], tensors[test]
+    truth = test_y.numpy().reshape(-1)
+    blocks = {name: rate_lookup_baseline(entity_index[axis][train], train_y.numpy().reshape(-1),
+                                         entity_index[axis][test], truth) for name, axis in RATE_BASELINES.items()}
+    columns = block_columns(int(train_x.shape[1]))
+    for name, part in HEAD_BASELINES.items():
+        rows = columns[part]
+        head, _ = train_probe(train_x[:, rows], train_y, val_x[:, rows], val_y, head_kind=head_kind, settings=settings,
+                              seed=seed, log=lambda message, name=name: log(f"[{name}] {message}"),
+                              kind="pair_classification")
+        scores = predict(head, test_x[:, rows], kind="pair_classification")
+        try:
+            blocks[name] = evaluate_pair_classification(truth, scores)
+        except ValueError as exc:
+            blocks[name] = {"undefined": str(exc), "pairs": int(truth.size)}
+    return blocks
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--task", required=True, choices=sorted(TASKS))
@@ -369,7 +420,8 @@ def main(argv=None) -> int:
     parser.add_argument("--data-root", type=Path, default=None)
     parser.add_argument("--outputs-root", type=Path, default=None)
     parser.add_argument("--split-tag", default=None,
-                        help="LBA: identity30 (default) | identity60; NPASS: optional, must equal seed<k> of every seed")
+                        help="LBA: identity30 (default) | identity60; NPASS: optional, must equal seed<k> of every seed; "
+                             "RNA-ligand: random | rna | mol | both (required)")
     parser.add_argument("--representation", default=None, help="LBA only: joint (default) | separate")
     parser.add_argument("--threads", type=int, default=8, help="CPU threads for torch; the machine is shared with training runs")
     parser.add_argument("--feature-scaling", default="standardize", choices=FEATURE_SCALINGS,
@@ -386,8 +438,10 @@ def main(argv=None) -> int:
     replicated = split_replicates.is_replicated(config)
     if args.representation and args.task != "lba":
         parser.error("--representation applies to the lba task only")
-    if args.split_tag and args.task != "lba" and not replicated:
-        parser.error("--split-tag applies to the lba task and to tasks with one split per seed only")
+    split_tagged = bool(getattr(task, "SPLIT_TAGGED", False))
+    if args.split_tag and args.task != "lba" and not replicated and not split_tagged:
+        parser.error("--split-tag applies to the lba task, to tasks with fixed split tags and to tasks with one split "
+                     "per seed only")
     settings = config["probe"]
     pooling = args.pooling or settings["pooling"]
     protocol = f"{args.head}_probe"
@@ -400,6 +454,12 @@ def main(argv=None) -> int:
         split_tag = args.split_tag or config["primary_split_tag"]
         representation = args.representation or config["representation"]
         protocol = f"{protocol}.{split_tag}.{representation}"
+        seed_tags = {seed: split_tag for seed in seeds}
+    elif split_tagged:  # fixed split tags of the release: one result set per tag, the tag is part of the protocol
+        if args.split_tag not in config["split_tags"]:
+            parser.error(f"--split-tag must be one of {config['split_tags']} for {args.task}")
+        split_tag = args.split_tag
+        protocol = f"{protocol}.{split_tag}"
         seed_tags = {seed: split_tag for seed in seeds}
     elif replicated:  # one split per seed; an explicit --split-tag must be the tag of every seed
         try:
@@ -431,15 +491,24 @@ def main(argv=None) -> int:
                    for name, (_, y, x, _) in data.items()}
         subsets = (task.test_subsets(config, data[test_split][0], *([tag] if replicated else []))
                    if kind in ("multilabel", *MASKED_KINDS) else {})
+        pair_index = {}
+        if kind == "pair_classification":
+            # the files are found by name; before anything is fitted they are tied to the processed splits they claim
+            audit = handoff.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
+                                                paths={name: data[name][3] for name in data}, records=provenance)
+            pair_index = {axis: {name: np.load(data[name][3])[f"pair_{axis}_index"] for name in data}
+                          for axis in ("rna", "ligand")}
+            handoff_audits[tag] = audit
         scale = target_scale(data[train_split][1]) if kind in SCALED_KINDS else None
         groups = ({name: task.group_labels(data[name][0]) for name in (val_split, *test_splits)}
                   if kind == "ranking_regression" else {})
-        return data, provenance, mean, std, tensors, subsets, scale, groups
+        return data, provenance, mean, std, tensors, subsets, scale, groups, pair_index
 
+    handoff_audits: Dict[str, dict] = {}
     # One embedding set per split tag (a single one unless every seed has its own split), all read before any training.
     loaded = {tag: load_split_data(tag) for tag in dict.fromkeys(seed_tags.values())}
     for seed in seeds:
-        data, provenance, mean, std, tensors, subsets, scale, groups = loaded[seed_tags[seed]]
+        data, provenance, mean, std, tensors, subsets, scale, groups, pair_index = loaded[seed_tags[seed]]
         out = new_results_dir(args.task, args.model_id, protocol, seed, pooling=pooling,
                               root=args.outputs_root)
         log_handle = open(out / "run.log", "w")
@@ -458,6 +527,13 @@ def main(argv=None) -> int:
             kind, config, train_labels=data[train_split][1], val_labels=data[val_split][1], val_scores=val_scores,
             test_labels=test_labels, test_scores=test_scores, subsets=subsets, val_groups=groups.get(val_split),
             test_groups={name: groups[name] for name in test_splits} if groups else None)
+        if kind == "pair_classification":
+            metrics_test["subsets"] = pair_baseline_blocks(
+                tensors=tensors, entity_index=pair_index, splits=(train_split, val_split, test_split), head_kind=args.head,
+                settings=settings, seed=seed, log=log)
+            headline += " | " + " ".join(
+                f"{name} {block['roc_auc']:.4f}" if "roc_auc" in block else f"{name} undefined"
+                for name, block in metrics_test["subsets"].items())
         if hasattr(task, "augment_test_metrics"):  # per-residue tasks: attach each test set's coverage (subset marker)
             coverage = {name: provenance[name]["coverage"] for name in test_splits}
             task.augment_test_metrics(metrics_test, coverage)
@@ -479,7 +555,9 @@ def main(argv=None) -> int:
                     **({"target_mean": scale[0], "target_std": scale[1]} if scale is not None else {})}, out / "head.pt")
         (out / "config.json").write_text(json.dumps({"args": vars(args) | {"data_root": str(args.data_root),
                                                      "outputs_root": str(args.outputs_root)},
-                                                     "probe": settings, "embeddings": provenance, "run": run},
+                                                     "probe": settings, "embeddings": provenance, "run": run,
+                                                     **({"pair_handoff": handoff_audits[seed_tags[seed]]}
+                                                        if handoff_audits else {})},
                                                     indent=1))
         write_text_atomic(out / "metrics.json", json.dumps(metrics, indent=1))  # last: marks the seed complete
         log_handle.close()

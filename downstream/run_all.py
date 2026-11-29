@@ -65,15 +65,16 @@ from typing import Callable, Dict, List, Optional
 from downstream import ledger, ledger_report
 from downstream.common import registry, split_replicates
 from downstream.finetune_settings import resolve_settings, same_settings
-from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, TASKS, load_task
+from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, RNALIG_TASKS, TASKS, load_task
 
 HEADS = ("linear", "mlp")  # downstream.common.heads.HEADS (not imported: it pulls torch into the plan step)
 FINETUNE = "finetune"  # the --heads entry that selects end-to-end fine-tuning
 PROTOCOL_CHOICES = HEADS + (FINETUNE,)
-ALL_TASKS = ("ec", "go_mf", "go_bp", "go_cc", "fold", "lba", "rsr", "ss_q3", "ss_q8") + MOLNET_TASKS + NPASS_TASKS
+ALL_TASKS = ("ec", "go_mf", "go_bp", "go_cc", "fold", "lba", "rsr", "ss_q3", "ss_q8") + MOLNET_TASKS + NPASS_TASKS + RNALIG_TASKS
 # Pretraining domains (card "domains", the enabled multi_domain datasets) a task's input needs. The LBA joint graph
 # is a protein graph (ligand atoms with pos_code sm).
-MODALITY_DOMAINS = {"protein": ("pdb",), "complex": ("pdb",), "small_molecule": ("unimol",), "rna": ("rna",)}
+MODALITY_DOMAINS = {"protein": ("pdb",), "complex": ("pdb",), "small_molecule": ("unimol",), "rna": ("rna",),
+                    "rna_small_molecule": ("rna", "unimol")}
 HF_PREFIXES = ("esm2_", "saprot_")
 
 
@@ -86,12 +87,15 @@ class Unit:
     """One embedding set: a task, plus LBA's split tag and representation, or the split tag of a per-seed-split task.
 
     A task with one split per seed (NPASS) has a unit per split tag and no representation: its protocols carry no tag
-    (the cells aggregate over the tags), and the unit's own seed is the one of its tag.
+    (the cells aggregate over the tags), and the unit's own seed is the one of its tag. A task with fixed split tags
+    (RNA-ligand, catalog ``protocol_split_tags``) has a unit per tag, no representation, and ``tagged``: the tag is the
+    last part of its protocol id (``mlp_probe.rna``).
     """
 
     task: str
     split_tag: Optional[str] = None
     representation: Optional[str] = None
+    tagged: bool = False
 
     @property
     def key(self) -> str:
@@ -104,7 +108,9 @@ class Unit:
     def protocol(self, head: str) -> str:
         """Results protocol of a probe head or of ``finetune`` (fine-tuning of LBA is joint-only)."""
         base = FINETUNE if head == FINETUNE else f"{head}_probe"
-        return base + (f".{self.split_tag}.{self.representation}" if self.representation else "")
+        if self.representation:
+            return f"{base}.{self.split_tag}.{self.representation}"
+        return f"{base}.{self.split_tag}" if self.tagged else base
 
     def cli(self) -> list:
         return (["--split-tag", self.split_tag] if self.split_tag else []) + (
@@ -131,6 +137,8 @@ def expand_tasks(text: str, catalog: dict, seeds: Optional[list] = None) -> tupl
             for protocol in catalog["tasks"]["lba"]["required_protocols"]:
                 _, split_tag, representation = protocol.split(".")
                 units.append(Unit("lba", split_tag, representation))
+        elif catalog["tasks"].get(name, {}).get("protocol_split_tags"):
+            units += [Unit(name, tag, tagged=True) for tag in catalog["tasks"][name]["protocol_split_tags"]]
         elif catalog["tasks"].get(name, {}).get("split_replicates"):
             if not seeds:
                 raise PlanError(f"{name} has one split per seed; give the seeds whose splits to run (--seeds)")
@@ -152,7 +160,7 @@ def describe_task(unit: Unit) -> dict:
     splits = list(config["splits"])
     cost = config["finetune_seconds_per_epoch"]
     cost = cost[unit.task] if isinstance(cost, dict) else cost
-    return {"modality": config["modality"], "splits": splits, "replicated": replicated,
+    return {"modality": config["modality"], "kind": task.KIND, "splits": splits, "replicated": replicated,
             "pooling": config["probe"]["pooling"],
             "finetune_pooling": config["finetune"]["pooling"], "finetune": config["finetune"],
             "finetune_seconds": float(cost) * int(config["finetune"]["epochs"]),
@@ -269,7 +277,7 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
     describe = describe or describe_task
     probe_heads = [head for head in heads if head != FINETUNE]
     plan = {"embed": [], "embed_done": [], "probe": [], "probe_done": [], "finetune": [], "finetune_done": [],
-            "domain_skips": [], "failed": [], "notes": [], "timings": {}, "units": [], "info": {}}
+            "domain_skips": [], "mode_skips": [], "failed": [], "notes": [], "timings": {}, "units": [], "info": {}}
     for unit in units:
         try:
             info = describe(unit)
@@ -290,9 +298,16 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
             continue
         if info["modality"] == "complex" and not {"unimol", "metabolite"} & set(model.domains):
             plan["notes"].append(f"{unit.key}: ligand atoms, but {model.name} saw no small-molecule domain")
+        # A pair task cannot be fine-tuned: named explicitly that is an error (below), reached through ``all`` it is a skip
+        unsupported = info.get("kind") == "pair_classification" and FINETUNE in heads and not explicit
+        if unsupported:
+            plan["mode_skips"].append((unit, "unsupported mode: fine-tuning of pair tasks is not implemented"
+                                       + (" (its probe heads still run)" if probe_heads else "")))
+            if not probe_heads:
+                continue
         plan["units"].append(unit)
         seeds_here = unit_seeds(unit, info, seeds)
-        if FINETUNE in heads:
+        if FINETUNE in heads and not unsupported:
             _plan_finetune(plan, unit, info, model, seeds=seeds_here, outputs_root=outputs_root)
         if not probe_heads:
             continue
@@ -301,9 +316,18 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
             npz = registry.embeddings_path(unit.task, model.model_id, unit.prefix + split, root=outputs_root)
             if npz.with_suffix(".json").is_file() and npz.is_file():
                 # The embedding path carries no data revision: one built from another processed directory is not done.
-                built_from = Path(json.loads(npz.with_suffix(".json").read_text()).get("processed") or "").parent.name
+                record = json.loads(npz.with_suffix(".json").read_text())
+                built_from = Path(record.get("processed") or "").parent.name
                 if built_from != info["processed"][split].parent.name:
                     stale.append(f"{npz.name} built from processed directory {built_from!r}")
+                elif info.get("kind") == "pair_classification":
+                    # all four tags share the revision name: the sidecar must also be this tag's, this model's and this data's
+                    from downstream.tasks.rnalig import handoff  # torch stays out of the plan step for other tasks
+
+                    problem = handoff.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
+                                                      model_id=model.model_id, processed_file=info["processed"][split])
+                    if problem:
+                        stale.append(f"{npz.name}: {problem}")
                 continue
             if npz.is_file() or npz.with_suffix(".json").is_file():
                 broken.append(str(npz))
@@ -341,6 +365,9 @@ def _plan_finetune(plan: dict, unit: Unit, info: dict, model: ModelPlan, *, seed
     another processed directory (results paths carry no data revision) cannot run."""
     label = f"{FINETUNE} {unit.key}"
     no_data = [str(path) for split, path in info["processed"].items() if not Path(path).is_file()]
+    if info.get("kind") == "pair_classification":
+        plan["failed"].append((label, "fine-tuning of pair tasks is not implemented; use --heads linear,mlp"))
+        return
     if unit.representation not in (None, "joint"):
         plan["failed"].append((label, "fine-tuning supports the joint LBA representation only"))
         return
@@ -409,6 +436,8 @@ def plan_text(model: ModelPlan, plan: dict, *, outputs_root: Path, results_root:
               f"{step + 1}. summary table + missing required cells"]
     if plan["domain_skips"]:
         lines += ["", "Skipped tasks (domain mismatch):"] + [f"   SKIPPED  {u.key}: {r}" for u, r in plan["domain_skips"]]
+    if plan.get("mode_skips"):
+        lines += ["", "Skipped (unsupported mode):"] + [f"   SKIPPED  {u.key}: {r}" for u, r in plan["mode_skips"]]
     if plan["notes"]:
         lines += ["", "Notes:"] + [f"   {note}" for note in plan["notes"]]
     if plan["failed"]:
@@ -624,7 +653,7 @@ def summary(results_root: Path, model: ModelPlan, plan: dict, heads: list, failu
         label = group[0].key if len(group) == 1 else task
         lines.append(f"| {label} | {protocol} | {primary['metric']} ({primary['eval_split']}/{primary['subset']}) "
                      f"| {text} |")
-    for unit, reason in plan["domain_skips"]:
+    for unit, reason in plan["domain_skips"] + plan.get("mode_skips", []):
         lines.append(f"| {unit.key} | - | - | SKIPPED: {reason} |")
     tasks = sorted({unit.task for unit in plan["units"]})
     missing = ledger_report.missing_cells(state, [model.model_id], tasks) if tasks else []

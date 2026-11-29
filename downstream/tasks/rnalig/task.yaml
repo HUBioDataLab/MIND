@@ -1,0 +1,178 @@
+# RNA-ligand binding specificity on the Robin and Biosensor data sets of the GerNA-Bind release (Zenodo record
+# 17770641; GerNA-Bind, Xia et al.). One task per data set (`rnalig_robin`, `rnalig_biosensor`), one shared code
+# path. Input of a pair: an RNA (the RhoFold+ relaxed model shipped with the release) and a ligand (SMILES), label 1 =
+# binds, 0 = no binding. The release ships four splits per data set: random, RNA (homology-grouped RNAs), mol
+# (fingerprint-grouped ligands) and both; each is a split tag with its own processed files and results.
+#
+# Source and layout. `data.tar.gz` (size and md5 pinned from the Zenodo API, sha256 pinned from the first verified download)
+# holds `data/<Dir>/{sequences.fasta, <Dir>_<csv>.csv, 3d/<id>/{relaxed_1000_model.pdb, log.txt}}`
+# and, next to them, pickles (processed training tensors) and checkpoints. `download` reads the archive in one
+# streaming pass and extracts ONLY the allowlisted members derived from `archive_layout` (CSVs, fasta, relaxed
+# PDBs, logs); every other member, the pickles in particular, is neither extracted nor loaded. Links and members that
+# would leave the destination stop the run.
+#
+# Inputs and decisions.
+#   * the CSV `rna` column holds the nucleotide SEQUENCE, the RNA id comes from the fasta (sequence -> id); the CSV
+#     `ligand` column is a SMILES string and is the only ligand identity (sorted unique SMILES of the random CSV =
+#     ligand index). The Biosensor sequences are written with T for U (the models name the residues A, C, G, U): the
+#     sequence stays the key as shipped and is compared with the model in RNA letters;
+#   * RNA graph: RhoFold+ relaxed model, ATOM records of chain A, residues A/C/G/U, hydrogens dropped, the adapter's
+#     missing-atom rules of RSR (a nucleotide without canonical backbone atoms keeps its atoms and its block is
+#     quarantined by the template mapping; a missing base atom is padded by the adapter and counted; an unexpected atom
+#     name is removed and counted). The only expected gap is the 5' nucleotide (no phosphate): `qc` limits it;
+#   * ligand graph: RDKit ETKDGv3 + MMFF94 conformer (one per SMILES, seed 0, the NPASS routine), hydrogens dropped,
+#     all fragments kept (salts and counter-ions stay in the graph), no cropping; an embedding failure is never dropped
+#     (flat 2-D coordinates, flagged and counted);
+#   * pair feature of the probe: the pooled RNA vector r, the pooled ligand vector l and their product, [r, l, r*l].
+#
+# What is NOT fixed by the release or the paper (nothing here is invented): how the RNA-homology and
+# ligand-fingerprint groupings were produced (thresholds and tools are not documented), the label provenance (single
+# 0/1 per pair), the licence (record CC-BY-4.0, repository MIT, README "no commercial use"; used non-commercially).
+# The release differs from the paper text in its counts (Robin: 46,557 pairs / 1,908 ligands against 46,052 / 1,893).
+# RNA structures are single-sequence RhoFold+ predictions and ligand coordinates are one RDKit conformer: there is no
+# complex, so this is a test of the pooled representations, not of binding geometry.
+
+family: rnalig
+modality: rna_small_molecule
+processed_revision: v1
+source_name: gerna_bind_zenodo
+source_root: ${MIND_DATA_ROOT}/downstream/rnalig      # task data_root = <source_root>/<task>; raw archive shared by both tasks
+raw_subdir: raw
+
+source_file:
+  url: https://zenodo.org/api/records/17770641/files/data.tar.gz/content
+  name: data.tar.gz
+  record: 10.5281/zenodo.17770641
+  bytes: 1458700226
+  md5: aa495f59b83378dbba8e23313dedaa80
+  sha256: c8766285bbc2f6b0f30dd9e3d61e3ec5c5c09d873ea546a1589fdcec6b235230
+
+archive_layout:
+  prefix: data
+  fasta: sequences.fasta
+  csv: "{dir}_{csv}.csv"
+  structure_dir: 3d
+  structure_file: relaxed_1000_model.pdb
+  log_file: log.txt
+
+splits: [train, valid, test]
+split_tags: [random, rna, mol, both]
+primary_split_tag: random
+csv_names: {random: random, rna: RNA, mol: mol, both: both}
+csv_columns: {rna: rna, ligand: ligand, label: label, split: split}
+# Entity axes that must be disjoint between train, valid and test for a split tag (the meaning of the tag's name).
+disjoint_axes: {random: [], rna: [rna], mol: [ligand], both: [rna, ligand]}
+
+structure:
+  hydrogens: drop
+  chain: A
+  resnames: [A, C, G, U]
+  min_nucleotides: 4
+  missing_atoms: {backbone: keep_quarantined, incomplete_base: adapter_padding, unexpected_atoms: remove_and_count}
+
+# Per RNA: nucleotides with missing backbone atoms must be at most `max_incomplete_backbone_per_rna` and, when
+# `backbone_gap_only_at_5prime` is true, only the first nucleotide; missing base atoms and removed unexpected atoms
+# are limited over the whole data set. A different RhoFold output is therefore not accepted silently.
+qc:
+  max_incomplete_backbone_per_rna: 1
+  backbone_gap_only_at_5prime: true
+  max_incomplete_base_nucleotides: 0
+  max_unexpected_atoms: 0
+
+conformer:
+  policy: etkdg_mmff
+  seed: 0
+  embed_retry_random_coords: true
+  mmff_variant: MMFF94
+  mmff_max_iters: 2000
+  expected_per_molecule: 1
+ligand:
+  hydrogens: drop
+  fragments: keep_all
+  report_atom_threshold: 256        # only a counter in the QC report, never a filter
+
+pair_feature: [rna, ligand, rna*ligand]
+
+embedding:
+  seed: 0
+  poolings: [mean_atoms]
+  max_atoms_per_batch: 30000
+
+probe:
+  pooling: mean_atoms
+  seeds: [0, 1, 2]
+  epochs: 300
+  patience: 30
+  batch_size: 256
+  lr: 0.001
+  weight_decay: 0.0001
+  mlp_hidden: 512
+  mlp_dropout: 0.2
+  loss: bce
+
+# Fine-tuning of pair tasks is not implemented (downstream.finetune refuses the kind); these values are placeholders
+# that keep the config surface uniform and are not used.
+finetune:
+  pooling: mean_atoms
+  head: mlp
+  seeds: [0, 1, 2]
+  epochs: 20
+  patience: null
+  max_atoms_per_batch: 15000
+  max_samples_per_batch: 128
+  lr_encoder: 0.0001
+  lr_encoder_random_init: 0.0003
+  lr_head: 0.001
+  weight_decay: 0.0001
+  grad_clip_norm: 0.5
+  mlp_hidden: 512
+  mlp_dropout: 0.2
+finetune_seconds_per_epoch: {robin: 100, biosensor: 150}      # unmeasured, only for job ordering
+
+metrics: [roc_auc, prc_auc]
+primary_metric: roc_auc
+
+# One entry per data set. `rnas`, `ligands`, `pairs`, `positives` are the totals of the release (identical in the
+# random, RNA and mol CSVs; the `both` CSV is a subset). `expected_counts[tag][split]` and
+# `expected_positives[tag][split]` are checked by `validate` and `process`. A data set whose counts are null is not
+# pinned yet: `validate` prints the observed block to paste here and `process` refuses to run.
+datasets:
+  robin:
+    task: rnalig_robin
+    dir: Robin
+    rnas: 26
+    ligands: 1908
+    pairs: 46557
+    positives: 3508
+    paper_note: "the paper lists 1,893 molecules and 46,052 interactions; the release holds 1,908 distinct SMILES and 46,557 pairs"
+    expected_counts:
+      random: {train: 29796, valid: 7449, test: 9312}
+      rna: {train: 24967, valid: 11049, test: 10541}
+      mol: {train: 27963, valid: 9306, test: 9288}
+      both: {train: 15002, valid: 2211, test: 2091}
+    expected_positives:
+      random: {train: 2269, valid: 559, test: 680}
+      rna: {train: 1895, valid: 952, test: 661}
+      mol: {train: 2143, valid: 697, test: 668}
+      both: {train: 1157, valid: 203, test: 125}
+  biosensor:
+    task: rnalig_biosensor
+    dir: Biosensor
+    rnas: 191
+    ligands: 89
+    pairs: 16999
+    positives: 1533
+    paper_note: "the paper lists 191 RNAs, 89 molecules and 16,999 interactions; the release holds the same totals, its RNA sequences are written with T for U and its ids run sequence_0 to sequence_190"
+    expected_counts:
+      random: {train: 10880, valid: 2719, test: 3400}
+      rna: {train: 10680, valid: 3115, test: 3204}
+      mol: {train: 10314, valid: 3438, test: 3247}
+      both: {train: 6480, valid: 630, test: 612}
+    expected_positives:
+      random: {train: 1029, valid: 192, test: 312}
+      rna: {train: 887, valid: 355, test: 291}
+      mol: {train: 929, valid: 120, test: 484}
+      both: {train: 528, valid: 30, test: 92}
+
+# Sizes for `make ds-prepare` (GiB). The archive is 1.36 GiB; the allowlisted extraction is small.
+disk_estimate_gib: {extracted: 0.1, processed: 0.05}

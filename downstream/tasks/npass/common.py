@@ -259,7 +259,8 @@ def generate_conformer(smiles: str, *, config: dict, where: str):
 
     ETKDGv3 on the molecule with explicit hydrogens (seed ``conformer.seed``, one thread), one retry with random
     initial coordinates, then flat 2-D coordinates (status ``failed_2d_fallback``). MMFF runs on the 3-D conformer; its
-    outcome is returned, a failed optimization keeps the ETKDG geometry. Heavy atoms keep the SMILES order.
+    outcome is returned: without MMFF parameters the ETKDG geometry stays, a not-converged optimization keeps the
+    coordinates it stopped at. Heavy atoms keep the SMILES order.
     """
     from rdkit import Chem
     from rdkit.Chem import AllChem, rdDistGeom, rdForceFieldHelpers

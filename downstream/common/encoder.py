@@ -39,7 +39,10 @@ LIGAND_ENTITY = 1
 
 
 def geometry_domains(modality: str) -> tuple:
-    """Geometry-neutral domains a task's graphs need: RNA graphs ``rna``, everything else ``protein``."""
+    """Geometry-neutral domains a task's graphs need: RNA graphs ``rna``, RNA plus small-molecule graphs (RNA-ligand
+    pairs) ``rna`` and ``protein`` (the flag small-molecule graphs use), everything else ``protein``."""
+    if modality == "rna_small_molecule":
+        return ("rna", "protein")
     return ("rna",) if modality == "rna" else ("protein",)
 
 

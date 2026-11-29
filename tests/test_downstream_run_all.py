@@ -218,8 +218,9 @@ def test_embedding_of_another_processed_revision_is_an_error_never_already_compl
 
 def test_real_task_configs_describe_every_unit_of_all():
     units, explicit = run_all.expand_tasks("all", ledger.load_catalog(), [0, 1, 2])
-    # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits
-    assert not explicit and len(units) == 10 + 15 + 8 * 3
+    # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits, 2 RNA-ligand
+    # tasks x 4 fixed split tags
+    assert not explicit and len(units) == 10 + 15 + 8 * 3 + 2 * 4
     assert [u.key for u in units if u.task == "lba"] == ["lba.identity30.joint", "lba.identity60.joint"]
     for unit in units:
         info = run_all.describe_task(unit)
@@ -227,6 +228,12 @@ def test_real_task_configs_describe_every_unit_of_all():
         assert info["finetune_seconds"] > 0 and resolve_settings(info["finetune"], random_init=True)
         assert set(info["processed"]) == set(info["splits"])
         assert info["replicated"] == unit.task.startswith("npass_")
+        assert (info["kind"] == "pair_classification") == unit.task.startswith("rnalig_")
+    rnalig = [u for u in units if u.task == "rnalig_robin"]
+    assert [u.key for u in rnalig] == [f"rnalig_robin.{tag}" for tag in ("random", "rna", "mol", "both")]
+    assert [u.protocol("mlp") for u in rnalig] == [f"mlp_probe.{tag}" for tag in ("random", "rna", "mol", "both")]
+    assert [u.prefix for u in rnalig][1] == "rna." and rnalig[2].cli() == ["--split-tag", "mol"]
+    assert run_all.MODALITY_DOMAINS["rna_small_molecule"] == ("rna", "unimol")
     npass = [u for u in units if u.task == "npass_cox1"]
     assert [run_all.describe_task(u)["processed"]["test"].parent.parent.name for u in npass] == ["seed0", "seed1", "seed2"]
     with pytest.raises(run_all.PlanError, match="unknown task"):
