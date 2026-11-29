@@ -501,12 +501,13 @@ def _probe_provenance(config: dict, metrics: dict, where: str, missing: list) ->
         if scaling != "none":
             raise ValueError(f"{where}: a fingerprint probe must run with feature_scaling 'none', got {scaling!r}")
         fields.update(model_kind="fingerprint_baseline", model_sha256=None, hf_revision=None, hf_model=None,
-                      snapshot=None, init_seed=None, input_feature={**first["fingerprint"], "feature_scaling": scaling})
+                      snapshot=None, init_seed=None, init_fingerprint=None,
+                      input_feature={**first["fingerprint"], "feature_scaling": scaling})
     elif scaling != "standardize":
         raise ValueError(f"{where}: feature_scaling {scaling!r} is only valid for a fingerprint baseline")
     elif "hf_revision" in first:
         fields.update(model_kind="hf_baseline", model_sha256=None, hf_revision=first["hf_revision"],
-                      hf_model=first.get("model"), snapshot=None, init_seed=None)
+                      hf_model=first.get("model"), snapshot=None, init_seed=None, init_fingerprint=None)
     else:
         random_init = {bool(record.get("random_init")) for record in records.values()}
         if len(random_init) != 1:
@@ -518,7 +519,8 @@ def _probe_provenance(config: dict, metrics: dict, where: str, missing: list) ->
         random_init = random_init.pop()
         fields.update(model_kind="mind_random_init" if random_init else "mind", model_sha256=first.get("sha256"),
                       hf_revision=None, hf_model=None, snapshot=first.get("snapshot"),
-                      init_seed=first.get("init_seed") if random_init else None)
+                      init_seed=first.get("init_seed") if random_init else None,
+                      init_fingerprint=init_weights.pop() if random_init else None)
     return fields
 
 
@@ -541,7 +543,8 @@ def _finetune_provenance(config: dict, metrics: dict, where: str, missing: list)
             "model_kind": "mind_random_init" if random_init else "mind", "model_sha256": config["sha256"],
             "hf_revision": None, "hf_model": None, "snapshot": config["snapshot"],
             # finetune.py initializes a random encoder with init_seed=seed
-            "init_seed": int(metrics["seed"]) if random_init else None}
+            "init_seed": int(metrics["seed"]) if random_init else None,
+            "init_fingerprint": config.get("init_fingerprint") if random_init else None}
 
 
 def _processed_for(processed: dict, eval_split: str, where: str):
@@ -626,7 +629,8 @@ def flatten_run(metrics_path: Path, catalog: dict, outputs_root: Optional[Path])
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": metrics["model_id"], "model_kind": prov["model_kind"],
         "model_sha256": prov["model_sha256"], "hf_revision": prov["hf_revision"], "hf_model": prov["hf_model"],
-        "template_model_key": prov["snapshot"] if random_init else None, "init_seed": prov["init_seed"], **train,
+        "template_model_key": prov["snapshot"] if random_init else None, "init_seed": prov["init_seed"],
+        "init_fingerprint": prov["init_fingerprint"], **train,
         "input_feature": prov.get("input_feature"), "task": task, "task_family": spec["family"], "kind": kind,
         "data_revision": revisions.pop() if revisions else None, "split_tag": split_tag,
         "representation": representation, "protocol_family": prov["protocol_family"], "head": prov["head"],
@@ -693,7 +697,8 @@ def flatten_eval(eval_dir: Path, catalog: dict, outputs_root: Optional[Path]) ->
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": card["name"] if card else f"ckpt_sha256:{sha[:12]}",
         "model_kind": "mind", "model_sha256": sha, "hf_revision": None, "hf_model": None,
-        "template_model_key": None, "init_seed": None, **train, "task": task, "task_family": spec["family"],
+        "template_model_key": None, "init_seed": None, "init_fingerprint": None, **train, "task": task,
+        "task_family": spec["family"],
         "kind": spec["kind"], "data_revision": prov.get("data_source"), "split_tag": None, "representation": None,
         "protocol_family": "evaluation", "head": None,
         "protocol_id": counterfactual["mode"] if counterfactual else "mlm_eval", "pooling": None,

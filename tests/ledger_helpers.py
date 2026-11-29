@@ -105,7 +105,8 @@ FINGERPRINT = {"algorithm": "Morgan fingerprint (ECFP4)", "radius": 2, "n_bits":
 
 
 def embedding_record(task: str, model_id: str, split: str, *, sha=SHA_A, revision="rev_v2", git=EMBED_GIT,
-                     random_init=False, init_seed=0, hf=False, chains=4, data_sha=None, fingerprint=None) -> dict:
+                     random_init=False, init_seed=0, hf=False, chains=4, data_sha=None, fingerprint=None,
+                     init_fingerprint=None) -> dict:
     snapshot = model_id.split(".random_init")[0]
     record = {"task": task, "started_utc": "2026-11-09T10:07:01.342092+00:00", "git": git, "device": "cuda:0",
               "seed": 0, "deterministic_algorithms": True, "split": split, "model_id": model_id,
@@ -120,6 +121,8 @@ def embedding_record(task: str, model_id: str, split: str, *, sha=SHA_A, revisio
         record.update(model=f"facebook/{model_id}", hf_revision="c731040fcd8d73dceaa04b0a8e6329b345b0f5df")
     else:
         record.update(model_ref=snapshot, snapshot=snapshot, sha256=sha, random_init=random_init, init_seed=init_seed)
+        if init_fingerprint is not None:
+            record["init_fingerprint"] = init_fingerprint
     return record
 
 
@@ -145,7 +148,9 @@ def write_probe(outputs: Path, metrics: dict, *, splits=("train", "valid", "test
     return out
 
 
-def write_finetune(outputs: Path, metrics: dict, *, sha=SHA_A, processed=True, random_init=False) -> Path:
+def write_finetune(outputs: Path, metrics: dict, *, sha=SHA_A, processed=True, random_init=False,
+                   init_fingerprint=None) -> Path:
+    """One fine-tune seed directory; ``init_fingerprint`` is written as ``finetune.py`` records it (absent if None)."""
     task, model_id = metrics["task"], metrics["model_id"]
     out = (outputs / "downstream" / task / model_id / f"{metrics['protocol']}.{metrics['pooling']}"
            / f"seed{metrics['seed']}")
@@ -155,6 +160,8 @@ def write_finetune(outputs: Path, metrics: dict, *, sha=SHA_A, processed=True, r
                        "seeds": "[0, 1, 2]"},
               "finetune": {"pooling": metrics["pooling"], "head": "mlp", "seeds": [0], "epochs": 50},
               "snapshot": model_id.split(".random_init")[0], "sha256": sha, "git": RUN_GIT, "eval_seed": 0}
+    if init_fingerprint is not None:
+        config["init_fingerprint"] = init_fingerprint
     if processed:
         config["processed"] = {split: {"path": f"/data/downstream/{task}/processed/rev_v2/{split}.pt",
                                        "sha256": f"rev_v2-{split}".ljust(64, "0")[:64]}

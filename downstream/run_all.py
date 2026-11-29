@@ -186,6 +186,7 @@ class ModelPlan:
     ckpt: Optional[Path] = None
     epoch: Optional[int] = None
     notes: list = field(default_factory=list)
+    random_init: bool = False  # the init mode; never inferred from the snapshot name
 
 
 def resolve_model(model: str, name: Optional[str], *, random_init: bool, outputs_root: Path,
@@ -244,6 +245,7 @@ def resolve_model(model: str, name: Optional[str], *, random_init: bool, outputs
                                     "one name must name one checkpoint")
     if random_init:
         plan.model_id = plan.name + registry.RANDOM_INIT_SUFFIX
+    plan.random_init = random_init
     return plan
 
 
@@ -344,7 +346,7 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
         elif len(init_weights) > 1:
             plan["failed"].append((f"embed {unit.key}", "cached splits come from different random-init weights "
                                    f"(init_fingerprint {sorted(map(str, init_weights))}); use a new OUTPUTS_ROOT"))
-        elif missing and init_weights == {None} and model.model_id.endswith(registry.RANDOM_INIT_SUFFIX):
+        elif missing and init_weights == {None} and model.random_init:
             plan["failed"].append((f"embed {unit.key}", "cached random-init splits record no init_fingerprint, so "
                                    f"the missing {missing} cannot be checked against them; use a new OUTPUTS_ROOT"))
         elif no_data:
@@ -382,7 +384,7 @@ def _plan_finetune(plan: dict, unit: Unit, info: dict, model: ModelPlan, *, seed
         plan["failed"].append((label, f"no processed data: {no_data}; build it with `make ds-prepare TASKS={unit.task}`"))
         return
     expected = sorted({Path(path).parent.name for path in info["processed"].values()})
-    settings = resolve_settings(info["finetune"], random_init=model.model_id.endswith(registry.RANDOM_INIT_SUFFIX))
+    settings = resolve_settings(info["finetune"], random_init=model.random_init)
     todo, stale = [], []
     for seed in seeds:
         directory = registry.results_dir(unit.task, model.model_id, unit.protocol(FINETUNE), seed,

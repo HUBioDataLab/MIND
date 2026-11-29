@@ -45,6 +45,9 @@ _RESAMPLE_BLOCK = 2_000_000  # resamples x samples handled at once (bounds the m
 _PARALLEL_MIN_WORK = 20_000_000  # targets x samples x resamples below which a process pool does not pay off
 _SECTION_KEY = ("protocol_family", "protocol_id", "pooling", "data_revision", "split_tag", "representation",
                 "protocol_settings_sha256", "data_fingerprint")
+# Unit labels some stored rows carry for values that are already in the catalog unit:
+# (task, metric, stored label) -> catalog unit. Applied to the comparison view only; stored rows stay as written.
+LEGACY_UNIT_LABELS = {("mn_qm9", "mae", "native"): "hartree", ("mn_qm9", "rmse", "native"): "hartree"}
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -381,6 +384,18 @@ def _cells(state: dict, model: str, tasks: Optional[list]) -> dict:
     return cells
 
 
+def effective_unit(row: dict) -> Optional[str]:
+    """Unit of a stored row with a known legacy label mapped to its catalog unit (``LEGACY_UNIT_LABELS``)."""
+    return LEGACY_UNIT_LABELS.get((row["task"], row["metric"], row["unit"]), row["unit"])
+
+
+def check_units(key, rows: list, unit: Optional[str]) -> None:
+    """Every row of a compared cell must be in the catalog unit ``unit`` once legacy labels are mapped."""
+    found = sorted({str(effective_unit(row)) for row in rows})
+    if found != [str(unit)]:
+        raise ValueError(f"{key}: units differ: rows are in {found}, the catalog unit is {unit!r}")
+
+
 def _common_seed_stats(rows: list, seeds: set) -> dict:
     common = [r for r in rows if r["run_seed"] in seeds]
     return ledger_report.cell_stats(common) if common else {"mean": None, "std": None, "n_seeds": 0}
@@ -421,8 +436,7 @@ def compare(state: dict, a: str, b: str, *, tasks: Optional[list] = None, n_boot
         # mean, std and difference over the seeds both models have: the seeds of the paired interval
         common = {r["run_seed"] for r in rows_a} & {r["run_seed"] for r in rows_b}
         stats_a, stats_b = _common_seed_stats(rows_a, common), _common_seed_stats(rows_b, common)
-        if rows_a[0]["unit"] != rows_b[0]["unit"]:
-            raise ValueError(f"{key}: units differ ({rows_a[0]['unit']} vs {rows_b[0]['unit']})")
+        check_units(key, rows_a + rows_b, info["unit"])
         if info["direction"] is None:
             continue  # metrics outside the catalog have no direction; they stay in the task tables only
         sign = 1.0 if info["direction"] == "higher" else -1.0

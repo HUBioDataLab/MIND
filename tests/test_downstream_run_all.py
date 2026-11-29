@@ -238,6 +238,33 @@ def test_random_init_splits_without_a_fingerprint_are_complete_but_cannot_be_ext
     assert re.search(r"ERROR  embed mn_bace: cached random-init splits record no init_fingerprint.*'test'", out)
 
 
+def test_pretrained_snapshot_named_like_a_random_init_control_follows_the_explicit_mode(world):
+    """The init mode comes from the explicit flag, never from a snapshot name that ends in ``.random_init``."""
+    world.processed("ec")
+    ckpt = _tiny_ckpt(world.tmp / "best.ckpt")
+    name = "snap" + registry.RANDOM_INIT_SUFFIX
+    for split in ("train", "valid"):
+        _write_embedding(world, "ec", name, split)
+    done = registry.results_dir("ec", name, "finetune", 0, pooling="mean_atoms", root=world.outputs)
+    done.mkdir(parents=True)
+    (done / "metrics.json").write_text("{}")
+    info = world.describe(run_all.Unit("ec"))
+    (done / "config.json").write_text(json.dumps({
+        "finetune": resolve_settings(info["finetune"], random_init=False),
+        "processed": {split: {"path": str(path)} for split, path in info["processed"].items()}}))
+    model = run_all.resolve_model(str(ckpt), name, random_init=False, outputs_root=world.outputs,
+                                  results_root=world.results)
+    assert model.model_id == name and not model.random_init
+    plan = run_all.plan_units([run_all.Unit("ec")], True, model, heads=["mlp", run_all.FINETUNE], seeds=[0],
+                              outputs_root=world.outputs, describe=world.describe)
+    assert not plan["failed"]
+    assert [(unit.task, splits) for unit, splits in plan["embed"]] == [("ec", ["test"])]
+    assert [unit.task for unit in plan["finetune_done"]] == ["ec"]
+    control = run_all.resolve_model(str(ckpt), "snap", random_init=True, outputs_root=world.outputs,
+                                    results_root=world.results)
+    assert control.random_init and control.model_id == name
+
+
 def test_real_task_configs_describe_every_unit_of_all():
     units, explicit = run_all.expand_tasks("all", ledger.load_catalog(), [0, 1, 2])
     # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits, 2 RNA-ligand

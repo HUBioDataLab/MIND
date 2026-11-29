@@ -115,6 +115,9 @@ def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -
                 raise ValueError(f"model {row['model_key']!r} is a fingerprint baseline but the catalog has no "
                                  f"fingerprint_baselines.{row['model_key']}")
             row["input_pooling"], row["pooling"] = row["pooling"], baselines[row["model_key"]]["table_pooling"]
+        if row.get("model_kind") == "mind_random_init" and not row.get("init_fingerprint"):
+            # no recorded fingerprint: the initial weights are unknown, never assumed to match another row's
+            row["missing_provenance"] = sorted(set(row["missing_provenance"]) | {"init_fingerprint"})
     # Keyed by the source file and its content hash, not by the ingest: a row recomputed later from the same
     # file (``ledger recompute-macro-aupr``) keeps the setting of that file's other rows.
     fingerprints = defaultdict(set)
@@ -159,6 +162,24 @@ def _latest(rows: list) -> tuple[list, dict]:
     return list(newest.values()), older
 
 
+def check_init_weights(rows: list, where) -> None:
+    """Random-init rows averaged together must share one initial encoder per (snapshot, init seed).
+
+    Only rows of the same init seed are compared: a fine-tune starts each run seed from its own init seed. A row without
+    a recorded ``init_fingerprint`` is unknown provenance (``load_state`` lists it as missing), not a match.
+    """
+    found = defaultdict(set)
+    for row in rows:
+        if row.get("model_kind") == "mind_random_init" and row.get("init_fingerprint"):
+            found[row["template_model_key"], row["model_sha256"], row["init_seed"]].add(row["init_fingerprint"])
+    for (snapshot, sha, init_seed), weights in sorted(found.items(), key=str):
+        if len(weights) > 1:
+            raise ValueError(f"{where}: random-init rows of snapshot {snapshot!r} (sha256 {sha}), init seed "
+                             f"{init_seed}, start from different initial weights (init_fingerprint {sorted(weights)}); "
+                             "they cannot be averaged. Mark the rows of all but one encoder superseded with "
+                             "`ledger annotate` (selector init_fingerprint=<value>)")
+
+
 def cell_stats(rows: list) -> dict:
     """Mean/std over seeds of one (setting, model, cell); undefined seeds are counted with their reasons."""
     values = [r["value"] for r in rows if r["value"] is not None]
@@ -200,6 +221,7 @@ def sections(state: dict, task: str, *, statuses=("valid",)) -> list:
     out = []
     for key, rows in groups.items():
         latest, older = _latest(rows)
+        check_init_weights(latest, key[:3])
         entry = dict(zip(_SECTION_FIELDS + ("data_fingerprint",), key))
         entry.update(models=sorted({r["model_key"] for r in latest}), rows=latest, older=older)
         out.append(entry)
@@ -344,6 +366,8 @@ def timeline_report(state: dict, task: str) -> tuple[str, list]:
     out_rows = []
     for key, rows in groups.items():
         latest, _ = _latest(rows)
+        if key[10] == "valid":
+            check_init_weights(latest, key[:3])
         stats = cell_stats(latest)
         out_rows.append({"model_key": key[9], "model_created_utc": model_dates.get(key[9]),
                          "train_epoch": latest[0]["train_epoch"], "first_ingested_utc": min(r["ingested_utc"] for r in rows),

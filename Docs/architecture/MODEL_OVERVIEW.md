@@ -74,7 +74,11 @@ Compatibility of the two layouts:
   renumbered with the parameter names of the model rebuilt from the checkpoint's saved
   config, for the layout `configure_optimizers` writes (one parameter group); other
   layouts, trained optimizer state of a dropped parameter and checkpoints with legacy
-  SAB keys raise. A weight-only load leaves the optimizer state untouched.
+  SAB keys raise. A weight-only load leaves the optimizer state untouched. Full resume
+  therefore supports checkpoints with a terminal `P` (the layout of the pretrained
+  snapshots) and checkpoints without `P` that this code wrote; a checkpoint without `P`
+  that still stores the readout projection and the coordinate-denoising head loads
+  weight-only, since its saved config does not rebuild those tensors.
 - A checkpoint without `P` does not load under a config with `P`, nor into code from
   before the readout became optional.
 - Training equivalence with and without `P` is tested for the same shared weights,

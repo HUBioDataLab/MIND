@@ -280,8 +280,12 @@ The untrained control is built from the snapshot's saved config with a fixed see
 Each of its embedding records holds `init_fingerprint`, the sha256 of the initial state dict
 (`downstream.common.encoder.init_fingerprint`). `embed` refuses to add a split next to records with another (or no)
 fingerprint, `run_all` reports such a cache as an error, and the probe and the ledger refuse splits that disagree.
-A fine-tune records the fingerprint of its starting weights in `config.json`. Saved configs that contain the
-graph readout layer 'P' keep the initial weights earlier code built for the same seed (see
+A fine-tune records the fingerprint of its starting weights in `config.json`. Each ledger row stores it as
+`init_fingerprint` (null for pretrained, baseline and evaluation rows). The reports refuse to average random-init rows
+of one setting whose fingerprints differ for the same snapshot and init seed (each fine-tune seed has its own init
+seed); a random-init row without the field lists `init_fingerprint` under missing provenance (†). Mark the rows of
+all but one encoder superseded with `ledger annotate` (selector `init_fingerprint=<value>`). Saved configs that contain
+the graph readout layer 'P' keep the initial weights earlier code built for the same seed (see
 `Docs/architecture/MODEL_OVERVIEW.md`), so their existing complete caches remain valid.
 
 
@@ -507,9 +511,12 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   `<root>/literature/literature.csv` (local) and is shown in its own column, unit and protocol.
 - `ledger_compare`: cell-by-cell A vs B with probe-seed std, a paired bootstrap interval over `predictions.npz` (chains
   aligned by id; each seed's predictions must reproduce the ledger value) and the unmeasured pretraining-seed noise
-  stated in a warning box, plus the expected number of chance "differences". Output: `reports/compare/<A>__vs__<B>.md|csv`
-  for a run over all tasks; a run restricted with `TASKS=...` writes `<A>__vs__<B>__tasks-<task>-<task>.md|csv` (sorted
-  task names; a hash for long lists), so it can never replace the all-task files of the pair. Speed: per-target ROC-AUC
+  stated in a warning box, plus the expected number of chance "differences". Every row of a compared cell must be in
+  the catalog unit; `LEGACY_UNIT_LABELS` in `ledger_compare.py` lists the stored labels read as a catalog unit
+  (`mn_qm9` MAE/RMSE rows labelled `native` hold Hartree values), in the comparison only.
+  Output: `reports/compare/<A>__vs__<B>.md|csv` for a run over all tasks; a run restricted with `TASKS=...` writes
+  `<A>__vs__<B>__tasks-<task>-<task>.md|csv` (sorted task names; a hash for long lists), so it can never replace the
+  all-task files of the pair. Speed: per-target ROC-AUC
   and PRC-AUC of the multi-target tasks (ToxCast, PCBA, Tox21, MUV, SIDER) are computed for all resamples at once from
   integer resample weights over the scores sorted once per target (ties handled as in scikit-learn); the random
   resample indices, the decision rule and the files are unchanged, and the interval equals the earlier per-resample

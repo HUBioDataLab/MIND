@@ -117,7 +117,7 @@ tasks:
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
     primary: {eval_split: cb513, subset: all, metric: accuracy,
-              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; the score includes it (the splits and scores are kept as published)"}
+              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; MIND scores its structurally mapped subset of the published split, and that subset includes this chain"}
     # Per residue, over the residues of each test set that have a structure; see residue_coverage (below 1 = a subset of
     # the literature set). Literature Q3 on CB513: PEER ESM-1b* 83.14 (frozen, 2-layer MLP), ProtTrans, Ankh; macro-F1 is
     # listed by another group's sheet, no paper row is attached to it here.
@@ -137,7 +137,7 @@ tasks:
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
     primary: {eval_split: cb513, subset: all, metric: accuracy,
-              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; the score includes it (the splits and scores are kept as published)"}
+              note: "CB513 as published by TAPE/PEER shares chain 1tii-C (53 residues; 36 evaluated here) with the training split, sequence-identical; MIND scores its structurally mapped subset of the published split, and that subset includes this chain"}
     # Literature Q8 on CB513: ESM-1b paper T4 71.6 (BiLSTM head), ProtTrans SOM T8, Ankh T13, TAPE Table S2 (PEER reports Q3 only).
     required:
       - {eval_split: cb513, subset: all, metric: accuracy, source: "TAPE Table S2; ESM-1b T4; ProtTrans SOM T8; Ankh T13"}

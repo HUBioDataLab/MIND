@@ -403,3 +403,62 @@ def test_worker_count_is_validated_and_bounded(monkeypatch):
         ledger_compare.main(["--a", "A", "--b", "B", "--workers", "385"])
     with pytest.raises(SystemExit):
         ledger_compare.main(["--a", "A", "--b", "B", "--workers", "0"])
+
+
+# -- units: a known legacy label is read as its catalog unit; every row is checked --------------------------
+
+def _qm9_state(tmp_path, units):
+    """mn_qm9 probes of A and B; ``units[(model, seed)]`` is the task unit of the catalog that ingests that run."""
+    import copy
+
+    from ledger_helpers import molnet_reg_metrics
+
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "A", SHA_A)
+    card(outputs, "B", SHA_B)
+    catalog = ledger.load_catalog()
+    for (model, seed), unit in sorted(units.items()):
+        metrics = molnet_reg_metrics(model, seed, 1.0)
+        metrics["task"] = "mn_qm9"
+        write_probe(outputs, metrics, sha=SHA_A if model == "A" else SHA_B)
+        ingest_catalog = copy.deepcopy(catalog)
+        ingest_catalog["tasks"]["mn_qm9"]["target_unit"] = unit
+        ledger.ingest(root, outputs_root=outputs, command="test", catalog=ingest_catalog)
+    return root, ledger_report.load_state(root)
+
+
+def test_legacy_unit_labels_name_the_catalog_unit():
+    catalog = ledger.load_catalog()
+    for (task, metric, label), unit in ledger_compare.LEGACY_UNIT_LABELS.items():
+        assert ledger.metric_info(catalog, task, metric)["unit"] == unit != label
+
+
+@pytest.mark.parametrize("units", [
+    {("A", 0): "native", ("A", 1): "native", ("B", 0): "hartree", ("B", 1): "hartree"},  # old-only vs new-only
+    {("A", 0): "native", ("A", 1): "hartree", ("B", 0): "native", ("B", 1): "hartree"},  # mixed on both sides
+])
+def test_legacy_qm9_label_compares_as_hartree_and_stored_rows_stay_unchanged(tmp_path, units):
+    root, state = _qm9_state(tmp_path, units)
+    stored = {(r["model_key"], r["run_seed"], r["unit"]) for r in ledger.read_records(root, "measurements")
+              if r["metric"] == "mae"}
+    assert stored == {(model, seed, unit) for (model, seed), unit in units.items()}
+    result = ledger_compare.compare(state, "A", "B", tasks=["mn_qm9"], n_boot=10)
+    pair = _pair(result, "mn_qm9", "mae")
+    assert pair["unit"] == "hartree" and pair["n_seeds_a"] == pair["n_seeds_b"] == 2
+    assert {r["unit"] for r in ledger.read_records(root, "measurements") if r["metric"] == "mae"} == set(units.values())
+
+
+def test_a_genuine_unit_mismatch_in_any_row_is_an_error(tmp_path):
+    units = {("A", 0): "hartree", ("A", 1): "hartree", ("B", 0): "hartree", ("B", 1): "kcal/mol"}
+    _, state = _qm9_state(tmp_path, units)
+    with pytest.raises(ValueError, match=r"units differ: rows are in \['hartree', 'kcal/mol'\]"):
+        ledger_compare.compare(state, "A", "B", tasks=["mn_qm9"], n_boot=10)
+
+
+def test_the_legacy_label_is_mapped_only_for_its_task_and_metrics():
+    row = {"task": "mn_esol", "metric": "mae", "unit": "native"}
+    assert ledger_compare.effective_unit(row) == "native"
+    assert ledger_compare.effective_unit({**row, "task": "mn_qm9"}) == "hartree"
+    assert ledger_compare.effective_unit({**row, "task": "mn_qm9", "metric": "pearson_r"}) == "native"
+    with pytest.raises(ValueError, match="units differ"):
+        ledger_compare.check_units("cell", [{**row, "task": "mn_qm9"}], "native")

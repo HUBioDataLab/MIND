@@ -262,6 +262,8 @@ def test_the_cb513_cells_disclose_the_chain_shared_with_train(tmp_path):
     for task in ("ss_q3", "ss_q8"):
         primary = catalog["tasks"][task]["primary"]
         assert primary["eval_split"] == "cb513" and "1tii-C" in primary["note"]
+        assert "structurally mapped subset of the published split" in primary["note"]
+        assert "kept as published" not in primary["note"]
     import yaml
 
     values = yaml.safe_load(ledger.CATALOG_PATH.read_text())
@@ -270,3 +272,83 @@ def test_the_cb513_cells_disclose_the_chain_shared_with_train(tmp_path):
     path.write_text(yaml.safe_dump(values))
     with pytest.raises(ValueError, match="note must be a non-empty string"):
         ledger.load_catalog(path)
+
+
+# -- random-init identity: one cell never averages different initial encoders -------------------------------
+
+def _random_init_probe(outputs, seed, value, weights, **kwargs):
+    write_probe(outputs, ec_metrics("model_a.random_init", seed, value), random_init=True, init_fingerprint=weights,
+                **kwargs)
+
+
+def _cell(state, model, metric="fmax"):
+    section, = [s for s in ledger_report.sections(state, "ec") if model in s["models"]]
+    return ledger_report.cell_stats([r for r in section["rows"] if r["model_key"] == model and
+                                     (r["eval_split"], r["subset"], r["metric"]) == ("test", "all", metric)])
+
+
+def test_seeds_of_one_init_seed_from_different_initial_weights_are_not_averaged(tmp_path):
+    root = tmp_path / "results"
+    first, second = tmp_path / "outputs_1", tmp_path / "outputs_2"
+    for outputs, seed, value, weights in ((first, 0, 0.7, "a" * 64), (second, 1, 0.9, "b" * 64)):
+        card(outputs, "model_a", SHA_A)
+        _random_init_probe(outputs, seed, value, weights)
+        write_probe(outputs, ec_metrics("model_a", seed, 0.5))
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    ledger.verify(root)
+    state = ledger_report.load_state(root)
+    with pytest.raises(ValueError, match=r"init seed 0, start from different initial weights .*'a{64}', 'b{64}'"):
+        ledger_report.sections(state, "ec")
+    with pytest.raises(ValueError, match="different initial weights"):
+        ledger_report.task_report(state, "ec")
+    with pytest.raises(ValueError, match="different initial weights"):
+        ledger_report.timeline_report(state, "ec")
+    ledger.annotate(root, {"init_fingerprint": "b" * 64}, "superseded", "other initial weights")
+    state = ledger_report.load_state(root)
+    stats = _cell(state, "model_a.random_init")
+    assert stats["seeds"] == [0] and stats["missing_provenance"] == []
+    pretrained = _cell(state, "model_a")
+    assert pretrained["seeds"] == [0, 1] and "init_fingerprint" not in pretrained["missing_provenance"]
+
+
+def test_finetune_seeds_start_from_their_own_weights_and_are_averaged(tmp_path):
+    from ledger_helpers import write_finetune
+
+    def build(outputs):
+        for seed in (0, 1, 2):
+            write_finetune(outputs, ec_metrics("model_a.random_init", seed, 0.4 + 0.01 * seed, protocol="finetune"),
+                           random_init=True, init_fingerprint=f"{seed}" * 64)
+    state = ledger_report.load_state(_ingest(tmp_path, build))
+    stats = _cell(state, "model_a.random_init")
+    assert stats["seeds"] == [0, 1, 2] and stats["missing_provenance"] == []
+
+
+def test_a_rerun_of_one_finetune_seed_with_other_weights_cannot_mix_with_its_older_cells(tmp_path):
+    from ledger_helpers import write_finetune
+
+    root = tmp_path / "results"
+    for name, macro, weights in (("outputs_1", True, "a" * 64), ("outputs_2", False, "b" * 64)):
+        outputs = tmp_path / name
+        card(outputs, "model_a", SHA_A)
+        write_finetune(outputs, ec_metrics("model_a.random_init", 0, 0.4, protocol="finetune", macro=macro),
+                       random_init=True, init_fingerprint=weights)
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    with pytest.raises(ValueError, match="init seed 0, start from different initial weights"):
+        ledger_report.sections(ledger_report.load_state(root), "ec")
+
+
+def test_random_init_rows_without_a_fingerprint_are_unknown_provenance(tmp_path):
+    import uuid
+
+    root = _ingest(tmp_path, lambda outputs: _random_init_probe(outputs, 0, 0.7, "a" * 64))
+    template = ledger.read_records(root, "measurements")
+    ingest_id = str(uuid.uuid4())
+    ledger.append_records(root, "measurements", [  # a row written before the field existed (no key at all)
+        {**{k: v for k, v in row.items() if k != "init_fingerprint"}, "run_seed": 1, "row_id": str(uuid.uuid4()),
+         "ingest_id": ingest_id, "ingested_utc": ledger.now_utc(), "source_metrics_path": "/legacy/seed1/metrics.json"}
+        for row in template])
+    state = ledger_report.load_state(root)
+    stats = _cell(state, "model_a.random_init")
+    assert stats["seeds"] == [0, 1] and stats["missing_provenance"] == ["init_fingerprint"]
+    markdown, _ = ledger_report.task_report(state, "ec")
+    assert "missing provenance ['init_fingerprint']" in markdown and "†" in markdown

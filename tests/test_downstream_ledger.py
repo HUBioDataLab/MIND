@@ -175,6 +175,26 @@ def test_random_init_probe_whose_splits_have_different_initial_weights_is_an_err
         ledger.ingest(tmp_path / "results", outputs_root=outputs, command="test")
 
 
+def test_rows_store_the_fingerprint_of_the_random_init_weights(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.3), random_init=True, init_fingerprint="p" * 64)
+    write_probe(outputs, molnet_cls_metrics("model_a.random_init", 0, 0.6), random_init=True)  # recorded none
+    for seed in (0, 1):  # each fine-tune seed starts from the weights of its own init seed
+        write_finetune(outputs, ec_metrics("model_a.random_init", seed, 0.4, protocol="finetune"), random_init=True,
+                       init_fingerprint=f"{seed}" * 64)
+    write_finetune(outputs, ec_metrics("model_a", 0, 0.6, protocol="finetune"))
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    found = {(r["task"], r["model_key"], r["protocol_family"], r["init_seed"], r["init_fingerprint"])
+             for r in ledger.read_records(root, "measurements")}
+    assert found == {("ec", "model_a", "frozen_probe", None, None), ("ec", "model_a", "finetune", None, None),
+                     ("ec", "model_a.random_init", "frozen_probe", 0, "p" * 64),
+                     ("mn_bace", "model_a.random_init", "frozen_probe", 0, None),
+                     ("ec", "model_a.random_init", "finetune", 0, "0" * 64),
+                     ("ec", "model_a.random_init", "finetune", 1, "1" * 64)}
+
+
 # -- T5 / T6: malformed inputs fail loudly ----------------------------------------------------------------
 
 def test_missing_value_without_a_reason_is_an_error(tmp_path):
