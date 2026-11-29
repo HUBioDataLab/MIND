@@ -325,8 +325,10 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
                     # all four tags share the revision name: the sidecar must also be this tag's, this model's and this data's
                     from downstream.tasks.rnalig import embedding_check  # torch stays out of the plan step for other tasks
 
-                    problem = embedding_check.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
-                                                      model_id=model.model_id, processed_file=info["processed"][split])
+                    problem = (embedding_check.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
+                                                       model_id=model.model_id, processed_file=info["processed"][split])
+                               or embedding_check.checkpoint_problem(record, model_id=model.model_id, sha256=model.sha256)
+                               or embedding_check.file_problem(record, npz))
                     if problem:
                         stale.append(f"{npz.name}: {problem}")
                 continue
@@ -645,8 +647,11 @@ def summary(results_root: Path, model: ModelPlan, plan: dict, heads: list, failu
              f"{results_root / 'reports' / 'tasks'}/<task>.md (written by the ledger report at the end of the run).", "",
              "| task | protocol | primary metric | value |", "|---|---|---|---|"]
     shown = {}  # (task, protocol) -> its units: the tags of a per-seed-split task share one row
+    unsupported = {unit for unit, _ in plan.get("mode_skips", [])}   # their SKIPPED row below stands for the unsupported mode
     for unit in plan["units"]:
         for head in heads:
+            if head == FINETUNE and unit in unsupported:
+                continue
             shown.setdefault((unit.task, unit.protocol(head), head), []).append(unit)
     for (task, protocol, head), group in shown.items():
         spec = catalog["tasks"][task]

@@ -57,7 +57,7 @@ from downstream.common.metrics import (
     accuracy, evaluate, evaluate_multiclass, evaluate_multitask_classification, evaluate_ranking_regression,
     evaluate_pair_classification, evaluate_regression, multitarget_regression_errors, multitask_roc_auc, protein_fmax, rmse, train_term_ic,
 )
-from downstream.common.registry import embeddings_path, new_results_dir, run_record, write_text_atomic
+from downstream.common.registry import embeddings_path, new_results_dir, resolve_model, run_record, write_text_atomic
 from downstream.tasks import KINDS, TASKS, load_task
 from downstream.tasks.multiclass import split_roles
 from downstream.tasks.rnalig import embedding_check
@@ -65,14 +65,22 @@ from downstream.tasks.rnalig.baselines import HEAD_BASELINES, RATE_BASELINES, bl
 from downstream.tasks.ss.dataset import coverage_text as task_coverage_text
 
 
-def load_embeddings(task: str, model_id: str, split: str, pooling: str, root=None, *, kind: str = "multilabel"):
+def load_embeddings(task: str, model_id: str, split: str, pooling: str, root=None, *, kind: str = "multilabel",
+                    arrays=None):
+    """``(chains, labels, features, path)``; ``arrays`` are already-validated arrays used instead of opening the file."""
     path = embeddings_path(task, model_id, split, root=root)
+    if arrays is not None:
+        return _embedding_arrays(arrays, path, pooling, kind)
     with np.load(path) as data:
-        key = f"emb_{pooling}"
-        if key not in data:
-            raise KeyError(f"{path} has no pooling {pooling!r} (has {[k for k in data if k.startswith('emb_')]})")
-        labels = data["labels"].astype(np.int64 if kind == "multiclass" else np.float32)
-        return data["chains"].tolist(), labels, data[key].astype(np.float32), path
+        return _embedding_arrays(data, path, pooling, kind)
+
+
+def _embedding_arrays(data, path, pooling: str, kind: str):
+    key = f"emb_{pooling}"
+    if key not in data:
+        raise KeyError(f"{path} has no pooling {pooling!r} (has {[k for k in data if k.startswith('emb_')]})")
+    labels = data["labels"].astype(np.int64 if kind == "multiclass" else np.float32)
+    return data["chains"].tolist(), labels, data[key].astype(np.float32), path
 
 
 MASKED_KINDS = ("multilabel_masked", "multitarget_regression")
@@ -153,11 +161,15 @@ def ic_options(config: dict, train_labels: np.ndarray) -> dict:
 
 
 def output_scores(output: torch.Tensor, *, kind: str, scale=None) -> np.ndarray:
-    """Head output (CPU) -> the scores the metrics read: probabilities, or targets in their original units."""
+    """Head output (CPU) -> the scores the metrics read: probabilities, or targets in their original units.
+
+    A pair head returns raw logits (float64) instead: ROC-AUC and average precision depend only on the order, and a
+    probability saturates in float32 (logits 20 and 40 both map to 1.0), which would tie distinct scores.
+    """
     if kind in ("multilabel", "multilabel_masked"):
         return torch.sigmoid(output).numpy()
     if kind == "pair_classification":
-        return torch.sigmoid(output).squeeze(-1).numpy()
+        return output.squeeze(-1).double().numpy()
     if kind == "multiclass":
         return torch.softmax(output, dim=-1).numpy()
     if kind in SCALED_KINDS:
@@ -256,16 +268,26 @@ def evaluate_task(kind: str, config: dict, *, train_labels: np.ndarray, val_labe
 
 def save_predictions(path: Path, kind: str, *, test_chains: Dict[str, list], test_labels: Dict[str, np.ndarray],
                      test_scores: Dict[str, np.ndarray], val_scores: np.ndarray) -> None:
-    """``predictions.npz``: the primary test split as ``test_*``, further (multiclass) test splits as ``<name>_*``."""
+    """``predictions.npz``: the primary test split as ``test_*``, further (multiclass) test splits as ``<name>_*``.
+
+    A pair head's scores are logits: ``*_scores`` keeps the probability convention (sigmoid, float32; saturated values can
+    tie) and ``test_logits`` / ``valid_logits`` hold the exact float64 logits the metrics ranked.
+    """
     names = list(test_labels)
     label_dtype = np.int64 if kind == "multiclass" else np.float32
+    logits = {}
+    if kind == "pair_classification":
+        logits = {"test_logits": test_scores[names[0]].astype(np.float64), "valid_logits": val_scores.astype(np.float64)}
+        probability = lambda values: 1.0 / (1.0 + np.exp(-np.asarray(values, dtype=np.float64)))  # noqa: E731
+        test_scores = {name: probability(values) for name, values in test_scores.items()}
+        val_scores = probability(val_scores)
     extra = {f"{name}_{field}": value for name in names[1:] for field, value in (
         ("chains", np.array(test_chains[name])), ("scores", test_scores[name].astype(np.float32)),
         ("labels", test_labels[name]))}
     np.savez_compressed(path, test_chains=np.array(test_chains[names[0]]),
                         test_scores=test_scores[names[0]].astype(np.float32),
                         test_labels=test_labels[names[0]].astype(label_dtype),
-                        valid_scores=val_scores.astype(np.float32), **extra)
+                        valid_scores=val_scores.astype(np.float32), **logits, **extra)
 
 
 def build_loss(kind: str, settings: dict) -> nn.Module:
@@ -471,9 +493,17 @@ def main(argv=None) -> int:
         return "" if tag is None else f"{tag}.{representation}." if representation else f"{tag}."
 
     def load_split_data(tag):
+        names = (train_split, val_split, *test_splits)
+        verified = {}
+        if kind == "pair_classification":
+            # the exact bytes consumed are the ones whose digest the sidecar records
+            files = {name: embeddings_path(args.task, args.model_id, embedding_prefix(tag) + name, root=args.outputs_root)
+                     for name in names}
+            sidecars = {name: json.loads(path.with_suffix(".json").read_text()) for name, path in files.items()}
+            verified = {name: embedding_check.load_verified(files[name], sidecars[name]) for name in names}
         data = {name: load_embeddings(args.task, args.model_id, embedding_prefix(tag) + name, pooling,
-                                      args.outputs_root, kind=kind)
-                for name in (train_split, val_split, *test_splits)}
+                                      args.outputs_root, kind=kind, arrays=verified.get(name))
+                for name in names}
         provenance = {s: json.loads(Path(p).with_suffix(".json").read_text()) for s, (_, _, _, p) in data.items()}
         fingerprint = {"fingerprint" in record for record in provenance.values()}
         if len(fingerprint) != 1:
@@ -498,9 +528,12 @@ def main(argv=None) -> int:
         pair_index = {}
         if kind == "pair_classification":
             # the files are found by name; before anything is fitted they are tied to the processed splits they claim
+            snapshot = embedding_check.model_identity(args.model_id)[0]
+            card_sha256 = resolve_model(snapshot, root=args.outputs_root, verify=False).card["sha256"]
             audit = embedding_check.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
-                                                paths={name: data[name][3] for name in data}, records=provenance)
-            pair_index = {axis: {name: np.load(data[name][3])[f"pair_{axis}_index"] for name in data}
+                                                sha256=card_sha256, paths={name: data[name][3] for name in data},
+                                                records=provenance, arrays=verified)
+            pair_index = {axis: {name: verified[name][f"pair_{axis}_index"] for name in data}
                           for axis in ("rna", "ligand")}
             embedding_check_audits[tag] = audit
         scale = target_scale(data[train_split][1]) if kind in SCALED_KINDS else None

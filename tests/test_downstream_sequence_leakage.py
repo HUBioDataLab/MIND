@@ -261,3 +261,23 @@ def test_plan_rows_must_be_one_chunk_entry_each(tmp_path):
     plan.write_text(text)
     reference, _ = sl.reference_from_chunks(plan)
     assert reference.ids == ["a", "b", "c"]
+
+
+def test_first_alignment_is_read_when_optimal_alignments_are_astronomically_many():
+    query = ("A" * 20 + "CG") * 60
+    chain = ("A" * 19 + "CG") * 60
+    found = sl.best_local_alignment(sl._aligner(), query, chain)
+    assert found is not None and found["score"] > 1000 and 0.9 < found["identity"] <= 1.0
+    assert sl.best_local_alignment(sl._aligner(), "A", "C") is None
+
+
+def test_distinct_levels_keep_distinct_report_keys_and_colliding_levels_are_refused():
+    chain = "ACGUACGUAC" * 3
+    reference = sl.reference_from_records([("c1", chain, "train")], kmer=4)
+    queries = {"q": "ACGUACGUACGUACGUACGUACGAACGU"}
+    summary, rows = sl.screen(queries, reference, levels=[0.801, 0.804, 0.9, 1.0])
+    assert summary["levels"] == ["0.801", "0.804", "0.90", "1.00"]
+    assert set(summary["counts_by_level"]) == set(summary["levels"]) == set(rows[0]["splits_by_level"])
+    assert sl.level_key(0.8) == "0.80"
+    with pytest.raises(sl.SequenceLeakageError, match="collide"):
+        sl.screen(queries, reference, levels=[0.8, 0.80])

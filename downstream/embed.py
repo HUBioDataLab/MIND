@@ -288,6 +288,8 @@ def main(argv=None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out, chains=split.row_chains if per_residue else np.array(split.chains), labels=np.asarray(split.labels),
                  **{f"emb_{mode}": value for mode, value in arrays.items()}, **(pair_extra if pair else {}))
+        if pair:
+            split_provenance["embedding_sha256"] = sha256_file(out)
         record = dict(provenance, **split_provenance, split=split_name, split_tag=split_tag,
                       representation=representation, model_id=model_id, processed=str(source),
                       processed_sha256=processed_sha256, chains=len(split.chains),

@@ -544,6 +544,52 @@ def _finetune_provenance(config: dict, metrics: dict, where: str, missing: list)
             "init_seed": int(metrics["seed"]) if random_init else None}
 
 
+PAIR_SPLITS = ("train", "valid", "test")
+
+
+def _check_pair_embedding_audit(config: dict, metrics: dict, where: str, missing: list) -> None:
+    """A pair result must carry the embed-to-probe audit, and its embedding records must agree with it exactly.
+
+    Checks the audit's task, tag, model and checkpoint against the result, the exact split keys, each record's split and
+    processed-file basename, the processed and embedding digests, and that no two splits share a processed file or an
+    embedding file. An audit written before the feature digest was recorded is listed as missing provenance.
+    """
+    audit = config.get("pair_embedding_check")
+    if not isinstance(audit, dict) or not isinstance(audit.get("splits"), dict):
+        raise ValueError(f"{where}: a pair result needs the pair_embedding_check record of its probe run; this output "
+                         "has none, so its embeddings cannot be traced (run the probe again)")
+    records = config.get("embeddings") or {}
+    if (audit.get("task"), audit.get("split_tag"), audit.get("model_id")) != (
+            metrics["task"], metrics["split_tag"], metrics["model_id"]):
+        raise ValueError(f"{where}: pair_embedding_check is for task {audit.get('task')!r}, split tag "
+                         f"{audit.get('split_tag')!r}, model {audit.get('model_id')!r}, not for this result")
+    if sorted(records) != sorted(PAIR_SPLITS) or sorted(audit["splits"]) != sorted(PAIR_SPLITS):
+        raise ValueError(f"{where}: embedding records {sorted(records)} and audit splits {sorted(audit['splits'])} must "
+                         f"both be exactly {sorted(PAIR_SPLITS)}")
+    if {record.get("sha256") for record in records.values()} != {audit.get("checkpoint_sha256")}:
+        raise ValueError(f"{where}: the audit's checkpoint sha256 differs from the embedding records'")
+    for split in PAIR_SPLITS:
+        record, entry = records[split], audit["splits"][split]
+        name = Path(str(record.get("processed"))).name
+        if record.get("split") != split or name != f"{split}.pt":
+            raise ValueError(f"{where}: the {split!r} embedding record is for split {record.get('split')!r} built from "
+                             f"{name!r}")
+        if entry.get("processed_sha256") != record.get("processed_sha256") or entry.get("pairs") != record.get("chains"):
+            raise ValueError(f"{where}: the {split!r} embedding record disagrees with the audit on the processed file "
+                             "hash or the pair count")
+        if "processed_file" in entry and entry["processed_file"] != name:
+            raise ValueError(f"{where}: the audit names processed file {entry['processed_file']!r} for {split!r}, the "
+                             f"embedding record {name!r}")
+        if "embedding_sha256" not in entry:
+            missing.append("pair_embedding_digest")
+        elif entry["embedding_sha256"] != record.get("embedding_sha256"):
+            raise ValueError(f"{where}: the {split!r} embedding record's feature digest differs from the audit's")
+    for field in ("processed_sha256", "embedding_sha256"):
+        digests = [records[split].get(field) for split in PAIR_SPLITS if records[split].get(field)]
+        if len(set(digests)) != len(digests):
+            raise ValueError(f"{where}: two splits share one {field}; a split record is a copy of another")
+
+
 def _processed_for(processed: dict, eval_split: str, where: str):
     if not processed:
         return None, None
@@ -623,6 +669,8 @@ def flatten_run(metrics_path: Path, catalog: dict, outputs_root: Optional[Path])
             if record.get("split_tag") != wanted or record.get("task") != task or built != wanted:
                 raise ValueError(f"{where}: embedding record {name!r} is for task {record.get('task')!r}, split tag "
                                  f"{record.get('split_tag')!r}, processed under {built!r}; the result claims split tag {wanted!r}")
+    if kind == "pair_classification":
+        _check_pair_embedding_audit(config, metrics, where, missing)
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": metrics["model_id"], "model_kind": prov["model_kind"],
         "model_sha256": prov["model_sha256"], "hf_revision": prov["hf_revision"], "hf_model": prov["hf_model"],

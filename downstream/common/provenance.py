@@ -8,9 +8,11 @@ per-split QC summaries, so a processed directory can be traced back without hand
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
@@ -19,15 +21,27 @@ from downstream.common.registry import git_commit, sha256_file
 
 
 def append_run(path: Path, record: dict) -> None:
-    """Append ``record`` to ``path``'s ``runs`` list (atomic replace; other top-level keys are kept)."""
+    """Append ``record`` to ``path``'s ``runs`` list (other top-level keys are kept).
+
+    The read-modify-write runs under an exclusive ``flock`` on ``<path>.lock`` (dropped when the process ends), so two
+    writers never lose each other's record, and the new content reaches ``path`` through a unique temporary sibling and a rename.
+    """
     path = Path(path)
-    existing = json.loads(path.read_text()) if path.exists() else {}
-    if not isinstance(existing, dict):
-        raise ValueError(f"{path}: expected a JSON object")
-    existing.setdefault("runs", []).append(record)
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(json.dumps(existing, indent=1))
-    os.replace(partial, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(existing, dict):
+            raise ValueError(f"{path}: expected a JSON object")
+        existing.setdefault("runs", []).append(record)
+        handle, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".partial", dir=path.parent)
+        try:
+            with os.fdopen(handle, "w") as partial:
+                partial.write(json.dumps(existing, indent=1))
+            os.replace(name, path)
+        except BaseException:
+            Path(name).unlink(missing_ok=True)
+            raise
 
 
 def process_run_record(
