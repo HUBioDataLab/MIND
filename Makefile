@@ -136,7 +136,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual
+.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual pilot-summary scale-eta
 
 PLAN_EPOCHS ?= 5
 
@@ -219,6 +219,17 @@ bench-steps:
 	$(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(GPU) setsid nohup python -u -m core.benchmark_pretraining_steps \
 		--config $(CONFIG_FILE) --steps $(or $(strip $(STEPS)),100) --output-dir "$(OUT)" --report "$(REPORT)" \
 		> $(LOG_MONTH_DIR)/bench_steps_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
+# Table of finished or running pretraining runs from their CSV metrics (CPU, read-only): RUNS="<output dir> ...".
+pilot-summary:
+	@test -n "$(strip $(RUNS))" || { echo "ERROR: set RUNS=\"<output dir> <output dir>\""; exit 1; }
+	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -m core.scale_pilot_summary $(foreach run,$(RUNS),--run "$(run)")
+
+# Hours and days per run and for the two-seed series from a bench-steps report (CPU, read-only).
+scale-eta:
+	@test -n "$(REPORT)" || { echo "ERROR: set REPORT=<bench-steps json>"; exit 1; }
+	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -m core.scale_eta --report "$(REPORT)" \
+		--epochs $(or $(strip $(EPOCHS)),100) --gpus $(or $(strip $(GPUS)),2)
 
 stop:
 	@echo "Killing training processes on GPU $(GPU)..."
@@ -681,6 +692,8 @@ help:
 	@echo "    make train CONFIG=m MAX_ATOMS=18000      Override dynamic atom budget"
 	@echo "    make train CONFIG=pretraining_config_scale_30m TRAIN_ARGS=\"--lr 0.00025\"  Extra train_pretrain flags"
 	@echo "    make bench-steps GPU=<id> CONFIG=<cfg> REPORT=<new json> OUT=<new dir>  Step-time benchmark (GPU, detached)"
+	@echo "    make scale-eta REPORT=<bench-steps json> [EPOCHS=100] [GPUS=2]  Hours/days per run and for the two-seed series (CPU)"
+	@echo "    make pilot-summary RUNS=\"<output dir> <output dir>\"  Validation loss, grad norm and flags per run from csv_logs (CPU)"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
 	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"

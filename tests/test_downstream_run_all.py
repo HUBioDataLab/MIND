@@ -305,7 +305,8 @@ def test_domain_mismatch_is_skipped_under_all_and_refused_when_named(world, caps
 
 def _tiny_ckpt(path: Path, epoch=3) -> Path:
     import torch
-    config = {"multi_domain": {"datasets": {"pdb": {"enabled": True}, "unimol": {"enabled": True}}},
+    from tiny_model_helpers import tiny_hparams
+    config = {**tiny_hparams(domains=("pdb", "unimol")),
               "unimol_masked_geometry_hiding": {"enabled": True, "bond_threshold_angstrom": 2.1}}
     torch.save({"hyper_parameters": {"config": config}, "epoch": epoch, "global_step": 10}, path)
     return path

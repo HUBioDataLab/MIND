@@ -90,9 +90,41 @@ def _training_provenance(src: Path) -> dict:
     return {"wandb_runs": records, "training_git_commits": commits}
 
 
+def architecture_summary(config: dict) -> tuple[dict, dict]:
+    """``(param_counts, arch)`` of the model a saved config describes, built on the meta device.
+
+    Raises when the config cannot be built, so a snapshot never carries a guessed architecture.
+    """
+    from core.pretraining_model import PretrainingESAModel
+
+    try:
+        with torch.device("meta"):
+            model = PretrainingESAModel(config=dict(config))
+        counts = dict(model.parameter_counts())
+        counts["esa_blocks"] = sum(
+            parameter.numel() for name, parameter in model.named_parameters()
+            if name.startswith("esa_backbone.encoder")
+        )
+        built = model.config
+    except Exception as exc:
+        raise RuntimeError(f"cannot build the model of the checkpoint hparams to count parameters: {exc}") from exc
+    layers = [str(layer) for layer in built.layer_types]
+    arch = {
+        "graph_dim": int(built.graph_dim),
+        "hidden_dims": [int(value) for value in built.hidden_dims],
+        "num_heads": [int(value) for value in built.num_heads],
+        "layer_types": layers,
+        "mlp_hidden_size": int(built.mlp_hidden_size),
+        "num_mlp_layers": int(built.num_mlp_layers),
+        "tag": f"W{int(built.graph_dim)}-L{sum(layer != 'P' for layer in layers)}",
+    }
+    return counts, arch
+
+
 def _checkpoint_summary(src: Path) -> dict:
     checkpoint = torch.load(src, map_location="cpu", weights_only=False, mmap=True)
     config = checkpoint["hyper_parameters"]["config"]
+    param_counts, arch = architecture_summary(config)
     datasets = (config.get("multi_domain") or {}).get("datasets") or {}
     domains = sorted(name for name, entry in datasets.items() if (entry or {}).get("enabled"))
     val_metrics = {}
@@ -107,6 +139,8 @@ def _checkpoint_summary(src: Path) -> dict:
         "pytorch_lightning_version": checkpoint.get("pytorch-lightning_version"),
         "domains": domains,
         "val_metrics": val_metrics,
+        "param_counts": param_counts,
+        "arch": arch,
         "hparams": config,
     }
 

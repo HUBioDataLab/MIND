@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from core.milestone_checkpoint import MilestoneCheckpoint, epoch_milestone_name, step_milestone_name
 from core.pretraining_config import create_pretraining_config
 from downstream.common.registry import _checkpoint_summary
+from tiny_model_helpers import tiny_hparams
 
 BATCHES = 4
 
@@ -18,7 +19,7 @@ BATCHES = 4
 class _Toy(pl.LightningModule):
     def __init__(self):
         super().__init__()
-        self.save_hyperparameters({"config": {"multi_domain": {"datasets": {"pdb": {"enabled": True}}}}})
+        self.save_hyperparameters({"config": tiny_hparams(domains=("pdb",))})
         self.layer = torch.nn.Linear(2, 1)
 
     def training_step(self, batch, batch_idx):
