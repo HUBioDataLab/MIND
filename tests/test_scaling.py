@@ -32,18 +32,23 @@ esac
 """
 
 FAKE_TRAINER = r'''
-import argparse, csv, json, os, sys, time
+import argparse, csv, glob, hashlib, json, os, sys, time
 parser = argparse.ArgumentParser()
-for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir"):
+for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir", "--ckpt-path"):
     parser.add_argument(name)
 parser.add_argument("--max-epochs", type=int)
+parser.add_argument("--resume-every", type=int, default=0)
+parser.add_argument("--resume-keep", type=int, default=2)
 args = parser.parse_args()
 mode = os.environ.get("FAKE_TRAIN_MODE", "ok")
+crash_after = int(os.environ.get("FAKE_CRASH_AFTER", "0"))
 batches = int(os.environ.get("FAKE_BATCHES", "4"))
 out = args.output_dir
 os.makedirs(out, exist_ok=True)
+marker = os.path.join(os.path.dirname(out), "stages", "train.json")
 with open(os.path.join(out, "process.json"), "w") as handle:
-    json.dump({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": sys.argv}, handle)
+    json.dump({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": sys.argv,
+               "train_marker_at_start": json.load(open(marker)) if os.path.exists(marker) else None}, handle)
 if mode == "crash":
     print("trainer failed", flush=True)
     sys.exit(3)
@@ -51,25 +56,49 @@ if mode == "sleep":
     while True:
         print("tick", flush=True)
         time.sleep(0.05)
-os.makedirs(os.path.join(out, "csv_logs", "version_0"))
+start = json.load(open(args.ckpt_path))["completed"] if args.ckpt_path else 0
+version = len(glob.glob(os.path.join(out, "csv_logs", "version_*")))
+os.makedirs(os.path.join(out, "csv_logs", f"version_{version}"))
+milestones = [int(item) for item in args.checkpoint_epochs.split(",")]
+
+
+def write_ckpt(path, completed, step):
+    with open(path, "w") as handle:
+        json.dump({"epoch": completed - 1, "global_step": step, "completed": completed}, handle)
+
+
 rows = []
-for epoch in range(args.max_epochs):
+for epoch in range(start, args.max_epochs):
     for batch in range(batches):
         step = epoch * batches + batch
         loss = "nan" if mode == "nan" and step == 1 else 1.0 / (step + 1)
         rows.append({"epoch": epoch, "step": step, "train_total_loss_step": loss, "val_total_loss": ""})
     rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
                  "val_total_loss": 1.0 / (epoch + 2)})
-with open(os.path.join(out, "csv_logs", "version_0", "metrics.csv"), "w", newline="") as handle:
+    completed = epoch + 1
+    if completed in milestones and not (mode == "nockpt" and completed == args.max_epochs):
+        write_ckpt(os.path.join(out, f"epoch-{completed:03d}.ckpt"), completed,
+                   completed * batches - (1 if mode == "short" else 0))
+    if args.resume_every and completed % args.resume_every == 0 and completed < args.max_epochs:
+        name = os.path.join(out, f"resume-epoch-{completed:03d}")
+        write_ckpt(name + ".ckpt", completed, completed * batches)
+        digest = hashlib.sha256(open(name + ".ckpt", "rb").read()).hexdigest()
+        with open(name + ".ready.json", "w") as handle:
+            json.dump({"checkpoint": os.path.basename(name) + ".ckpt", "completed_epochs": completed,
+                       "global_step": completed * batches, "sha256": digest}, handle)
+        ready = sorted(glob.glob(os.path.join(out, "resume-epoch-*.ready.json")))
+        for old in ready[:-args.resume_keep]:
+            os.remove(old)
+            os.remove(old.replace(".ready.json", ".ckpt"))
+    if crash_after and completed == crash_after:
+        break
+with open(os.path.join(out, "csv_logs", f"version_{version}", "metrics.csv"), "w", newline="") as handle:
     writer = csv.DictWriter(handle, fieldnames=["epoch", "step", "train_total_loss_step", "val_total_loss"])
     writer.writeheader()
     writer.writerows(rows)
-for epoch in [int(item) for item in args.checkpoint_epochs.split(",")]:
-    if mode == "nockpt" and epoch == args.max_epochs:
-        continue
-    step = epoch * batches - (1 if mode == "short" else 0)
-    with open(os.path.join(out, f"epoch-{epoch:03d}.ckpt"), "w") as handle:
-        json.dump({"epoch": epoch - 1, "global_step": step}, handle)
+if crash_after and crash_after < args.max_epochs:
+    print("trainer crashed", flush=True)
+    sys.exit(3)
 print("finished", flush=True)
 '''
 
@@ -98,6 +127,30 @@ def _config_info(size=SIZE, counts=None):
 def _progress(path):
     record = json.loads(Path(path).read_text())
     return record["epoch"], record["global_step"]
+
+
+def _fake_inspect(path, params, config):
+    """Stand-in for core.scaling.inspect_checkpoint on the JSON checkpoints of the fake trainer.
+
+    Optional JSON fields ``seed``, ``max_epochs`` (soft) and ``arch`` (hard) describe the run that wrote it.
+    """
+    from core.resume_checkpoint import ResumeSource
+
+    record = json.loads(Path(path).read_text())
+    source = ResumeSource(path=str(Path(path).resolve()), sha256=scaling.sha256_file(path),
+                          completed_epochs=record["completed"], global_step=record["global_step"], rng_state=True)
+    if record.get("arch"):
+        source.hard.append(f"architecture differs: {record['arch']}")
+    if record["global_step"] != record["completed"] * config.batches_per_epoch:
+        source.hard.append("written inside an epoch")
+    if params.epochs <= record["completed"]:
+        source.hard.append(f"EPOCHS={params.epochs} is the total target; the checkpoint has completed "
+                           f"{record['completed']} epochs already")
+    if record.get("seed", params.seed) != params.seed:
+        source.soft["seed"] = f"the checkpoint was trained with seed {record['seed']}"
+    if record.get("max_epochs", params.epochs) != params.epochs:
+        source.soft["schedule_length"] = f"the checkpoint's schedule spans {record['max_epochs']} epochs"
+    return source
 
 
 def _fake_snapshot(ckpt, name, *, root, config_path, notes):
@@ -138,16 +191,16 @@ class Env:
             run_all=[sys.executable, str(scripts / "fake_run_all.py")],
             env_check=self.env_ok, verify_data=self.env_ok, snapshot=_fake_snapshot,
             inspect_config=lambda size: _config_info(size), checkpoint_progress=_progress,
-            git_state=lambda: ("c0ffee", False))
+            inspect_checkpoint=_fake_inspect, git_state=lambda: ("c0ffee", False))
 
     def request(self, *, epochs=2, milestones="", lr=0.00025, seed=42, stages="train,snapshot,eval", train_gpu="1",
-                eval_gpus="2", run=None, pilot=False, expected=None):
+                eval_gpus="2", run=None, pilot=False, expected=None, ckpt=None, **options):
         params = scaling.make_params(size=SIZE, seed=seed, lr=lr, epochs=epochs, milestones=milestones,
-                                     eval_tasks="ec", heads="linear,mlp", run=run, pilot=pilot)
+                                     eval_tasks="ec", heads="linear,mlp", run=run, pilot=pilot, ckpt=ckpt)
         return scaling.Request(params=params, stages=scaling.parse_stages(stages),
                                train_gpu=scaling.parse_gpus(train_gpu, "TRAIN_GPU", single=True),
                                eval_gpus=scaling.parse_gpus(eval_gpus, "EVAL_GPUS"), layout=self.layout,
-                               expected=expected, nvidia_smi=str(self.smi_dir / "nvidia-smi"))
+                               expected=expected, nvidia_smi=str(self.smi_dir / "nvidia-smi"), **options)
 
     def preflight(self, request, **kwargs):
         return scaling.preflight(request, self.commands, self.host, self.locks, **kwargs)
@@ -156,6 +209,7 @@ class Env:
         check = self.preflight(request)
         assert check.ok, check.text()
         scaling.create_run(request, check)
+        request.resume_source = check.resume
         messages = []
         driver = scaling.Driver(request, self.commands, self.host, self.locks, poll=0.05, gpu_wait_poll=0.01,
                                 out=messages.append, **kwargs)
@@ -235,14 +289,17 @@ def test_preflight_refuses_a_busy_gpu(env):
     assert "memory used 5000" in _failed(env.preflight(env.request()), "GPUs")[0].detail
 
 
-def test_preflight_refuses_when_no_gpu_would_stay_free(env):
+def test_preflight_warns_but_continues_when_no_gpu_would_stay_free(env, capsys):
     _set_gpus(env.smi_dir, apps=[(UUIDS[0], 11), (UUIDS[2], 12), (UUIDS[3], 13)])
-    detail = _failed(env.preflight(env.request()), "GPUs")[0].detail
-    assert "would leave 0 idle GPU(s)" in detail
-    # a joint pilot launch on three of four idle GPUs leaves one free; on all four it does not
+    assert env.preflight(env.request()).ok
+    assert "leaves 0 idle GPU(s)" in capsys.readouterr().out
+    # a busy GPU is still refused
+    _set_gpus(env.smi_dir, apps=[(UUIDS[1], 11)])
+    assert _failed(env.preflight(env.request(), shared_gpus=["1"]), "GPUs")
     _set_gpus(env.smi_dir)
     assert env.preflight(env.request(), shared_gpus=["1", "2", "3"]).ok
-    assert _failed(env.preflight(env.request(), shared_gpus=["0", "1", "2", "3"]), "GPUs")
+    assert env.preflight(env.request(), shared_gpus=["0", "1", "2", "3"]).ok
+    assert "leaves 0 idle GPU(s)" in capsys.readouterr().out
 
 
 def test_a_gpu_assigned_to_a_process_without_a_cuda_context_is_busy(env, tmp_path, monkeypatch):
@@ -293,8 +350,10 @@ def test_preflight_refuses_an_existing_output_dir(env):
     check = env.preflight(env.request(run="other_run"))
     scaling.create_run(env.request(run="other_run"), check)
     env.request(run="other_run").files.train_dir.mkdir()
-    assert "without a finished train marker" in _failed(env.preflight(env.request(run="other_run")),
-                                                        "run directory")[0].detail
+    # an interrupted train stage without any checkpoint: RESUME=auto finds nothing, RESUME=no refuses it
+    assert "no epoch-boundary checkpoint" in _failed(env.preflight(env.request(run="other_run")), "resume")[0].detail
+    assert "RESUME=no never continues it" in _failed(env.preflight(env.request(run="other_run", resume="no")),
+                                                    "run directory")[0].detail
 
 
 def test_preflight_refuses_wrong_parameter_counts(env):
@@ -374,8 +433,11 @@ def test_a_failed_training_stops_the_pipeline(env, monkeypatch, mode, reason):
     state = json.loads(request.files.state_json.read_text())
     assert state["state"] == "failed" and state["stage"] == "train"
     assert not list(env.layout.lock_dir.glob("*.json"))
-    # a failed train stage is never re-run in the same directory
-    assert "failed" in _failed(env.preflight(request), "run directory")[0].detail
+    # without a valid epoch-boundary checkpoint the failed train stage is not re-run in place
+    check = env.preflight(request)
+    assert _failed(check, "run directory") or _failed(check, "resume")
+    assert "RESUME=no never continues it" in _failed(env.preflight(env.request(epochs=2, resume="no")),
+                                                    "run directory")[0].detail
 
 
 def test_a_failed_snapshot_stops_before_eval_and_changed_content_is_refused(env):
@@ -670,9 +732,11 @@ def test_pilot_launches_one_training_only_run_per_gpu(env):
     with pytest.raises(SystemExit):
         scaling.build_parser().parse_args(["pilot"])
     assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "--gpus", "1"] + common, commands=env.commands) == 2
-    assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "0.004", "0.008", "--gpus", "0", "1", "2", "3"]
-                        + common, commands=env.commands, spawn=spawn) == 2
-    assert launched == []
+    # taking every GPU only warns: the operator chose them
+    assert scaling.main(["pilot", "--lrs", "0.016", "0.032", "0.064", "0.128", "--gpus", "0", "1", "2", "3"]
+                        + common, commands=env.commands, spawn=spawn) == 0
+    assert len(launched) == 4
+    launched.clear()
     assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "--gpus", "1", "2"] + common, commands=env.commands,
                         spawn=spawn) == 0
     assert [argv[argv.index("--train-gpu") + 1] for argv in launched] == ["1", "2"]
@@ -768,7 +832,7 @@ def test_detached_driver_status_and_stop(env, detached, monkeypatch):
     assert scaling.main(argv, commands=env.commands) == 0
     assert scaling.read_json(files.state_json)["state"] == "training"
     worker = scaling.read_json(files.active_json)
-    assert worker["pid"] == worker["pgid"] and worker["argv"][-1] == str(files.train_dir)
+    assert worker["pid"] == worker["pgid"] and worker["argv"][worker["argv"].index("--output-dir") + 1] == str(files.train_dir)
     assert json.loads(env.locks.path(UUIDS[1]).read_text())["run"] == "scale6m_s42_lr0.00025"
     _set_gpus(env.smi_dir, apps=[(UUIDS[1], worker["pid"])])
     text, verdict = scaling.status_text(env.layout, "scale6m_s42_lr0.00025", env.host, interval=0.5)
@@ -777,9 +841,340 @@ def test_detached_driver_status_and_stop(env, detached, monkeypatch):
     messages = []
     assert scaling.stop_run(env.layout, "scale6m_s42_lr0.00025", env.host, timeout=30, poll=0.1,
                             out=messages.append) == 0, messages
+    assert "Resume points (newest first): none" in messages
     assert _wait_for(lambda: (scaling.read_json(files.state_json) or {}).get("state") == "failed")
     assert files.marker("train")["status"] == "failed"
     assert scaling.check_process(worker).kind == "gone"
     assert not list(env.layout.lock_dir.glob("*.json"))
     text, verdict = scaling.status_text(env.layout, "scale6m_s42_lr0.00025", env.host, interval=0.1)
     assert verdict == "FAILED"
+
+
+# -- resume ------------------------------------------------------------------------------------------------------
+
+def _crashed_run(env, monkeypatch, *, epochs=5, crash_after=3, milestones="1", resume_every=2):
+    """A run whose stand-in trainer exits 3 after ``crash_after`` epochs (resume checkpoints every ``resume_every``)."""
+    monkeypatch.setenv("FAKE_CRASH_AFTER", str(crash_after))
+    request = env.request(epochs=epochs, milestones=milestones, resume_every=resume_every)
+    code, _ = env.drive(request)
+    assert code == 1 and "exited with code 3" in request.files.marker("train")["reason"]
+    monkeypatch.delenv("FAKE_CRASH_AFTER")
+    return request
+
+
+def test_an_interrupted_train_stage_resumes_from_its_newest_epoch_boundary_checkpoint(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch)
+    train = request.files.train_dir
+    assert sorted(p.name for p in train.glob("resume-epoch-*")) == ["resume-epoch-002.ckpt",
+                                                                    "resume-epoch-002.ready.json"]
+    # what the interrupted trainer leaves behind besides its checkpoints
+    for name in ("last.ckpt", "best-checkpoint-epoch=01-val_total_loss=0.5000.ckpt",
+                 "best-checkpoint-epoch=02-val_total_loss=0.4000.ckpt", ".epoch-004.ckpt.partial",
+                 "resume-epoch-004.ckpt"):
+        (train / name).write_text("{}")
+    again = env.request(epochs=5, milestones="1", resume_every=2)
+    check = env.preflight(again)
+    assert check.ok, check.text()
+    assert check.resume["kind"] == "auto" and check.resume["completed_epochs"] == 2
+    assert check.resume["path"] == str(train / "resume-epoch-002.ckpt")
+    assert "continues from" in [c for c in check.checks if c.name == "resume"][0].detail
+    code, messages = env.drive(again)
+    assert code == 0, messages
+    files = again.files
+    assert [files.marker(stage)["status"] for stage in scaling.STAGES] == ["done"] * 3
+    process = json.loads((train / "process.json").read_text())
+    argv = process["argv"]
+    assert argv[argv.index("--ckpt-path") + 1] == str(train / "resume-epoch-002.ckpt")
+    assert argv[argv.index("--resume-every") + 1] == "2" and argv[argv.index("--resume-keep") + 1] == "2"
+    assert process["train_marker_at_start"]["status"] == "running"     # the failed stage runs again
+    manifest = json.loads(files.manifest_json.read_text())
+    entry, = manifest["resumes"]
+    assert entry["kind"] == "auto" and entry["completed_epochs"] == 2 and entry["global_step"] == 2 * BATCHES
+    assert entry["sha256"] == scaling.sha256_file(train / "resume-epoch-002.ckpt")
+    assert manifest["start_step"] == 2 * BATCHES and manifest["expected_steps"] == 5 * BATCHES
+    assert entry["previous_log"] and entry["previous_log"] != manifest["log_path"]
+    superseded = sorted(Path(path).name for path in entry["superseded"])
+    assert superseded == [".epoch-004.ckpt.partial", "best-checkpoint-epoch=02-val_total_loss=0.4000.ckpt",
+                          "last.ckpt", "resume-epoch-004.ckpt"]
+    assert all(Path(path).parent == train / "superseded" / "attempt-1" for path in entry["superseded"])
+    assert (train / "best-checkpoint-epoch=01-val_total_loss=0.5000.ckpt").is_file()
+    assert sorted(p.name for p in (train / "csv_logs").iterdir()) == ["version_0", "version_1"]
+    # the run is finished: a re-run skips every stage, a changed parameter set is still refused
+    assert env.drive(env.request(epochs=5, milestones="1", resume_every=2))[0] == 0
+    assert "another parameter set" in _failed(env.preflight(env.request(epochs=6, milestones="1")),
+                                              "run directory")[0].detail
+
+
+def test_a_resume_is_refused_without_a_valid_newest_checkpoint_and_never_falls_back(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch, epochs=6, crash_after=5, resume_every=2)
+    train = request.files.train_dir
+    newest = train / "resume-epoch-004.ckpt"
+    record = json.loads(newest.read_text())
+    newest.write_text(json.dumps({**record, "arch": "W48"}))
+    detail = _failed(env.preflight(env.request(epochs=6, milestones="1")), "resume")[0].detail
+    assert "resume-epoch-004.ckpt cannot continue" in detail and "differs from the ready marker" in detail
+    assert "an older checkpoint is not used" in detail
+    for path in train.glob("resume-epoch-*"):
+        path.unlink()
+    (train / "epoch-001.ckpt").unlink()
+    detail = _failed(env.preflight(env.request(epochs=6, milestones="1")), "resume")[0].detail
+    assert "no epoch-boundary checkpoint" in detail and "start a new RUN" in detail
+
+
+def test_a_resume_after_non_finite_values_is_refused(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "nan")
+    request = env.request(epochs=2, resume_every=1)
+    assert env.drive(request)[0] == 1
+    assert "non-finite" in _failed(env.preflight(env.request(epochs=2)), "run directory")[0].detail
+
+
+def _source_checkpoint(env, completed, **fields):
+    path = env.tmp / "elsewhere" / f"epoch-{completed:03d}.ckpt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"epoch": completed - 1, "global_step": completed * BATCHES,
+                                "completed": completed, **fields}))
+    return path
+
+
+def test_ckpt_continues_a_new_run_and_records_its_lineage(env):
+    source = _source_checkpoint(env, 2)
+    request = env.request(epochs=4, milestones="3", ckpt=str(source), run="continued")
+    check = env.preflight(request)
+    assert check.ok, check.text()
+    assert check.resume["kind"] == "checkpoint" and check.resume["completed_epochs"] == 2
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    files = request.files
+    argv = json.loads((files.train_dir / "process.json").read_text())["argv"]
+    assert argv[argv.index("--ckpt-path") + 1] == str(source) and argv[argv.index("--max-epochs") + 1] == "4"
+    record = json.loads(files.run_json.read_text())
+    assert record["params"]["ckpt"] == str(source)
+    assert record["source_checkpoint"]["sha256"] == scaling.sha256_file(source)
+    manifest = json.loads(files.manifest_json.read_text())
+    assert manifest["source_checkpoint"]["path"] == str(source) and manifest["start_step"] == 2 * BATCHES
+    assert manifest["resumes"][0]["kind"] == "checkpoint" and manifest["resumes"][0]["superseded"] == []
+    assert sorted(p.name for p in files.train_dir.glob("epoch-*.ckpt")) == ["epoch-003.ckpt", "epoch-004.ckpt"]
+    assert [call[1] for call in env.eval_calls()] == ["continued_epoch4", "continued_epoch3"]
+    text, _ = scaling.status_text(env.layout, "continued", env.host, interval=0.01)
+    assert f"Source checkpoint (CKPT): {source}" in text and "Resume 1 (checkpoint" in text
+
+
+def test_ckpt_checks_hard_and_soft_problems(env):
+    def detail(request):
+        return _failed(env.preflight(request), "resume")[0].detail
+    source = _source_checkpoint(env, 2)
+    assert "total target" in detail(env.request(epochs=2, ckpt=str(source), run="r1"))
+    assert "MILESTONES [1, 2]" in detail(env.request(epochs=4, milestones="1,2", ckpt=str(source), run="r2"))
+    assert "architecture differs" in detail(env.request(epochs=4, ckpt=str(_source_checkpoint(env, 1, arch="W48")),
+                                                        run="r3"))
+    other = _source_checkpoint(env, 3, seed=7, max_epochs=10)
+    text = detail(env.request(epochs=4, ckpt=str(other), run="r4"))
+    assert "FORCE=1 accepts the seed check" in text and "FORCE=1 accepts the schedule_length check" in text
+    forced = env.request(epochs=4, ckpt=str(other), run="r4", force=True)
+    check = env.preflight(forced)
+    assert check.ok and set(check.resume["forced"]) == {"seed", "schedule_length"}
+    assert "FORCED: seed" in [c for c in check.checks if c.name == "resume"][0].detail
+    with pytest.raises(scaling.ScalingError, match="no such file"):
+        env.request(epochs=4, ckpt=str(env.tmp / "missing.ckpt"))
+
+
+def test_plan_shows_the_resume_source_epochs_left_and_eta(env, monkeypatch, capsys):
+    request = _crashed_run(env, monkeypatch)
+    bench = env.tmp / "bench.json"
+    bench.write_text(json.dumps({"compute_step_seconds_after_warmup": {"count": 100, "mean": 0.25, "median": 0.25,
+                                                                       "p50": 0.25, "p90": 0.3},
+                                 "cuda_available": True, "guard_failures": []}))
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "5", "--train-gpu", "1",
+            "--eval-gpus", "2", "--milestones", "1", "--eval-tasks", "ec", "--heads", "linear,mlp",
+            "--resume-every", "2", "--plan", "--bench", str(bench),
+            "--outputs-root", str(env.layout.outputs_root), "--log-dir", str(env.layout.log_dir),
+            "--lock-dir", str(env.layout.lock_dir), "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    before = sorted(str(p) for p in env.tmp.rglob("*"))
+    assert scaling.main(argv, commands=env.commands) == 0
+    text = capsys.readouterr().out
+    train = request.files.train_dir
+    assert f"--ckpt-path {train / 'resume-epoch-002.ckpt'}" in text
+    assert "Resume: continues from" in text and "trains epochs 3..5" in text
+    assert "3 epochs left" in text and "superseded" in text
+    assert sorted(str(p) for p in env.tmp.rglob("*")) == before            # PLAN=1 writes nothing
+
+
+def test_status_and_stop_show_the_resume_points(env, monkeypatch, tmp_path):
+    request = _crashed_run(env, monkeypatch)
+    text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0.01)
+    assert verdict == "FAILED"
+    assert "Resume points (newest first): resume-epoch-002.ckpt (2 epochs), epoch-001.ckpt (1 epochs)" in text
+    assert "RESUME=auto" in text
+    messages = []
+    assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append) == 0
+    assert "nothing to stop" in messages[-1]
+
+
+def test_required_disk_counts_the_resume_checkpoints():
+    params = scaling.make_params(size=SIZE, seed=1, lr=1e-3, epochs=10)
+    config = _config_info()
+    per = config.parameter_counts["total"] * scaling.CHECKPOINT_BYTES_PER_PARAMETER
+    assert scaling.required_disk_bytes(params, config, 2) - scaling.required_disk_bytes(params, config) == 3 * per
+
+
+# -- GPU rule exception and deferred evaluation ------------------------------------------------------------------
+
+def test_keep_free_zero_takes_the_last_idle_gpu_and_warns_about_other_runs(env, capsys):
+    _set_gpus(env.smi_dir, apps=[(UUIDS[0], 999999), (UUIDS[2], 999998), (UUIDS[3], 999997)])
+    assert env.preflight(env.request(stages="train")).ok
+    capsys.readouterr()
+    check = env.preflight(env.request(stages="train", keep_free=0))
+    assert check.ok, check.text()
+    assert "KEEP_FREE=0" in [c for c in check.checks if c.name == "GPUs"][0].detail
+    # a process of this user on another GPU, or a live reservation of this user, only warns
+    _set_gpus(env.smi_dir, apps=[(UUIDS[0], os.getpid()), (UUIDS[2], 999998), (UUIDS[3], 999997)])
+    assert env.preflight(env.request(stages="train", keep_free=0)).ok
+    assert f"process {os.getpid()}" in capsys.readouterr().out
+    _set_gpus(env.smi_dir, apps=[(UUIDS[2], 999998), (UUIDS[3], 999997)])
+    gpu = env.host.gpus()[0]
+    env.locks.acquire(lambda: ([], [gpu]), run="mine", purpose="train", owner=scaling.process_record(os.getpid()))
+    assert env.preflight(env.request(stages="train", keep_free=0)).ok
+    assert "reserved by run 'mine'" in capsys.readouterr().out
+    env.locks.release([gpu.uuid], scaling.process_record(os.getpid()))
+    # a busy GPU is still refused
+    _set_gpus(env.smi_dir, memory=(0, 5000, 0, 0))
+    assert "memory used 5000" in _failed(env.preflight(env.request(stages="train", keep_free=0)), "GPUs")[0].detail
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "1", "--train-gpu", "1",
+            "--stages", "train", "--keep-free", "0", "--plan", "--outputs-root", str(env.layout.outputs_root),
+            "--log-dir", str(env.layout.log_dir), "--lock-dir", str(env.layout.lock_dir),
+            "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    scaling.main(argv, commands=env.commands)
+    assert "AGENTS.md, GPU rules" in capsys.readouterr().out
+
+
+def test_keep_free_zero_drives_a_run_on_the_last_idle_gpu(env):
+    _set_gpus(env.smi_dir, apps=[(UUIDS[0], 999999), (UUIDS[2], 999998), (UUIDS[3], 999997)])
+    request = env.request(epochs=1, stages="train,snapshot", eval_gpus="", keep_free=0)
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    assert request.files.done("snapshot")
+
+
+def test_train_and_snapshot_without_eval_gpus_then_eval_later(env, monkeypatch):
+    monkeypatch.delenv("MIND_RESULTS_ROOT")
+    request = env.request(epochs=2, milestones="1", stages="train,snapshot", eval_gpus="")
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    assert request.files.done("train") and request.files.done("snapshot") and request.files.marker("eval") is None
+    assert env.eval_calls() == []
+    monkeypatch.setenv("MIND_RESULTS_ROOT", str(env.tmp / "results"))
+    later = env.request(epochs=2, milestones="1", stages="eval", eval_gpus="3")
+    code, messages = env.drive(later)
+    assert code == 0, messages
+    assert [call[1] for call in env.eval_calls()] == ["scale6m_s42_lr0.00025_epoch2", "scale6m_s42_lr0.00025_epoch1"]
+
+
+def test_the_driver_command_line_carries_the_resume_settings(env):
+    source = _source_checkpoint(env, 2)
+    request = env.request(epochs=4, ckpt=str(source), resume="no", force=True, resume_every=3, resume_keep=4,
+                          keep_free=0)
+    request.resume_source = {"kind": "checkpoint", "path": str(source), "sha256": "ab" * 32, "completed_epochs": 2,
+                             "global_step": 8, "rng_state": False, "forced": {"seed": "why"}, "notes": []}
+    argv = scaling.driver_argv(env.commands, request)
+    args = scaling.build_parser().parse_args(argv[len(env.commands.driver):])
+    again = scaling.request_from_args(args, env.layout)
+    assert again.params == request.params and again.resume_source == request.resume_source
+    assert (again.resume, again.force, again.resume_every, again.resume_keep, again.keep_free) == ("no", True, 3, 4, 0)
+
+
+# -- random-init control: probes everywhere, fine-tuning on a subset ----------------------------------------------
+
+def _matrix(**kwargs):
+    params = scaling.make_params(size=SIZE, seed=42, lr=0.00025, epochs=2, milestones="1", **kwargs)
+    return [(job.label, job.extra, job.tasks, job.heads) for job in scaling.eval_jobs(params)]
+
+
+def test_the_default_control_fine_tunes_only_the_decisive_tasks():
+    final, control = "scale6m_s42_lr0.00025_epoch2", "scale6m_s42_lr0.00025_epoch2.random_init"
+    jobs = _matrix(eval_tasks="all")
+    assert jobs == [
+        (final, ["--model", final], "all", "linear,mlp,finetune"),
+        (f"{control}.probe", ["--model", control], "all", "linear,mlp"),
+        (f"{control}.finetune", ["--model", control], scaling.RI_FINETUNE_DEFAULT, "finetune"),
+        (f"{final}.compare", ["--model", final, "--compare-to", control], "all", "linear,mlp"),
+        ("scale6m_s42_lr0.00025_epoch1", ["--model", "scale6m_s42_lr0.00025_epoch1"], "all", "linear,mlp,finetune")]
+    # the subset is intersected with the evaluated tasks
+    jobs = _matrix(eval_tasks="ec,mn_bbbp,mn_esol,rsr")
+    assert jobs[2] == (f"{control}.finetune", ["--model", control], "ec,mn_esol", "finetune")
+    assert jobs[1][2] == jobs[3][2] == "ec,mn_bbbp,mn_esol,rsr"
+
+
+def test_all_keeps_one_compare_run_and_a_custom_list_overrides():
+    final = "scale6m_s42_lr0.00025_epoch2"
+    assert _matrix(eval_tasks="ec,fold", ri_finetune_tasks="all")[0] == (
+        final, ["--model", final, "--compare-to", f"{final}.random_init"], "ec,fold", "linear,mlp,finetune")
+    assert len(_matrix(eval_tasks="ec,fold", ri_finetune_tasks="all")) == 2
+    custom = _matrix(eval_tasks="ec,fold,mn_tox21,mn_bace", ri_finetune_tasks="fold,molnet")
+    assert custom[2][2:] == ("fold,mn_tox21,mn_bace", "finetune")
+    # without a probe head the comparison runs on the fine-tuned subset; without finetune there is no split
+    only_ft = _matrix(eval_tasks="ec,fold", heads="finetune", ri_finetune_tasks="fold")
+    assert [job[0] for job in only_ft[:3]] == [final, f"{final}.random_init.finetune", f"{final}.compare"]
+    assert only_ft[2][2:] == ("fold", "finetune")
+    assert len(_matrix(eval_tasks="ec", heads="linear,mlp")) == 2
+
+
+def test_unknown_and_pair_tasks_are_refused_for_the_control_fine_tune():
+    with pytest.raises(scaling.ScalingError, match="unknown task"):
+        scaling.make_params(size=SIZE, seed=1, lr=1e-3, epochs=2, ri_finetune_tasks="ec,nope")
+    for tasks in ("rnalig_robin", "rnalig", "ec,rnalig_biosensor"):
+        with pytest.raises(scaling.ScalingError, match="pair tasks"):
+            scaling.make_params(size=SIZE, seed=1, lr=1e-3, epochs=2, ri_finetune_tasks=tasks)
+    with pytest.raises(scaling.ScalingError, match="no evaluated task is left"):
+        scaling.make_params(size=SIZE, seed=1, lr=1e-3, epochs=2, eval_tasks="ec", heads="finetune",
+                            ri_finetune_tasks="fold")
+
+
+def test_the_eval_stage_runs_the_matrix_and_a_rerun_skips_finished_jobs(env):
+    params = dict(epochs=1, eval_gpus="2")
+    request = env.request(**params)
+    request = scaling.Request(**{**request.__dict__, "params": scaling.make_params(
+        size=SIZE, seed=42, lr=0.00025, epochs=1, eval_tasks="ec,fold,mn_bbbp", heads="linear,finetune")})
+    check = env.preflight(request)
+    assert check.ok, check.text()
+    scaling.create_run(request, check)
+    driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+    assert driver.run() == 0
+    calls = [(call[1], call[call.index("--tasks") + 1], call[call.index("--heads") + 1], "--compare-to" in call)
+             for call in env.eval_calls()]
+    final = "scale6m_s42_lr0.00025_epoch1"
+    assert calls == [(final, "ec,fold,mn_bbbp", "linear,finetune", False),
+                     (f"{final}.random_init", "ec,fold,mn_bbbp", "linear", False),
+                     (f"{final}.random_init", "ec,fold", "finetune", False),
+                     (final, "ec,fold,mn_bbbp", "linear", True)]
+    for label in (final, f"{final}.random_init.probe", f"{final}.random_init.finetune", f"{final}.compare"):
+        assert request.files.done(f"eval_{label}")
+    assert json.loads(request.files.run_json.read_text())["params"]["ri_finetune_tasks"] == scaling.RI_FINETUNE_DEFAULT
+
+
+def test_plan_lists_the_job_matrix_and_the_estimated_saving(env, capsys):
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "2", "--train-gpu", "1",
+            "--eval-gpus", "2", "--eval-tasks", "ec,go_bp,mn_esol", "--plan",
+            "--outputs-root", str(env.layout.outputs_root), "--log-dir", str(env.layout.log_dir),
+            "--lock-dir", str(env.layout.lock_dir), "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    assert scaling.main(argv, commands=env.commands) == 0
+    text = capsys.readouterr().out
+    assert "job matrix (4 run_all invocations)" in text
+    assert "scale6m_s42_lr0.00025_epoch2.random_init.finetune: scale6m_s42_lr0.00025_epoch2.random_init; heads " \
+           "finetune; tasks ec,mn_esol" in text
+    assert "fine-tunes 2 of 3 fine-tunable evaluated tasks" in text and "saving about" in text
+    expected = scaling.finetune_hours(["go_bp"])
+    assert f"saving about {expected:.1f} h" in text and expected > 0
+
+
+def test_a_run_recorded_before_the_control_subset_keeps_fine_tuning_everything(env):
+    request = env.request(epochs=1, stages="train", run="older")
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    record = json.loads(request.files.run_json.read_text())
+    del record["params"]["ri_finetune_tasks"]
+    request.files.run_json.write_text(json.dumps(record))
+    assert scaling.recorded_params(record)["ri_finetune_tasks"] == "all"
+    old = scaling.make_params(size=SIZE, seed=42, lr=0.00025, epochs=1, eval_tasks="ec", heads="linear,mlp",
+                              run="older", ri_finetune_tasks="all")
+    assert not _failed(env.preflight(scaling.Request(**{**request.__dict__, "params": old})), "run directory")
+    assert "another parameter set" in _failed(env.preflight(request), "run directory")[0].detail

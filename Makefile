@@ -236,7 +236,8 @@ scale-eta:
 # train -> snapshot -> eval for one run; one GPU per training run. PLAN=1 prints stages and commands, writes nothing.
 #   make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [MILESTONES="25 50 75"]
 #        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>] [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
-#        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1]
+#        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
+#        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
 #   make scale-status RUN=<id> [BENCH=<json>] [INTERVAL=<s>]   make scale-stop RUN=<id>
 #   make scale-pilot SIZE=30m LRS="<lr> <lr> <lr>" GPUS="<id> <id> <id>" EPOCHS=10 SEED=42 [PLAN=1]
 #   make scale-pilot-pick SIZE=30m [SEED=42]
@@ -246,7 +247,12 @@ SCALE_HEADS = $(if $(filter file undefined,$(origin HEADS)),linear$(_comma)mlp$(
 SCALE_COMMON = --log-dir $(LOG_MONTH_DIR) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) \
 	$(if $(strip $(MIND_GPU_LOCK_DIR)),--lock-dir "$(MIND_GPU_LOCK_DIR)",)
 SCALE_LAUNCH_ARGS = $(if $(strip $(EXPECTED)),--expected "$(EXPECTED)",) $(if $(strip $(BENCH)),--bench "$(BENCH)",) \
-	$(if $(filter 1,$(ALLOW_DIRTY)),--allow-dirty,) $(if $(filter 1,$(PLAN)),--plan,)
+	$(if $(filter 1,$(ALLOW_DIRTY)),--allow-dirty,) $(if $(filter 1,$(PLAN)),--plan,) \
+	$(if $(strip $(KEEP_FREE)),--keep-free $(KEEP_FREE),)
+# CKPT continues training from a full checkpoint (EPOCHS = total target); RESUME=auto continues an interrupted run.
+SCALE_RESUME_ARGS = $(if $(strip $(CKPT)),--ckpt "$(CKPT)",) $(if $(filter 1,$(FORCE)),--force,) \
+	$(if $(strip $(RESUME)),--resume $(RESUME),) $(if $(strip $(RESUME_EVERY)),--resume-every $(RESUME_EVERY),) \
+	$(if $(strip $(RESUME_KEEP)),--resume-keep $(RESUME_KEEP),)
 SCALE_CMD = $(CONDA_RUN) $(LEDGER_ENV) python -m core.scaling
 
 scale-run:
@@ -255,7 +261,7 @@ scale-run:
 		$(if $(strip $(TRAIN_GPU)),--train-gpu $(TRAIN_GPU),) $(if $(strip $(EVAL_GPUS)),--eval-gpus $(EVAL_GPUS),) \
 		$(if $(strip $(MILESTONES)),--milestones "$(MILESTONES)",) --eval-tasks "$(or $(strip $(EVAL_TASKS)),all)" \
 		--heads $(SCALE_HEADS) $(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(STAGES)),--stages $(STAGES),) \
-		$(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
+		$(if $(strip $(RI_FINETUNE_TASKS)),--ri-finetune-tasks "$(RI_FINETUNE_TASKS)",) $(SCALE_RESUME_ARGS) $(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
 
 # Liveness is verified on the host (process identity, GPU PID, log progress over two observations).
 scale-status:
@@ -743,6 +749,7 @@ help:
 	@echo "    make scale-eta REPORT=<bench-steps json> [EPOCHS=100] [GPUS=2]  Hours/days per run and for the two-seed series (CPU)"
 	@echo "    make pilot-summary RUNS=\"<output dir> <output dir>\"  Validation loss, grad norm and flags per run from csv_logs (CPU)"
 	@echo "    make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [PLAN=1]  Train, snapshot, evaluate (detached)"
+	@echo "    make scale-run ... CKPT=<full ckpt> | RUN=<interrupted run>  Continue from a checkpoint / resume (RESUME=auto)"
 	@echo "    make scale-status RUN=<id> / scale-stop RUN=<id>  Verified state of a scaling run / stop it"
 	@echo "    make scale-pilot SIZE=30m LRS=\"<lr> ..\" GPUS=\"<id> ..\" EPOCHS=10 SEED=42  One pilot per LR; scale-pilot-pick SIZE=30m"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"

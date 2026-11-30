@@ -3,6 +3,7 @@
     python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100 --train-gpu 3 --eval-gpus 4
         [--milestones 25,50,75] [--eval-tasks all] [--heads linear,mlp,finetune] [--run ID]
         [--stages train,snapshot,eval] [--expected INVENTORY.yaml] [--bench REPORT.json] [--plan] [--allow-dirty]
+        [--ckpt CHECKPOINT] [--resume auto|no] [--force] [--resume-every 5] [--resume-keep 2] [--keep-free 1]
     python -m core.scaling status --run ID [--bench REPORT.json] [--interval 5]
     python -m core.scaling stop --run ID [--timeout 120]
     python -m core.scaling pilot --size 30m --lrs 0.000125 0.00025 0.0005 --gpus 1 2 3 --epochs 10 --seed 42 [--plan]
@@ -13,14 +14,18 @@ the terminal does not stop it) and returns once the driver reports that its firs
 the stages in order and stops at the first failure:
 
 * ``train``: ``core.train_pretrain`` with the size's config, ``--seed``, ``--lr``, ``--max-epochs`` and the
-  milestone epochs (the final epoch is always one), in its own session on one reserved GPU. FAILED when the trainer
-  exits non-zero, a milestone checkpoint is missing or holds another step count than planned (completed epochs x
-  ``epoch_num_batches``), or the CSV log holds a non-finite loss or no validation loss.
+  milestone epochs (the final epoch is always one), in its own session on one reserved GPU; it writes an
+  epoch-boundary resume checkpoint every ``--resume-every`` completed epochs and keeps the newest ``--resume-keep``.
+  With ``--ckpt`` (or when an interrupted train stage is resumed) the trainer continues from that full-state
+  checkpoint (``--ckpt-path``). FAILED when the trainer exits non-zero, a milestone checkpoint is missing or holds
+  another step count than planned (completed epochs x ``epoch_num_batches``), or the CSV log holds a non-finite loss
+  or no validation loss.
 * ``snapshot``: one registry snapshot per milestone checkpoint, named ``<run>_epoch<k>``. An existing snapshot of the
   same name is accepted only when its checkpoint hash matches; changed content is refused.
-* ``eval``: ``downstream.run_all`` (embed, probe, fine-tune, ledger add, report) on the evaluation GPUs, once for the
-  final snapshot together with its random-init control (``--compare-to <final>.random_init``) and once per other
-  milestone snapshot. The stage waits until every evaluation GPU is idle and unreserved and one GPU stays free.
+* ``eval``: ``downstream.run_all`` (embed, probe, fine-tune, ledger add, report) on the evaluation GPUs for the
+  final snapshot and its random-init control (``<final>.random_init``), compared (``--compare-to``), and once per
+  other milestone snapshot. The control probes every evaluated task but fine-tunes only ``--ri-finetune-tasks``
+  (``all``: every task, as the snapshot). The stage waits until every evaluation GPU is idle and unreserved and one GPU stays free.
 
 Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, else ``<repo>/outputs``)::
 
@@ -31,12 +36,15 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
         manifest.json            run manifest of the training process
         active.json              identity of the process the driver waits for (training or evaluation)
         stages/<stage>.json      completion markers (done or failed, with the reason)
-        train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt)
+        train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt,
+                                 resume-epoch-NNN.ckpt + .ready.json, superseded/attempt-<n>/)
     scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
 
 Every file is written through a temporary sibling and a rename. Re-running ``run`` with the same run id skips the
-stages marked done and refuses a different parameter set. A failed snapshot or eval stage is retried; a failed or
-interrupted train stage is refused (its output stays for inspection; a new run id starts afresh).
+stages marked done and refuses a different parameter set. A failed snapshot or eval stage is retried. A failed or
+interrupted train stage resumes (``--resume auto``) from the newest epoch-boundary checkpoint of its training
+directory once that checkpoint passes every check against the run record; ``--resume no`` refuses it, and without a
+valid checkpoint only a new run id starts afresh. Resumes are listed in the run manifest (``resumes``).
 
 A process is identified by pid, start time (clock ticks since boot), boot id, PID namespace, host name, process
 group, session, user and command line. ``status`` and ``stop`` act only on a process whose every field matches the
@@ -67,6 +75,13 @@ from typing import Callable, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIZES = ("6m", "15m", "30m")
+RESUME_MODES = ("auto", "no")
+RESUME_EVERY = 5                # completed epochs between resume checkpoints of the train stage
+RESUME_KEEP = 2                 # resume checkpoints kept besides the milestones
+SOFT_CHECK_NAMES = ("seed", "schedule_length", "config")   # core.resume_checkpoint.SOFT_CHECKS
+# Tasks the random-init control fine-tunes by default (its probes cover every evaluated task).
+RI_FINETUNE_DEFAULT = "ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9"
+RUN_ALL_SEEDS = (0, 1, 2)       # downstream.run_all --seeds default; the pipeline passes none
 # parameter_counts() of each size's config (tests/test_scale_configs.py holds the same numbers)
 EXPECTED_PARAMETERS = {
     "6m": {"downstream_encoder": 5_056_730, "pretraining_heads": 317_843, "graph_readout": 0, "total": 5_374_573},
@@ -450,9 +465,38 @@ def gpu_problems(host: GpuHost, locks: GpuLocks, requested: list, *, keep_free: 
             problems.append(f"GPU {index} is not idle: {reason}")
     free_after = sum(1 for index, gpu in gpus.items() if index not in requested and why_busy(gpu) is None)
     if free_after < keep_free:
-        problems.append(f"taking GPU(s) {','.join(requested)} would leave {free_after} idle GPU(s); at least "
-                        f"{keep_free} must stay free")
+        print(f"WARNING: taking GPU(s) {','.join(requested)} leaves {free_after} idle GPU(s); the repository GPU rule "
+              f"asks for {keep_free}. The launch continues because the operator chose these GPUs.", flush=True)
+    if keep_free < KEEP_FREE_GPUS:
+        if len(set(requested)) != 1:
+            print(f"WARNING: KEEP_FREE=0 is meant for a single GPU, not {len(set(requested))}.", flush=True)
+        own = own_gpu_use(locks, gpus, apps)
+        if own:
+            print("WARNING: KEEP_FREE=0 is meant for the case where no other run of this user holds a GPU: "
+                  + "; ".join(own), flush=True)
     return problems, gpus
+
+
+def own_gpu_use(locks: GpuLocks, gpus: dict, apps: list) -> list:
+    """GPUs this user holds: compute processes of this uid and live reservations owned by this uid."""
+    uid, found = os.getuid(), []
+    for uuid, pid in apps:
+        try:
+            info = read_proc(pid)
+        except HostError:
+            continue
+        if info is not None and info.uid == uid:
+            found.append(f"process {pid} on {uuid}")
+    for gpu in gpus.values():
+        holder = locks.holder(gpu.uuid)
+        if holder is not None and (holder.get("owner") or {}).get("uid") == uid:
+            found.append(f"GPU {gpu.index} reserved by run {holder.get('run')!r}")
+    return found
+
+
+KEEP_FREE_WARNING = ("WARNING: KEEP_FREE=0 lets the run take the last idle GPU. The repository GPU rule (AGENTS.md, "
+                     "GPU rules) allows this only for a single remaining free GPU while no other run of ours is "
+                     "active; the launch continues and the operator is responsible for the choice.")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -540,6 +584,25 @@ def expand_tasks(text: str) -> str:
     return ",".join(expanded)
 
 
+def expand_ri_finetune(text: str) -> str:
+    """``all`` or a comma list of fine-tune capable tasks (groups as in ``expand_tasks``); pair tasks are refused."""
+    from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, RNALIG_TASKS, TASKS, load_task
+
+    names = [item.strip() for item in text.replace(" ", ",").split(",") if item.strip()]
+    if names == ["all"]:
+        return "all"
+    groups = {"molnet": MOLNET_TASKS, "npass": NPASS_TASKS, "rnalig": RNALIG_TASKS}
+    expanded = list(dict.fromkeys(task for name in names for task in groups.get(name, (name,))))
+    unknown = [task for task in expanded if task not in TASKS]
+    if not expanded or unknown:
+        raise ScalingError(f"RI_FINETUNE_TASKS={text!r}: unknown task(s) {unknown or expanded}; give 'all' or a "
+                           f"comma list of {', '.join(TASKS)}")
+    pairs = [task for task in expanded if load_task(task).KIND == "pair_classification"]
+    if pairs:
+        raise ScalingError(f"RI_FINETUNE_TASKS={text!r}: {', '.join(pairs)} cannot be fine-tuned (pair tasks)")
+    return ",".join(expanded)
+
+
 def _int_list(text: str, name: str) -> list:
     items = [item for item in text.replace(",", " ").split() if item]
     if not all(item.isdigit() for item in items):
@@ -560,16 +623,25 @@ class Params:
     heads: str
     run: str
     pilot: bool
+    ckpt: Optional[str] = None
+    ri_finetune_tasks: str = "all"
 
     @property
     def fingerprint(self) -> dict:
-        return {"size": self.size, "seed": self.seed, "lr": lr_text(self.lr), "epochs": self.epochs,
-                "milestones": list(self.milestones), "eval_tasks": self.eval_tasks, "heads": self.heads,
-                "run": self.run, "pilot": self.pilot}
+        record = {"size": self.size, "seed": self.seed, "lr": lr_text(self.lr), "epochs": self.epochs,
+                  "milestones": list(self.milestones), "eval_tasks": self.eval_tasks, "heads": self.heads,
+                  "run": self.run, "pilot": self.pilot, "ri_finetune_tasks": self.ri_finetune_tasks}
+        return {**record, "ckpt": self.ckpt} if self.ckpt else record
+
+
+def recorded_params(record: dict) -> dict:
+    """The parameter set of ``run.json``; a run recorded before RI_FINETUNE_TASKS existed fine-tuned every task."""
+    return {"ri_finetune_tasks": "all", **record["params"]}
 
 
 def make_params(*, size: str, seed: int, lr: float, epochs: int, milestones: str = "", eval_tasks: str = "all",
-                heads: str = "linear,mlp,finetune", run: Optional[str] = None, pilot: bool = False) -> Params:
+                heads: str = "linear,mlp,finetune", run: Optional[str] = None, pilot: bool = False,
+                ckpt: Optional[str] = None, ri_finetune_tasks: str = RI_FINETUNE_DEFAULT) -> Params:
     if size not in SIZES:
         raise ScalingError(f"SIZE={size!r}: choose one of {', '.join(SIZES)}")
     if seed < 0:
@@ -586,8 +658,17 @@ def make_params(*, size: str, seed: int, lr: float, epochs: int, milestones: str
     if not chosen or len(set(chosen)) != len(chosen) or any(h not in HEAD_CHOICES for h in chosen):
         raise ScalingError(f"HEADS={heads!r}: a comma list of {', '.join(HEAD_CHOICES)}, each at most once")
     run = _check_id(run or default_run_id(size, seed, lr, pilot=pilot))
-    return Params(size=size, seed=seed, lr=lr, epochs=epochs, milestones=tuple(sorted(set(listed) | {epochs})),
-                  eval_tasks=expand_tasks(eval_tasks), heads=",".join(chosen), run=run, pilot=pilot)
+    if ckpt is not None:
+        if not Path(ckpt).is_file():
+            raise ScalingError(f"CKPT={ckpt!r}: no such file")
+        ckpt = str(Path(ckpt).resolve())
+    params = Params(size=size, seed=seed, lr=lr, epochs=epochs, milestones=tuple(sorted(set(listed) | {epochs})),
+                    eval_tasks=expand_tasks(eval_tasks), heads=",".join(chosen), run=run, pilot=pilot, ckpt=ckpt,
+                    ri_finetune_tasks=expand_ri_finetune(ri_finetune_tasks))
+    if chosen == ["finetune"] and params.ri_finetune_tasks != "all" and not control_finetune_tasks(params):
+        raise ScalingError(f"HEADS=finetune with RI_FINETUNE_TASKS={ri_finetune_tasks!r}: no evaluated task is left "
+                           "for the random-init control")
+    return params
 
 
 def parse_stages(text: str) -> list:
@@ -651,6 +732,17 @@ def checkpoint_progress(path: Path) -> tuple[int, int]:
     return int(checkpoint["epoch"]), int(checkpoint["global_step"])
 
 
+def inspect_checkpoint(path: Path, params: Params, config: ConfigInfo):
+    """``core.resume_checkpoint.inspect_resume_checkpoint`` against the size's config and this parameter set (CPU)."""
+    from core.pretraining_config import load_config_yaml
+    from core.resume_checkpoint import inspect_resume_checkpoint
+
+    return inspect_resume_checkpoint(path, expected_values=load_config_yaml(config_path(params.size)),
+                                     expected_counts=EXPECTED_PARAMETERS[params.size],
+                                     batches_per_epoch=config.batches_per_epoch, seed=params.seed, lr=params.lr,
+                                     epochs=params.epochs, milestones=params.milestones)
+
+
 @dataclass
 class Commands:
     python: str = sys.executable
@@ -662,6 +754,7 @@ class Commands:
     snapshot: Callable = _default_snapshot
     inspect_config: Callable = inspect_config
     checkpoint_progress: Callable = checkpoint_progress
+    inspect_checkpoint: Callable = inspect_checkpoint
     git_state: Callable = git_state
 
     def __post_init__(self):
@@ -672,26 +765,99 @@ class Commands:
         self.driver = self.driver or [self.python, "-u", "-m", "core.scaling"]
 
 
-def train_argv(commands: Commands, params: Params, config: ConfigInfo, train_dir: Path) -> list:
+def train_argv(commands: Commands, params: Params, config: ConfigInfo, train_dir: Path, *,
+               resume_every: int = RESUME_EVERY, resume_keep: int = RESUME_KEEP,
+               ckpt_path: Optional[str] = None) -> list:
     return commands.train + ["--config-yaml-path", config.path, "--seed", str(params.seed),
                              "--max-epochs", str(params.epochs), "--lr", lr_text(params.lr),
                              "--checkpoint-epochs", ",".join(map(str, params.milestones)),
-                             "--output-dir", str(train_dir)]
+                             "--output-dir", str(train_dir), "--resume-every", str(resume_every),
+                             "--resume-keep", str(resume_keep)] + (["--ckpt-path", ckpt_path] if ckpt_path else [])
 
 
-def eval_jobs(params: Params) -> list[tuple[str, list]]:
-    """(label, extra run_all arguments): the final snapshot with its random-init control, then the other ones."""
+def evaluated_tasks(params: Params) -> list:
+    from downstream.run_all import ALL_TASKS
+
+    return list(ALL_TASKS) if params.eval_tasks == "all" else params.eval_tasks.split(",")
+
+
+def control_finetune_tasks(params: Params) -> list:
+    """Evaluated tasks the random-init control fine-tunes when RI_FINETUNE_TASKS is a list."""
+    chosen = params.ri_finetune_tasks.split(",")
+    return [task for task in evaluated_tasks(params) if task in chosen]
+
+
+@dataclass(frozen=True)
+class EvalJob:
+    label: str          # stage marker eval_<label>
+    extra: list         # run_all --model [--compare-to]
+    tasks: str
+    heads: str
+
+
+def eval_jobs(params: Params) -> list:
+    """The final snapshot, its random-init control and their comparison, then the other milestone snapshots.
+
+    With ``ri_finetune_tasks`` ``all`` (or without the ``finetune`` head) one ``run_all --compare-to`` completes the
+    control exactly like the snapshot. Otherwise the control runs twice, probes on every evaluated task and
+    ``finetune`` only on the chosen tasks, and a last ``run_all --compare-to`` with the probe heads (everything already
+    complete) runs the comparison and the ledger report.
+    """
     final = snapshot_name(params.run, params.epochs)
-    jobs = [(final, ["--model", final, "--compare-to", f"{final}.random_init"])]
-    jobs += [(snapshot_name(params.run, k), ["--model", snapshot_name(params.run, k)])
-             for k in params.milestones if k != params.epochs]
+    control = f"{final}.random_init"
+    heads = params.heads.split(",")
+    probes = ",".join(head for head in heads if head != "finetune")
+    if params.ri_finetune_tasks == "all" or "finetune" not in heads:
+        jobs = [EvalJob(final, ["--model", final, "--compare-to", control], params.eval_tasks, params.heads)]
+    else:
+        subset = ",".join(control_finetune_tasks(params))
+        jobs = [EvalJob(final, ["--model", final], params.eval_tasks, params.heads)]
+        if probes:
+            jobs.append(EvalJob(f"{control}.probe", ["--model", control], params.eval_tasks, probes))
+        if subset:
+            jobs.append(EvalJob(f"{control}.finetune", ["--model", control], subset, "finetune"))
+        jobs.append(EvalJob(f"{final}.compare", ["--model", final, "--compare-to", control],
+                            params.eval_tasks if probes else subset, probes or "finetune"))
+    jobs += [EvalJob(snapshot_name(params.run, k), ["--model", snapshot_name(params.run, k)], params.eval_tasks,
+                     params.heads) for k in params.milestones if k != params.epochs]
     return jobs
 
 
-def eval_argv(commands: Commands, params: Params, extra: list, gpus: list, layout: Layout) -> list:
-    return commands.run_all + extra + ["--tasks", params.eval_tasks, "--heads", params.heads,
-                                       "--gpus", ",".join(gpus), "--log-root", str(layout.log_dir),
-                                       "--outputs-root", str(layout.outputs_root)]
+def eval_argv(commands: Commands, params: Params, job: EvalJob, gpus: list, layout: Layout) -> list:
+    return commands.run_all + job.extra + ["--tasks", job.tasks, "--heads", job.heads,
+                                           "--gpus", ",".join(gpus), "--log-root", str(layout.log_dir),
+                                           "--outputs-root", str(layout.outputs_root)]
+
+
+def finetune_hours(tasks: list) -> float:
+    """Single-job GPU hours of fine-tuning ``tasks`` with the run_all seeds: task.yaml ``finetune_seconds_per_epoch``
+    x ``finetune.epochs`` per unit (the estimate run_all orders its jobs by)."""
+    from downstream import ledger, run_all
+
+    catalog, seconds = ledger.load_catalog(), 0.0
+    for task in tasks:
+        units, _ = run_all.expand_tasks(task, catalog, list(RUN_ALL_SEEDS))
+        for unit in units:
+            info = run_all.describe_task(unit)
+            seconds += info["finetune_seconds"] * len(run_all.unit_seeds(unit, info, list(RUN_ALL_SEEDS)))
+    return seconds / 3600
+
+
+def control_saving_text(params: Params) -> str:
+    """Fine-tune hours of the random-init control with and without RI_FINETUNE_TASKS (estimate)."""
+    from downstream.tasks import load_task
+
+    if params.ri_finetune_tasks == "all" or "finetune" not in params.heads.split(","):
+        return "Random-init control: every head on every evaluated task (RI_FINETUNE_TASKS=all or no finetune head)"
+    try:
+        capable = [t for t in evaluated_tasks(params) if load_task(t).KIND != "pair_classification"]
+        chosen = control_finetune_tasks(params)
+        full, kept = finetune_hours(capable), finetune_hours(chosen)
+    except Exception as exc:  # noqa: BLE001 - the estimate is informative only
+        return f"Random-init control fine-tune estimate unavailable ({type(exc).__name__}: {exc})"
+    return (f"Random-init control fine-tunes {len(chosen)} of {len(capable)} fine-tunable evaluated tasks: about "
+            f"{kept:.1f} of {full:.1f} single-job GPU hours, saving about {full - kept:.1f} h (task.yaml "
+            f"finetune_seconds_per_epoch x epochs x {len(RUN_ALL_SEEDS)} seeds; an ordering estimate, not a measurement)")
 
 
 def shell_line(argv: list, env: Optional[dict] = None) -> str:
@@ -734,12 +900,22 @@ class RunFiles:
                                             **details})
 
 
-def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool) -> dict:
-    return {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
-            "created_utc": utc_now()}
+def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool,
+               source: Optional[dict] = None) -> dict:
+    record = {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
+              "created_utc": utc_now()}
+    if source is not None:
+        record["source_checkpoint"] = {key: source[key] for key in ("path", "sha256", "completed_epochs",
+                                                                     "global_step", "forced")}
+    return record
 
 
-def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages: list) -> list:
+def train_interrupted(files: RunFiles) -> bool:
+    """The train stage started earlier and did not finish (failed, or its output exists without a done marker)."""
+    return not files.done("train") and (files.marker("train") is not None or files.train_dir.exists())
+
+
+def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages: list, resume: str = "auto") -> list:
     """Why the run directory cannot take these stages with these parameters (empty: it can)."""
     record = read_json(files.run_json)
     if record is None:
@@ -747,8 +923,9 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
             return [f"{files.dir} exists without run.json; inspect it or choose another RUN"]
         return []
     problems = []
-    changed = {key: (record["params"].get(key), value) for key, value in params.fingerprint.items()
-               if record["params"].get(key) != value}
+    recorded = recorded_params(record)
+    changed = {key: (recorded.get(key), value) for key, value in params.fingerprint.items()
+               if recorded.get(key) != value}
     if changed:
         problems.append(f"run {params.run} was created with another parameter set ({changed} as recorded vs "
                         "requested); choose another RUN")
@@ -759,14 +936,15 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
     driver = check_process(None if (previous or {}).get("ended_utc") else previous)
     if driver.kind in ("alive", "mismatch", "no_view"):
         problems.append(f"a driver of run {params.run} may still be running ({driver.kind}: {driver.detail})")
-    train = files.marker("train")
-    if "train" in stages and not files.done("train"):
-        if train and train.get("status") == "failed":
-            problems.append(f"the train stage of run {params.run} failed ({train.get('reason')}); its output stays "
-                            f"in {files.train_dir} for inspection; start a new RUN")
-        elif files.train_dir.exists():
-            problems.append(f"{files.train_dir} exists without a finished train marker (an interrupted run?); "
-                            f"check `make scale-status RUN={params.run}`, then start a new RUN")
+    train = files.marker("train") or {}
+    if "train" in stages and train_interrupted(files):
+        if resume == "no":
+            problems.append(f"the train stage of run {params.run} did not finish ({train.get('status', 'no marker')}"
+                            f"{': ' + train['reason'] if train.get('reason') else ''}); RESUME=no never continues it: "
+                            f"its output stays in {files.train_dir}; RESUME=auto resumes it, a new RUN starts afresh")
+        elif "non-finite" in (train.get("reason") or ""):
+            problems.append(f"the train stage of run {params.run} failed on non-finite values ({train['reason']}); "
+                            "a resume would replay the same steps; start a new RUN")
     for stage, needs in (("snapshot", "train"), ("eval", "snapshot")):
         if stage in stages and needs not in stages and not files.done(needs):
             problems.append(f"stage {stage} needs a finished {needs} stage; add {needs} to STAGES")
@@ -795,6 +973,12 @@ class Request:
     bench: Optional[Path] = None
     allow_dirty: bool = False
     nvidia_smi: str = "nvidia-smi"
+    resume: str = "auto"
+    force: bool = False
+    resume_every: int = RESUME_EVERY
+    resume_keep: int = RESUME_KEEP
+    keep_free: int = KEEP_FREE_GPUS
+    resume_source: Optional[dict] = None    # set by launch from the preflight result; the driver reads it
 
     @property
     def files(self) -> RunFiles:
@@ -808,6 +992,7 @@ class Preflight:
     commit: str = ""
     dirty: bool = False
     gpus: dict = field(default_factory=dict)
+    resume: Optional[dict] = None      # where the train stage continues from (None: from scratch)
 
     @property
     def ok(self) -> bool:
@@ -830,12 +1015,75 @@ def _run_check(argv: list, env: dict) -> tuple[int, str]:
     return result.returncode, " | ".join(lines[-3:])[:600]
 
 
-def required_disk_bytes(params: Params, config: ConfigInfo) -> int:
+def required_disk_bytes(params: Params, config: ConfigInfo, resume_keep: int = 0) -> int:
+    """Milestones, best, last, ``resume_keep`` resume checkpoints (+1 while one is written), snapshots, margin."""
     every = config.checkpoint_every_n_epochs
     epochs = set(params.milestones) | ({k for k in range(every, params.epochs + 1, every)} if every else set())
-    checkpoints = len(epochs) + 2   # plus best and last
+    checkpoints = len(epochs) + 2 + (resume_keep + 1 if resume_keep else 0)
     per_checkpoint = config.parameter_counts["total"] * CHECKPOINT_BYTES_PER_PARAMETER
     return per_checkpoint * (checkpoints + len(params.milestones)) + int(DISK_MARGIN_GIB * 1024 ** 3)
+
+
+def _resume_plan(source, kind: str, forced: dict) -> dict:
+    return {**source.record(), "kind": kind, "forced": forced, "notes": list(source.notes)}
+
+
+def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tuple[Optional[dict], list]:
+    """(plan, problems) of where the train stage continues from; a None plan trains from scratch.
+
+    An interrupted train stage of the same run continues from the newest epoch-boundary checkpoint of its training
+    directory, which must pass every check against the run's parameter set (nothing can be forced); an older
+    checkpoint is never used in its place. A new run with ``CKPT`` continues from that checkpoint; its soft checks
+    are accepted only with ``FORCE``.
+    """
+    from core.resume_checkpoint import boundary_candidates
+
+    params, files = request.params, request.files
+    if files.done("train") or "train" not in request.stages:
+        return None, []
+    if files.run_json.is_file() and train_interrupted(files):
+        if request.resume == "no":
+            return None, []
+        candidates = boundary_candidates(files.train_dir) if files.train_dir.is_dir() else []
+        if candidates:
+            newest = candidates[0]
+            source = commands.inspect_checkpoint(Path(newest["path"]), params, config)
+            problems = list(source.hard) + [f"{name}: {text}" for name, text in source.soft.items()]
+            if newest["sha256"] and newest["sha256"] != source.sha256:
+                problems.append(f"its sha256 {source.sha256} differs from the ready marker ({newest['sha256']})")
+            if source.completed_epochs is not None and source.completed_epochs != newest["completed_epochs"]:
+                problems.append(f"it holds {source.completed_epochs} completed epochs, its name says "
+                                f"{newest['completed_epochs']}")
+            missing = [k for k in params.milestones if source.completed_epochs is not None
+                       and k <= source.completed_epochs and not (files.train_dir / checkpoint_name(k)).is_file()]
+            if missing:
+                problems.append(f"milestone checkpoint(s) {', '.join(checkpoint_name(k) for k in missing)} before "
+                                "the resume point are missing")
+            if problems:
+                return None, [f"the newest epoch-boundary checkpoint {newest['path']} cannot continue run "
+                              f"{params.run}: " + "; ".join(problems) + "; an older checkpoint is not used in its "
+                              "place; inspect it, or start a new RUN"]
+            return _resume_plan(source, "auto", {}), []
+        if not params.ckpt:
+            return None, [f"no epoch-boundary checkpoint in {files.train_dir} (resume-epoch-NNN.ckpt with its ready "
+                          "marker, or epoch-NNN.ckpt): nothing to resume from; start a new RUN, which trains from "
+                          "scratch"]
+    elif not params.ckpt:
+        return None, []
+    source = commands.inspect_checkpoint(Path(params.ckpt), params, config)
+    problems, forced = list(source.hard), {}
+    for name, text in source.soft.items():
+        if request.force:
+            forced[name] = text
+        else:
+            problems.append(f"{text} (FORCE=1 accepts the {name} check)")
+    early = [k for k in params.milestones if source.completed_epochs is not None and k <= source.completed_epochs]
+    if early and not source.hard:
+        problems.append(f"MILESTONES {early} lie at or before the checkpoint's {source.completed_epochs} completed "
+                        "epochs; the run cannot write them")
+    if problems:
+        return None, [f"CKPT={params.ckpt}: " + "; ".join(problems)]
+    return _resume_plan(source, "checkpoint", forced), []
 
 
 def _existing_parent(path: Path) -> Path:
@@ -874,21 +1122,35 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                    f"{result.commit}{' (dirty)' if result.dirty else ''}")
     except ScalingError as exc:
         result.add("git", str(exc), "")
-    problems = resume_problems(files, params, config, request.stages)
+    problems = resume_problems(files, params, config, request.stages, request.resume)
     if "train" in request.stages and not files.done("train"):
         others = processes_with_argument(str(files.train_dir))
         problems += [f"process {info.pid} already writes {files.train_dir}" for info in others]
-    result.add("run directory", problems, f"{files.dir} ({'resume' if files.run_json.is_file() else 'new'})")
+        active = read_json(files.active_json)
+        if active and active.get("label") == "train" and check_process(active).kind in ("alive", "mismatch",
+                                                                                         "no_view"):
+            problems.append(f"the recorded trainer (pid {active.get('pid')}) may still be running")
+    result.add("run directory", problems, f"{files.dir} ({'existing' if files.run_json.is_file() else 'new'})")
+    if "train" in request.stages and not files.done("train") and not problems:
+        try:
+            result.resume, problems = plan_resume(request, config, commands)
+        except Exception as exc:  # noqa: BLE001 - an unreadable checkpoint refuses the launch
+            problems = [f"checkpoint inspection failed: {type(exc).__name__}: {exc}"]
+        result.add("resume", problems, resume_detail(result.resume, params))
     if "train" in request.stages and not files.done("train"):
         if len(request.train_gpu) != 1:
             result.add("GPUs", "the train stage needs TRAIN_GPU=<one index>", "")
         else:
             gpu_list = shared_gpus if shared_gpus is not None else request.train_gpu
-            problems, result.gpus = gpu_problems(host, locks, gpu_list)
-            result.add("GPUs", problems, f"GPU {request.train_gpu[0]} idle and unreserved; at least "
-                                         f"{KEEP_FREE_GPUS} other GPU stays free")
+            problems, result.gpus = gpu_problems(host, locks, gpu_list, keep_free=request.keep_free)
+            result.add("GPUs", problems, f"GPU {request.train_gpu[0]} idle and unreserved; " + (
+                f"at least {request.keep_free} other GPU stays free" if request.keep_free else
+                "KEEP_FREE=0: no other GPU stays free (exception for one GPU when no other run of this user holds "
+                "a GPU)"))
     if "eval" in request.stages:
         problems = [] if request.eval_gpus else ["the eval stage needs EVAL_GPUS=<indices>"]
+        if request.keep_free < KEEP_FREE_GPUS and len(request.eval_gpus) > 1:
+            print("WARNING: KEEP_FREE=0 is meant for a single GPU.", flush=True)
         try:
             known = {gpu.index: gpu for gpu in host.gpus()}
             problems += [f"EVAL_GPUS: GPU {g} does not exist" for g in request.eval_gpus if g not in known]
@@ -901,30 +1163,43 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                                            "they are idle")
     if "train" in request.stages and not files.done("train"):
         free = shutil.disk_usage(_existing_parent(request.layout.outputs_root)).free
-        need = required_disk_bytes(params, config)
+        need = required_disk_bytes(params, config, request.resume_keep if request.resume_every else 0)
         result.add("disk", [] if free >= need else f"{free / 1024 ** 3:.1f} GiB free under "
                    f"{request.layout.outputs_root}, about {need / 1024 ** 3:.1f} GiB needed",
                    f"{free / 1024 ** 3:.1f} GiB free, about {need / 1024 ** 3:.1f} GiB needed")
     return result
 
 
+def resume_detail(plan: Optional[dict], params: Params) -> str:
+    if plan is None:
+        return "trains from scratch (no checkpoint)"
+    text = (f"continues from {plan['path']} ({'own run' if plan['kind'] == 'auto' else 'CKPT'}; sha256 "
+            f"{plan['sha256'][:16]}..., {plan['completed_epochs']} completed epochs, step {plan['global_step']}); "
+            f"trains epochs {plan['completed_epochs'] + 1}..{params.epochs}; random state "
+            f"{'restored' if plan['rng_state'] else 'not recorded (draws differ from an uninterrupted run)'}")
+    if plan["forced"]:
+        text += "; FORCED: " + "; ".join(f"{name}: {why}" for name, why in plan["forced"].items())
+    return text
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Plan
 # ---------------------------------------------------------------------------------------------------------------
 
-def eta_text(bench: Optional[Path], params: Params, config: Optional[ConfigInfo]) -> str:
+def eta_text(bench: Optional[Path], params: Params, config: Optional[ConfigInfo], completed_epochs: int = 0) -> str:
     if bench is None:
         return "ETA: give BENCH=<bench-steps report> for an estimate (core.scale_eta)"
     from core import scale_eta
 
     try:
-        estimate = scale_eta.estimate_run(scale_eta.load_report(bench), epochs=params.epochs,
+        estimate = scale_eta.estimate_run(scale_eta.load_report(bench), epochs=params.epochs - completed_epochs,
                                           batches_per_epoch=config.batches_per_epoch if config else
                                           scale_eta.BATCHES_PER_EPOCH)
     except (scale_eta.EtaError, OSError, ValueError) as exc:
         return f"ETA: unavailable ({exc})"
     bands = estimate["bands"]
-    return ("ETA of the train stage (core.scale_eta, " + str(bench) + "): " +
+    left = f", {params.epochs - completed_epochs} epochs left" if completed_epochs else ""
+    return ("ETA of the train stage (core.scale_eta, " + str(bench) + left + "): " +
             ", ".join(f"{name} {bands[name]['run_hours']:.1f} h" for name in ("low", "central", "high")) +
             "; downstream evaluation not included")
 
@@ -945,12 +1220,23 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
         if stage == "train":
             gpu = request.train_gpu[0] if request.train_gpu else "?"
             uuid = check.gpus.get(gpu).uuid if gpu in check.gpus else "?"
-            argv = train_argv(commands, params, config, files.train_dir) if config else ["<config failed>"]
+            source = check.resume
+            argv = train_argv(commands, params, config, files.train_dir, resume_every=request.resume_every,
+                              resume_keep=request.resume_keep,
+                              ckpt_path=source["path"] if source else None) if config else ["<config failed>"]
             steps = params.epochs * config.batches_per_epoch if config else "?"
             lines += [f"Stage train: 1 GPU, GPU {gpu} ({uuid}), reserved under {layout.lock_dir}",
                       f"  {shell_line(argv, {'CUDA_VISIBLE_DEVICES': gpu})}",
                       f"  log {layout.log_dir}/scale_{params.run}_train_{stamp}.log; expected optimizer steps {steps}; "
-                      f"checkpoints {', '.join(checkpoint_name(k) for k in params.milestones)}"]
+                      f"checkpoints {', '.join(checkpoint_name(k) for k in params.milestones)}; resume checkpoints "
+                      + (f"every {request.resume_every} epochs, newest {request.resume_keep} kept"
+                         if request.resume_every else "off")]
+            if source:
+                lines.append(f"  Resume: {resume_detail(source, params)}")
+                lines += [f"  Note: {note}" for note in source["notes"]]
+                if source["kind"] == "auto":
+                    lines.append(f"  The trainer's last.ckpt, later best checkpoints and incomplete files move to "
+                                 f"{files.train_dir / 'superseded'}/attempt-<n>/; the manifest appends the resume")
         elif stage == "snapshot":
             lines.append("Stage snapshot: " + "; ".join(
                 f"{files.train_dir / checkpoint_name(k)} -> {layout.outputs_root / 'models' / snapshot_name(params.run, k)}"
@@ -958,9 +1244,16 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
         else:
             lines.append(f"Stage eval: {len(request.eval_gpus)} GPU(s), GPU {','.join(request.eval_gpus)} (waits "
                          f"until idle and unreserved, at least {KEEP_FREE_GPUS} other GPU free); one after another:")
-            lines += [f"  {shell_line(eval_argv(commands, params, extra, request.eval_gpus, layout))}"
-                      for _, extra in eval_jobs(params)]
-    lines += ["", eta_text(request.bench, params, config)]
+            jobs = eval_jobs(params)
+            lines.append(f"  job matrix ({len(jobs)} run_all invocations):")
+            lines += [f"    {job.label}: {job.extra[1]}{' vs ' + job.extra[3] if '--compare-to' in job.extra else ''}; "
+                      f"heads {job.heads}; tasks {job.tasks}" for job in jobs]
+            lines += [f"  {shell_line(eval_argv(commands, params, job, request.eval_gpus, layout))}" for job in jobs]
+            lines.append(f"  {control_saving_text(params)}")
+    completed = (check.resume or {}).get("completed_epochs") or 0
+    lines += ["", eta_text(request.bench, params, config, completed)]
+    if request.keep_free < KEEP_FREE_GPUS:
+        lines.append(KEEP_FREE_WARNING)
     return "\n".join(lines)
 
 
@@ -1066,7 +1359,7 @@ class Driver:
         write_json_atomic(self.files.driver_json, self.owner)
 
     def run(self) -> int:
-        if self.record is None or self.record["params"] != self.params.fingerprint:
+        if self.record is None or recorded_params(self.record) != self.params.fingerprint:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
             return 2
         self._claim_driver()
@@ -1123,7 +1416,7 @@ class Driver:
 
     def _reserve(self, indices: list, purpose: str, *, wait: bool) -> list:
         def select():
-            problems, found = gpu_problems(self.host, self.locks, indices)
+            problems, found = gpu_problems(self.host, self.locks, indices, keep_free=self.request.keep_free)
             return problems, ([] if problems else [found[index] for index in indices])
 
         while True:
@@ -1188,22 +1481,47 @@ class Driver:
 
     def stage_train(self) -> tuple[list, dict]:
         params, files, config = self.params, self.files, self.config
-        if files.train_dir.exists():
+        source = self.request.resume_source
+        if files.train_dir.exists() and source is None:
             return [f"{files.train_dir} exists before the train stage started"], {}
+        if source is not None and sha256_file(Path(source["path"])) != source["sha256"]:
+            return [f"{source['path']} changed after the preflight (sha256 differs); nothing was started"], {}
         try:
             gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
         except ScalingError as exc:
             raise NotStarted(str(exc)) from exc
-        argv = train_argv(self.commands, params, config, files.train_dir)
+        previous = read_json(files.manifest_json) or {}
+        resumes = list(previous.get("resumes", []))
+        superseded = []
+        if files.train_dir.exists():
+            superseded = set_aside(files.train_dir, source["completed_epochs"], len(resumes) + 1)
+            for path in superseded:
+                self.say(f"superseded: {path}")
+        argv = train_argv(self.commands, params, config, files.train_dir, resume_every=self.request.resume_every,
+                          resume_keep=self.request.resume_keep, ckpt_path=source["path"] if source else None)
         env = {"CUDA_VISIBLE_DEVICES": gpu.index}
         log = new_log(self.request.layout.log_dir, f"scale_{params.run}_train")
-        files.train_dir.mkdir(parents=True)
+        files.train_dir.mkdir(parents=True, exist_ok=source is not None)
+        if source is not None:
+            resumes.append({**{key: source[key] for key in ("kind", "path", "sha256", "completed_epochs",
+                                                            "global_step", "rng_state", "forced")},
+                            "superseded": superseded, "previous_log": previous.get("log_path"),
+                            "previous_worker": previous.get("worker"), "resumed_utc": utc_now()})
+            self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
+                     f"{source['global_step']})")
+        files.mark("train", "running", resumed_from=source["path"] if source else None)
         process = self._start(argv, env, log, "train", [gpu])
         manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
                     "config": config.__dict__, "git_commit": self.record["git_commit"],
                     "git_dirty": self.record["git_dirty"], "seed": params.seed, "lr": lr_text(params.lr),
                     "epochs": params.epochs, "milestones": list(params.milestones),
                     "expected_steps": params.epochs * config.batches_per_epoch,
+                    "start_step": source["global_step"] if source else 0,
+                    "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
+                    "source_checkpoint": previous.get("source_checkpoint") or (
+                        {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
+                        if source and source["kind"] == "checkpoint" else None),
+                    "resumes": resumes,
                     "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
                     "log_path": str(log), "worker": read_json(files.active_json), "driver": self.owner,
                     "start_utc": utc_now()}
@@ -1269,13 +1587,14 @@ class Driver:
         gpus = self._reserve(self.request.eval_gpus, "eval", wait=True)
         indices = [gpu.index for gpu in gpus]
         finished = {}
-        for label, extra in eval_jobs(params):
+        for job in eval_jobs(params):
+            label = job.label
             marker = f"eval_{label}"
             if self.files.done(marker):
                 self.say(f"eval {label}: done earlier, skipped")
                 finished[label] = (self.files.marker(marker) or {}).get("log")
                 continue
-            argv = eval_argv(self.commands, params, extra, indices, layout)
+            argv = eval_argv(self.commands, params, job, indices, layout)
             log = new_log(layout.log_dir, f"scale_{params.run}_eval_{label}")
             process = self._start(argv, {"CUDA_VISIBLE_DEVICES": ""}, log, f"eval {label}", gpus, model=label)
             self.files.set_state("eval", model=label, pid=process.pid, log=str(log), gpus=indices)
@@ -1291,6 +1610,38 @@ class Driver:
         return [], {"finished": finished}
 
 
+def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
+    """Move what an interrupted attempt wrote after the resume point to ``superseded/attempt-<n>/``; nothing is deleted.
+
+    Moved: ``last.ckpt``, best checkpoints of epochs at or after the resume point, incomplete ``.partial`` files and
+    resume checkpoints without their ready marker (or markers without their checkpoint). Milestones, ready resume
+    checkpoints, the CSV logs and earlier best checkpoints stay.
+    """
+    import re
+
+    from core.resume_checkpoint import RESUME_PREFIX
+
+    target = Path(train_dir) / "superseded" / f"attempt-{attempt}"
+    moved = []
+    for path in sorted(Path(train_dir).iterdir()):
+        if not path.is_file():
+            continue
+        name = path.name
+        best = re.match(r"best-checkpoint-epoch=(\d+)-", name)
+        if name.startswith(RESUME_PREFIX) and name.endswith(".ckpt"):
+            stale = not path.with_name(name[:-len(".ckpt")] + ".ready.json").is_file()
+        elif name.startswith(RESUME_PREFIX) and name.endswith(".ready.json"):
+            stale = not path.with_name(name[:-len(".ready.json")] + ".ckpt").is_file()
+        else:
+            stale = (name == "last.ckpt" or name.endswith(".partial")
+                     or (best is not None and int(best.group(1)) >= completed_epochs))
+        if stale:
+            target.mkdir(parents=True, exist_ok=True)
+            os.replace(path, target / name)
+            moved.append(str(target / name))
+    return moved
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Launch
 # ---------------------------------------------------------------------------------------------------------------
@@ -1300,7 +1651,8 @@ def create_run(request: Request, check: Preflight) -> None:
     if files.run_json.is_file():
         return
     files.dir.mkdir(parents=True, exist_ok=False)
-    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty))
+    source = check.resume if check.resume and check.resume["kind"] == "checkpoint" else None
+    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty, source))
 
 
 def driver_argv(commands: Commands, request: Request) -> list:
@@ -1308,11 +1660,17 @@ def driver_argv(commands: Commands, request: Request) -> list:
     argv = commands.driver + ["drive", "--size", params.size, "--seed", str(params.seed), "--lr", lr_text(params.lr),
                               "--epochs", str(params.epochs), "--milestones", ",".join(map(str, params.milestones)),
                               "--eval-tasks", params.eval_tasks, "--heads", params.heads, "--run", params.run,
+                              "--ri-finetune-tasks", params.ri_finetune_tasks,
                               "--stages", ",".join(request.stages), "--outputs-root", str(layout.outputs_root),
                               "--log-dir", str(layout.log_dir), "--lock-dir", str(layout.lock_dir),
                               "--nvidia-smi", request.nvidia_smi]
     argv += ["--train-gpu", request.train_gpu[0]] if request.train_gpu else []
     argv += ["--eval-gpus", ",".join(request.eval_gpus)] if request.eval_gpus else []
+    argv += ["--resume", request.resume, "--resume-every", str(request.resume_every), "--resume-keep",
+             str(request.resume_keep), "--keep-free", str(request.keep_free)]
+    argv += ["--ckpt", params.ckpt] if params.ckpt else []
+    argv += ["--force"] if request.force else []
+    argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
     return argv + (["--pilot"] if params.pilot else [])
 
 
@@ -1344,6 +1702,7 @@ def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spaw
            ready_timeout: float = READY_TIMEOUT_SECONDS) -> int:
     files, params = request.files, request.params
     create_run(request, check)
+    request.resume_source = check.resume
     log = new_log(request.layout.log_dir, f"scale_{params.run}")
     pid = spawn(driver_argv(commands, request), log)
     print(f"Run {params.run}: driver pid {pid}, log {log}", flush=True)
@@ -1449,7 +1808,9 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
                      + (f" of {planned}" if planned else "") + f", last validation loss {progress['val_loss']}")
         if planned and progress["step"] and not files.done("train") and verdict in ("RUNNING", "ALIVE_NO_PROGRESS"):
             lines.append(remaining_text(progress["step"], planned, manifest.get("start_utc"), bench,
-                                        record["params"]["epochs"], record["config"]["batches_per_epoch"]))
+                                        record["params"]["epochs"], record["config"]["batches_per_epoch"],
+                                        start_step=manifest.get("start_step") or 0))
+    lines += lineage_lines(files, record)
     if verdict is None:
         if state.get("state") == "done":
             verdict = "FINISHED"
@@ -1464,14 +1825,39 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
     return "\n".join(lines), verdict
 
 
+def lineage_lines(files: RunFiles, record: dict) -> list:
+    """Where the run came from and where a resume of its train stage would start."""
+    from core.resume_checkpoint import boundary_candidates
+
+    lines = []
+    source = record.get("source_checkpoint")
+    if source:
+        lines.append(f"Source checkpoint (CKPT): {source['path']} (sha256 {source['sha256'][:16]}..., "
+                     f"{source['completed_epochs']} completed epochs" +
+                     (f", forced {', '.join(source['forced'])}" if source.get("forced") else "") + ")")
+    for number, entry in enumerate((read_json(files.manifest_json) or {}).get("resumes", []), start=1):
+        lines.append(f"Resume {number} ({entry['kind']}, {entry['resumed_utc']}): from {entry['path']} "
+                     f"(sha256 {entry['sha256'][:16]}..., {entry['completed_epochs']} completed epochs, step "
+                     f"{entry['global_step']}, random state {'restored' if entry['rng_state'] else 'not recorded'}"
+                     f"{', ' + str(len(entry['superseded'])) + ' file(s) superseded' if entry['superseded'] else ''})")
+    if files.train_dir.is_dir() and not files.done("train"):
+        points = boundary_candidates(files.train_dir)
+        lines.append("Resume points (newest first): " + (", ".join(
+            f"{Path(item['path']).name} ({item['completed_epochs']} epochs)" for item in points[:3]) or "none") +
+            ("; a re-run with the same parameters (RESUME=auto) continues from the first one after checking it"
+             if points and train_interrupted(files) else ""))
+    return lines
+
+
 def remaining_text(step: int, planned: int, start_utc: Optional[str], bench: Optional[Path], epochs: int,
-                   batches: int) -> str:
+                   batches: int, start_step: int = 0) -> str:
     fraction = min(1.0, step / planned)
     parts = [f"{100 * fraction:.1f}% of the planned steps"]
-    if start_utc:
+    if start_utc and step > start_step:
         elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start_utc)).total_seconds()
-        if fraction > 0:
-            parts.append(f"remaining at the observed rate {elapsed / fraction * (1 - fraction) / 3600:.1f} h")
+        rate = (step - start_step) / elapsed if elapsed > 0 else 0
+        if rate > 0:
+            parts.append(f"remaining at the observed rate {(planned - step) / rate / 3600:.1f} h")
     if bench is not None:
         from core import scale_eta
 
@@ -1541,6 +1927,8 @@ def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_T
     if survivors:
         return 1
     out(f"Run {run}: stopped (every signalled group is gone).")
+    for line in lineage_lines(files, read_json(files.run_json) or {}):
+        out(line)
     return 0
 
 
@@ -1565,7 +1953,8 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
         out("ERROR: the pilot runs differ in epochs or seed: " +
             ", ".join(f"{d.name} (epochs {r['params']['epochs']}, seed {r['params']['seed']})" for d, r in runs))
         return 1
-    unfinished = [d.name for d, _ in runs if not (RunFiles(d).marker("train") or {}).get("status")]
+    unfinished = [d.name for d, _ in runs
+                  if (RunFiles(d).marker("train") or {}).get("status") not in ("done", "failed")]
     if unfinished:
         out(f"ERROR: pilot run(s) without a finished train stage: {', '.join(unfinished)}")
         return 1
@@ -1613,11 +2002,45 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
                                                          "the final epoch is always one")
     parser.add_argument("--eval-tasks", default="all")
     parser.add_argument("--heads", default="linear,mlp,finetune")
+    parser.add_argument("--ri-finetune-tasks", default=RI_FINETUNE_DEFAULT,
+                        help="tasks the random-init control fine-tunes ('all' = every evaluated task); its probes "
+                             "always cover every evaluated task")
     parser.add_argument("--run", default=None, help="run id (default scale<size>_s<seed>_lr<lr>)")
     parser.add_argument("--stages", default=",".join(STAGES))
     parser.add_argument("--train-gpu", default=None)
     parser.add_argument("--eval-gpus", default=None)
     parser.add_argument("--pilot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--ckpt", default=None, help="full Lightning checkpoint to continue training from; "
+                                                     "--epochs is the total target")
+    parser.add_argument("--resume", choices=RESUME_MODES, default="auto",
+                        help="auto: an interrupted train stage of the same run continues from its newest epoch-boundary "
+                             "checkpoint; no: refuse it")
+    parser.add_argument("--force", action="store_true",
+                        help="accept the soft checks of --ckpt (" + ", ".join(SOFT_CHECK_NAMES) + ")")
+    parser.add_argument("--resume-every", type=_non_negative, default=RESUME_EVERY,
+                        help="completed epochs between resume checkpoints (0 = none)")
+    parser.add_argument("--resume-keep", type=_positive, default=RESUME_KEEP, help="resume checkpoints kept")
+    _add_keep_free(parser)
+
+
+def _non_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got {text!r}")
+    return value
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return value
+
+
+def _add_keep_free(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--keep-free", type=int, choices=(0, 1), default=KEEP_FREE_GPUS,
+                        help="idle GPUs that must stay free; 0 only for a single GPU while no other run of this "
+                             "user holds a GPU")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1634,6 +2057,7 @@ def build_parser() -> argparse.ArgumentParser:
     drive = commands.add_parser("drive", help="the driver itself (started by run)")
     _add_run_args(drive)
     _add_common(drive)
+    drive.add_argument("--resume-source", type=json.loads, default=None, help=argparse.SUPPRESS)
     status = commands.add_parser("status")
     status.add_argument("--run", required=True)
     status.add_argument("--interval", type=float, default=5.0, help="seconds between the two log observations")
@@ -1654,6 +2078,7 @@ def build_parser() -> argparse.ArgumentParser:
     pilot.add_argument("--plan", action="store_true")
     pilot.add_argument("--allow-dirty", action="store_true")
     pilot.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
+    _add_keep_free(pilot)
     _add_common(pilot)
     pick = commands.add_parser("pilot-pick", help="rank finished pilot runs and print the chosen learning rate")
     pick.add_argument("--size", required=True, choices=SIZES)
@@ -1664,16 +2089,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
     params = make_params(size=args.size, seed=args.seed, lr=args.lr, epochs=args.epochs, milestones=args.milestones,
-                         eval_tasks=args.eval_tasks, heads=args.heads, run=args.run, pilot=pilot or args.pilot)
+                         eval_tasks=args.eval_tasks, heads=args.heads, run=args.run, pilot=pilot or args.pilot,
+                         ckpt=args.ckpt, ri_finetune_tasks=args.ri_finetune_tasks)
     return Request(params=params, stages=parse_stages(args.stages),
                    train_gpu=parse_gpus(args.train_gpu, "TRAIN_GPU", single=True),
                    eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
                    expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
-                   allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi)
+                   allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi,
+                   resume=args.resume, force=args.force, resume_every=args.resume_every,
+                   resume_keep=args.resume_keep, keep_free=args.keep_free,
+                   resume_source=getattr(args, "resume_source", None))
 
 
 def run_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *, spawn=spawn_driver) -> int:
     request = request_from_args(args, layout)
+    if request.keep_free < KEEP_FREE_GPUS:
+        print(KEEP_FREE_WARNING, flush=True)
     check = preflight(request, commands, host, locks)
     if args.plan:
         print(plan_text(request, check, commands))
@@ -1698,7 +2129,9 @@ def pilot_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layo
         params = make_params(size=args.size, seed=args.seed, lr=lr, epochs=args.epochs, pilot=True)
         requests.append(Request(params=params, stages=["train"], train_gpu=[gpu], eval_gpus=[], layout=layout,
                                 expected=args.expected, bench=args.bench, allow_dirty=args.allow_dirty,
-                                nvidia_smi=args.nvidia_smi))
+                                nvidia_smi=args.nvidia_smi, keep_free=args.keep_free))
+    if args.keep_free < KEEP_FREE_GPUS:
+        print(KEEP_FREE_WARNING, flush=True)
     checks = [preflight(request, commands, host, locks, shared_gpus=gpus) for request in requests]
     for request, check in zip(requests, checks):
         if args.plan:

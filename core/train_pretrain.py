@@ -34,6 +34,7 @@ from core.pretraining_model import PretrainingESAModel, PretrainingConfig, creat
 from core.pretraining_config import check_yaml_keys, load_config_yaml
 from core.batch_statistics_callback import BatchStatisticsCallback
 from core.milestone_checkpoint import MilestoneCheckpoint
+from core.resume_checkpoint import ResumeCheckpoint
 from core.metrics.rna_per_atom_metrics_callback import PerAtomMetricsCallback
 from core.metrics.protein_per_atom_metrics_callback import ProteinPerAtomMetricsCallback
 from core.metrics.virtual_slot_diagnostics_callback import (
@@ -930,8 +931,14 @@ def train_universal_pretraining(
     wandb_project: str,
     wandb_run_name: str,
     ckpt_path: str | None = None,
+    resume_every: int | None = None,
+    resume_keep: int = 2,
 ):
-    """Train universal pretraining model with ESA optimizations"""
+    """Train universal pretraining model with ESA optimizations.
+
+    ``resume_every``: None adds no resume callback; 0 records the random state in every checkpoint; k > 0 also
+    writes ``resume-epoch-NNN.ckpt`` every k completed epochs and keeps the newest ``resume_keep``.
+    """
 
     print("🚀 Starting Universal Representation Pretraining")
     print("=" * 60)
@@ -1015,6 +1022,10 @@ def train_universal_pretraining(
     if milestone_checkpoint is not None:
         callbacks.append(milestone_checkpoint)
         print(f"✅ Milestone checkpoints: {milestone_checkpoint.describe()}")
+    if resume_every is not None:
+        resume_checkpoint = ResumeCheckpoint(output_dir, every_n_epochs=resume_every, keep=resume_keep)
+        callbacks.append(resume_checkpoint)
+        print(f"✅ Resume checkpoints: {resume_checkpoint.describe()}")
 
     # Add batch statistics callback if enabled
     log_batch_stats = getattr(config, 'log_batch_statistics', False)
@@ -1190,6 +1201,13 @@ def _non_negative_int(text: str) -> int:
     return value
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return value
+
+
 def _positive_int_list(text: str) -> list:
     try:
         values = [int(item) for item in text.split(",") if item.strip()]
@@ -1219,6 +1237,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Override checkpoint_milestone_epochs: completed epochs, e.g. 25,50,75,100")
     parser.add_argument("--checkpoint-steps", type=_positive_int_list, default=None,
                         help="Override checkpoint_milestone_steps: optimizer steps, e.g. 1000,2000")
+    parser.add_argument("--resume-every", type=_non_negative_int, default=None,
+                        help="Write resume-epoch-NNN.ckpt every N completed epochs and store the random state in "
+                             "every checkpoint (0 = random state only)")
+    parser.add_argument("--resume-keep", type=_positive_int, default=2,
+                        help="Resume checkpoints kept (newest first); milestones are never deleted")
     return parser
 
 
@@ -1313,6 +1336,8 @@ def main():
         wandb_project=getattr(config, 'wandb_project_name', 'MIND-Project-Pretraining'),
         wandb_run_name=getattr(config, 'wandb_run_name', 'multidomain-pretrain'),
         ckpt_path=ckpt_path,
+        resume_every=args.resume_every,
+        resume_keep=args.resume_keep,
     )
 
     print("🎉 Training completed successfully!")

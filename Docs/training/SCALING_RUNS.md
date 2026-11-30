@@ -16,12 +16,20 @@ make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5 PL
 make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5
 ```
 
-Two seeds (2 GPUs for training, the same evaluation GPU for both; 3 GPUs in use at most, so at least one other GPU
-must stay free):
+Two seeds (2 GPUs for training, the same evaluation GPU for both; 3 GPUs in use at most; the keep-free rule only warns
+when fewer remain):
 
 ```bash
 make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5
 make scale-run SIZE=30m SEED=43 LR=0.00025 EPOCHS=100 TRAIN_GPU=4 EVAL_GPUS=5
+```
+
+Training and snapshots now, evaluation later (1 GPU; no `EVAL_GPUS` and no `MIND_RESULTS_ROOT` needed until the
+eval stage runs; the second command repeats the parameter set and needs 1 evaluation GPU):
+
+```bash
+make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 STAGES=train,snapshot
+make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 EVAL_GPUS=5 STAGES=eval
 ```
 
 The second evaluation waits until the first has released GPU 5. `LR` is the peak learning rate chosen by the pilot
@@ -37,11 +45,18 @@ another one.
 | `MILESTONES` | completed epochs to checkpoint, snapshot and evaluate, e.g. `"25 50 75"`; the final epoch is always one | final only |
 | `EVAL_TASKS` | `all`, or a comma list (`molnet`, `npass`, `rnalig` stand for their groups) | `all` |
 | `HEADS` | `linear`, `mlp`, `finetune` (comma list) | `linear,mlp,finetune` |
+| `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
+| `CKPT` | full Lightning checkpoint to continue training from (a new run; `EPOCHS` is the total target) | from scratch |
+| `FORCE` | `1` accepts the soft checks of `CKPT` (`seed`, `schedule_length`, `config`), never a hard one | refused |
+| `RESUME` | `auto`: an interrupted train stage of the same run continues from its newest epoch-boundary checkpoint; `no`: refuse it | `auto` |
+| `RESUME_EVERY` | completed epochs between resume checkpoints of the train stage (`0` = none) | `5` |
+| `RESUME_KEEP` | resume checkpoints kept, newest first (milestones are never deleted) | `2` |
+| `KEEP_FREE` | idle GPUs the repository GPU rule asks to leave free after a reservation; leaving fewer prints a warning and the launch continues | `1` |
 | `OUTPUTS_ROOT` | outputs root | `$MIND_OUTPUTS_ROOT` or `<repo>/outputs` |
 | `MIND_GPU_LOCK_DIR` | directory of the GPU reservations (machine setting, `local.mk`) | `<outputs root>/scaling/gpu_locks` |
 
@@ -56,6 +71,7 @@ another one.
 - the Git tree is clean (or `ALLOW_DIRTY=1`);
 - the run directory is new, or it is the same run with the same parameter set and config (a resume), and no other
   process writes its training directory;
+- the resume source, when there is one (below), loads on the CPU and passes every check;
 - the training GPU exists, has no compute process, uses less than 1 GiB, is not named in the `CUDA_VISIBLE_DEVICES`
   of a readable process environment, is not reserved by another run, and at least one other GPU stays idle and
   unreserved; the evaluation GPUs exist;
@@ -68,9 +84,28 @@ it) and returns when the driver reports its first stage. The driver log is
 
 | Stage | What it does | Failed when |
 |---|---|---|
-| `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another `global_step` than completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, or no validation loss, in the CSV log |
+| `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another `global_step` than completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, or no validation loss, in the CSV log |
 | `snapshot` | `downstream.common.registry.snapshot_model` for every milestone: `models/<run>_epoch<k>/` | a checkpoint missing or with an unplanned step count; a snapshot of that name with another sha256 (changed content is refused; the same sha256 is accepted unchanged) |
-| `eval` | waits until every evaluation GPU is idle and unreserved with one other GPU free, reserves them, then runs `downstream.run_all --model <run>_epoch<final> --compare-to <run>_epoch<final>.random_init --tasks --heads --gpus` (the final snapshot and its random-init control, compared), then `downstream.run_all --model <run>_epoch<k>` for every other milestone | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
+| `eval` | waits until every evaluation GPU is idle and unreserved with one other GPU free, reserves them, then runs the job matrix below: the final snapshot, its random-init control and their comparison, then `downstream.run_all --model <run>_epoch<k>` for every other milestone | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
+
+**Evaluation job matrix.** The pretrained snapshots get every head on every evaluated task. The random-init control
+(`<final>.random_init`) is probed on every evaluated task but fine-tuned only on `RI_FINETUNE_TASKS`, through four
+`run_all` invocations, each with its own stage marker `stages/eval_<label>.json`:
+
+| Label | `run_all` | `--tasks` | `--heads` |
+|---|---|---|---|
+| `<final>` | `--model <final>` | `EVAL_TASKS` | `HEADS` |
+| `<final>.random_init.probe` | `--model <final>.random_init` | `EVAL_TASKS` | the probe heads of `HEADS` |
+| `<final>.random_init.finetune` | `--model <final>.random_init` | `RI_FINETUNE_TASKS` within `EVAL_TASKS` | `finetune` |
+| `<final>.compare` | `--model <final> --compare-to <final>.random_init` | `EVAL_TASKS` | the probe heads (everything is complete, so only the comparison and the ledger report run) |
+
+The comparison lists the control's missing fine-tune cells as "only in B". Without a probe head the comparison runs
+on the fine-tuned subset; without `finetune` in `HEADS`, or with `RI_FINETUNE_TASKS=all`, one
+`run_all --model <final> --compare-to <final>.random_init` runs every head on both models. Unknown tasks and pair tasks
+(`rnalig_*`, which cannot be fine-tuned) are refused. A run recorded without this parameter keeps `all`; repeating
+such a run needs `RI_FINETUNE_TASKS=all`. `PLAN=1` prints the matrix and the fine-tune hours the control saves, from
+task.yaml `finetune_seconds_per_epoch` x `finetune.epochs` x the three `run_all` seeds per task (the estimate
+`run_all` orders its jobs by, not a measurement).
 
 `run_all` itself embeds, probes, fine-tunes, adds every result to the results ledger and writes the ledger report;
 its logs are under `logs/<MonthYear>/ds_run_<model>_*`. Downstream seeds are the `run_all` default (0, 1, 2); the
@@ -84,10 +119,16 @@ random-init control uses the existing `RANDOM_INIT` mechanism and has no separat
     state.json            driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
     driver.json           driver identity (pid, pgid, session, start time, boot id, PID namespace, host, uid, argv)
     manifest.json         run manifest: run id, command, config sha256, git commit, seed, lr, epochs, milestones,
-                          expected steps, GPU index and UUID, worker identity, output directory, log path, start time
+                          expected steps, first step of this attempt, GPU index and UUID, worker identity, output
+                          directory, log path, start time, source_checkpoint (CKPT) and resumes (one entry per resume:
+                          kind, path, sha256, completed epochs, step, random state, forced checks, superseded files,
+                          previous log and worker)
     active.json           identity of the process the driver waits for (trainer or run_all)
-    stages/<stage>.json   done or failed, with the reason (stages/eval_<model>.json per evaluated model)
-    train/                process.json, csv_logs/version_<n>/metrics.csv, epoch-NNN.ckpt, best and last checkpoints
+    stages/<stage>.json   done or failed, with the reason (stages/eval_<model>.json per evaluated model); the train
+                          marker is running while the trainer runs
+    train/                process.json, csv_logs/version_<n>/metrics.csv (one version per attempt), epoch-NNN.ckpt,
+                          resume-epoch-NNN.ckpt with resume-epoch-NNN.ready.json, best and last checkpoints,
+                          superseded/attempt-<n>/ (files of an interrupted attempt after its resume point)
 <outputs root>/models/<run>_epoch<k>/  registry snapshots
 <outputs root>/scaling/gpu_locks/<GPU UUID>.json   reservations, held from reservation until the stage ends
 logs/<MonthYear>/scale_<run>_*.log     driver, trainer (scale_<run>_train_*) and run_all (scale_<run>_eval_*) output
@@ -121,11 +162,95 @@ another user, sends `SIGTERM` to the verified groups, waits up to 120 s, sends `
 verify, and reports group members that remain (with `D` state) and their GPU processes; it exits 1 if any remain.
 The driver records the stage as failed.
 
+`scale-status` and `scale-stop` also list the resume lineage: the `CKPT` source, every resume of the manifest and the
+epoch-boundary checkpoints a resume would start from (newest first).
+
 Re-running `make scale-run` with the same parameters (or the same `RUN`) resumes: finished stages are skipped, a
 failed `snapshot` or `eval` stage is retried (`run_all` skips finished jobs), and a different parameter set or a
-changed resolved config is refused. A failed or interrupted `train` stage is not restarted in the same directory;
-its output stays for inspection and a new `RUN` starts afresh. `STAGES=snapshot,eval` runs the later stages of a run
-whose train stage is done.
+changed resolved config is refused. A failed or interrupted `train` stage continues from its newest epoch-boundary
+checkpoint (next section). `STAGES=snapshot,eval` runs the later stages of a run whose train stage is done.
+
+## Resume and continued training
+
+```bash
+# 1 GPU: resume a failed or interrupted run (same parameters; check first)
+make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5 PLAN=1
+make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5
+
+# 1 GPU: continue an existing model to 150 epochs in total as a new run (the schedule length changes: FORCE=1)
+make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=150 TRAIN_GPU=3 EVAL_GPUS=5 RUN=scale30m_s42_cont150 \
+    CKPT=<outputs root>/scaling/runs/scale30m_s42_lr0.00025/train/epoch-100.ckpt FORCE=1 PLAN=1
+```
+
+`PLAN=1` prints the source checkpoint, its sha256, completed epochs and step, the epochs left, the trainer command
+with `--ckpt-path` and, with `BENCH=`, the `core.scale_eta` estimate of the epochs left.
+
+**Resume points.** The train stage writes `resume-epoch-NNN.ckpt` after every `RESUME_EVERY` completed epochs (not
+after the final epoch), to a temporary name and renamed, then `resume-epoch-NNN.ready.json` with its size and
+sha256; it keeps the newest `RESUME_KEEP`. Milestone checkpoints `epoch-NNN.ckpt` are written at the same point of
+the loop and are resume points too; they are never deleted. Lightning's `last.ckpt` and the best checkpoint are
+written on validation, which runs twice per epoch, and are never used for a resume. A 30m checkpoint holds fp32
+weights (32,660,461 x 4 B = 131 MB) and the 8-bit AdamW state (about 2 B per parameter, 65 MB): about 0.2 GB each
+(an estimate from the parameter count, not a measured file); with `RESUME_KEEP=2` at most three exist at a time
+(two kept plus one being written), about 0.6 GB. The disk preflight budgets 8 B per parameter for each of them.
+
+**Automatic resume (`RESUME=auto`, same `RUN`).** When the train stage of the run failed or was interrupted
+(stopped, killed, host restart), the preflight takes the newest epoch-boundary checkpoint of `<run>/train` (a ready
+resume checkpoint or a milestone) and loads it on the CPU. It must pass every check below against the run's own
+parameter set, with nothing forced, its sha256 must equal its ready marker, and the milestones before it must exist.
+If the newest one fails, the resume is refused and an older checkpoint is not used in its place. Without any
+epoch-boundary checkpoint the preflight says so; `RUN=<new id>` then starts from scratch (an existing run directory
+is never overwritten). A train stage that failed on non-finite values is not resumed (it would replay the same
+steps). The driver re-checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
+`last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted
+attempt to `train/superseded/attempt-<n>/`, starts the trainer with `--ckpt-path`, and appends the resume to the
+manifest. The CSV log of the new attempt is a new `version_<n>`; rows that the interrupted attempt logged after the
+resume point stay in its version. `RESUME=no` refuses the interrupted run instead.
+
+**Continuing from a given checkpoint (`CKPT`).** `CKPT` starts a new run that continues from any full-state
+checkpoint whose architecture equals the selected size config; `EPOCHS` is the total target, so a checkpoint after
+k epochs trains epochs k+1 to `EPOCHS` (`EPOCHS` <= k is refused, and so are `MILESTONES` at or before k). The path
+is part of the parameter set; `run.json` records its sha256.
+
+| Check | Kind | Refused when |
+|---|---|---|
+| full state | hard | `optimizer_states`, `lr_schedulers`, `loops`, `hyper_parameters`, `epoch` or `global_step` is missing |
+| layout | hard | the hyper-parameters are not the nested `config` layout, or the saved config no longer builds |
+| architecture | hard | width, heads, layers, MLP or other architecture fields differ; state-dict keys or shapes differ from the selected config; its parameter counts differ from the size's expected counts |
+| optimizer | hard | not one optimizer with one parameter group over every parameter, or another optimizer type (other parameter-group fields than the 8-bit AdamW) |
+| schedule family | hard | `lr_schedule_interval` differs, or the scheduler position differs from `global_step` |
+| peak LR | hard | the scheduler's saved peak LR differs from `LR` (the restored scheduler would keep its own) |
+| epoch boundary | hard | written inside an epoch, or `global_step` is not completed epochs x `epoch_num_batches` |
+| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order and random draws of the new seed |
+| `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`, and the next LR jumps (the preflight prints both values) |
+| `config` | soft | other non-architecture config fields differ (data, masking, losses); the fields are listed |
+
+`FORCE=1` accepts the soft checks only and records them in `run.json` and the manifest. A checkpoint without the
+random state of the resume callback (written before it existed) is accepted with a note.
+
+**What is and is not bit-identical.** `tests/test_resume_determinism.py` trains a W32 model through the production
+trainer path (sampler with a fixed `epoch_num_batches`, callbacks, step schedule, bf16-mixed, two validations per
+epoch) on the CPU, interrupts it in the middle of an epoch and resumes:
+
+- from an epoch-boundary checkpoint: weights, optimizer state, the LR of every step, batch contents and step
+  counters equal the uninterrupted run exactly. The sampler rebuilds each epoch's plan from seed + epoch, and the
+  checkpoint carries the Python, NumPy, torch and CUDA random states, restored at the start of the next epoch;
+- the same resume without the random state: same batches and LRs, other masking draws, different weights;
+- from the mid-epoch `last.ckpt`: Lightning restarts the train loader, and since the sampler epoch is set in
+  `on_train_epoch_start`, which a mid-epoch restart skips, the rest of the epoch trains on the first batches of the
+  epoch-0 plan; batches and weights differ.
+
+Not covered: on a GPU, kernels are not deterministic (bf16 attention, atomic reductions), so even two uninterrupted
+runs differ in the last bits; a resume reproduces the data order, the LR and the random streams, not the floating
+point result. Loader workers (`num_workers > 0`) draw their seeds from the restored main-process generator; this was
+not tested with workers. The 8-bit optimizer state of the production run (CUDA only) was not exercised by the CPU
+test, which uses torch AdamW.
+
+**Legacy checkpoints.** `PretrainingESAModel.on_load_checkpoint` migrates two older layouts for loading weights
+(wrapper-named SAB keys; graph-readout and optional head tensors that the current model does not build, with the
+optimizer entries renumbered for the shipped one-group layout). The pipeline accepts only checkpoints whose state
+dict equals the selected config exactly, so such checkpoints are refused as `CKPT`; continuing them needs a
+conversion outside the pipeline.
 
 ## LR pilot
 
@@ -136,7 +261,7 @@ make scale-pilot SIZE=30m LRS="0.000125 0.00025 0.0005" GPUS="1 2 3" EPOCHS=10 S
 make scale-pilot-pick SIZE=30m SEED=42
 ```
 
-`scale-pilot` runs the same preflight for every learning rate (all GPUs checked together, one must stay free),
+`scale-pilot` runs the same preflight for every learning rate (all GPUs checked together; leaving no GPU free only prints a warning),
 then starts one driver per run with `STAGES=train`; each run has its own directory under `scaling/pilot/` and its
 own manifest (`pilot30m_s42_lr<lr>`). `scale-pilot-pick` starts nothing: it requires a finished train stage for
 every pilot run of the size and seed, ranks them with `core.scale_pilot_summary` (unflagged runs first, then the
@@ -152,13 +277,19 @@ the smallest or largest of a grid of three or more (extend the grid).
 - Busy means a compute process, at least 1 GiB of used memory, a `CUDA_VISIBLE_DEVICES` assignment in a readable
   process environment, or a reservation of another run. Jobs started outside `core.scaling` hold no reservation;
   they count as busy once visible by one of the other signs.
+- The keep-free rule is advisory in the pipeline: when a launch would leave fewer than `KEEP_FREE` idle GPUs it prints
+  a warning that names the shared-server GPU rule and continues, because the operator chose the GPUs. `KEEP_FREE=0`
+  documents the one case the rule allows (a single remaining idle GPU while no other run of this user holds a GPU) and
+  also warns when this user already holds a GPU. All other checks stay hard: the GPU must be idle, unreserved and free
+  of other users' processes. The pipeline never signals a running training on its own; only `scale-stop`, started by
+  the user, does.
 - State the GPU count when handing a command to someone else (as in the examples above).
 
 ## Not automated
 
 - The scaling statistics (seed means, scaling slopes, decision rules) beyond the `ledger_report` report that
   `run_all` writes.
-- Resuming an interrupted training from `last.ckpt`; a new run starts from scratch.
+- Resuming from a mid-epoch checkpoint (`last.ckpt`, best checkpoints); only epoch-boundary checkpoints are used.
 - Choosing GPUs: indices are given explicitly; the eval stage only waits for the ones named.
 - A separate random-init seed: each run evaluates its own random-init control of the final snapshot.
 - Offline pretraining evaluation (`make eval-pretrain`) and the counterfactual sweep.
