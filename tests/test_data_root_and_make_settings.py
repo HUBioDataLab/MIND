@@ -117,3 +117,17 @@ def test_moleculenet_download_target_and_help():
     help_text = _make("help")
     for name in ("ds-run", "ds-status", "ds-validate", "TASKS=all|molnet", "ds-download TASK=mn_bbbp"):
         assert name in help_text, name
+
+
+def test_train_extra_arguments_and_step_benchmark_target():
+    text = _make("-n", "train", "GPU=1", "CONFIG=pretraining_config_scale_30m", "EPOCHS=10",
+                 "TRAIN_ARGS=--lr 0.00025 --checkpoint-epochs 25 75")
+    assert "--config-yaml-path core/pretraining_config_scale_30m.yaml" in text
+    assert "--lr 0.00025 --checkpoint-epochs 25 75" in text
+    assert "--lr" not in _make("-n", "train", "GPU=1", "CONFIG=pretraining_config_scale_30m", "EPOCHS=10")
+    bench = _make("-n", "bench-steps", "GPU=1", "CONFIG=pretraining_config_scale_30m",
+                  "REPORT=/r/report.json", "OUT=/r/out", "STEPS=50")
+    assert "core.benchmark_pretraining_steps" in bench and "--steps 50" in bench
+    assert '--report "/r/report.json"' in bench and 'CUDA_VISIBLE_DEVICES=1' in bench
+    help_text = _make("help")
+    assert "bench-steps" in help_text and "TRAIN_ARGS" in help_text

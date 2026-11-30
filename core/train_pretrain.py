@@ -3,12 +3,16 @@ import sys
 import os
 import argparse
 import copy
+import json
+import math
+import socket
 import torch
 import wandb
 import numpy as np
 import pytorch_lightning as pl
 import yaml
 
+from datetime import datetime, timezone
 from pathlib import Path
 import torch
 torch.manual_seed(42)
@@ -16,7 +20,7 @@ from torch_geometric.loader import DataLoader as GeometricDataLoader
 from torch.utils.data import DataLoader
 from torch.utils.data import Subset, random_split
 from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, TQDMProgressBar, Callback, LearningRateMonitor
-from pytorch_lightning.loggers import WandbLogger
+from pytorch_lightning.loggers import CSVLogger, WandbLogger
 
 # Imports from this project
 sys.path.append(os.path.realpath("."))
@@ -29,6 +33,7 @@ sys.path.insert(0, parent_dir)
 from core.pretraining_model import PretrainingESAModel, PretrainingConfig, create_pretraining_config
 from core.pretraining_config import check_yaml_keys, load_config_yaml
 from core.batch_statistics_callback import BatchStatisticsCallback
+from core.milestone_checkpoint import MilestoneCheckpoint
 from core.metrics.rna_per_atom_metrics_callback import PerAtomMetricsCallback
 from core.metrics.protein_per_atom_metrics_callback import ProteinPerAtomMetricsCallback
 from core.metrics.virtual_slot_diagnostics_callback import (
@@ -872,6 +877,40 @@ def create_experiment_logger(
     return logger
 
 
+CSV_LOG_NAME = "csv_logs"
+
+
+def create_trainer_loggers(experiment_logger, output_dir: str) -> list:
+    """W&B (when enabled) plus a CSV logger, so metrics persist offline and a logger always exists.
+
+    Each start writes ``<output_dir>/csv_logs/version_<n>/metrics.csv``; a resumed run gets a
+    new version, because Lightning's CSV writer deletes an existing metrics.csv in its directory.
+    """
+    csv_logger = CSVLogger(save_dir=output_dir, name=CSV_LOG_NAME)
+    print(f"🧾 CSV logger: {csv_logger.log_dir}/metrics.csv")
+    return ([experiment_logger] if experiment_logger else []) + [csv_logger]
+
+
+def write_process_record(output_dir, argv=None, now=None) -> Path:
+    """Write ``<output_dir>/process.json`` with the identity of this training process."""
+    record = {
+        "pid": os.getpid(),
+        "pgid": os.getpgid(0),
+        "ppid": os.getppid(),
+        "hostname": socket.gethostname(),
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "start_utc": (now or datetime.now(timezone.utc)).isoformat(),
+        "python": sys.executable,
+        "argv": list(sys.argv if argv is None else argv),
+        "cwd": os.getcwd(),
+    }
+    path = Path(output_dir) / "process.json"
+    partial = path.with_name(f".process.json.{os.getpid()}.partial")
+    partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    os.replace(partial, path)
+    return path
+
+
 def describe_unimol_geometry_hiding(config: PretrainingConfig) -> str:
     """One startup line for ``unimol_masked_geometry_hiding``; the model treats a missing key as disabled."""
     hiding = getattr(config, "unimol_masked_geometry_hiding", None) or {}
@@ -972,6 +1011,10 @@ def train_universal_pretraining(
         ChunkSamplerEpochCallback(),  # Update chunk sampler each epoch
         LearningRateMonitor(logging_interval='step'),
     ]
+    milestone_checkpoint = MilestoneCheckpoint.from_config(config, output_dir)
+    if milestone_checkpoint is not None:
+        callbacks.append(milestone_checkpoint)
+        print(f"✅ Milestone checkpoints: {milestone_checkpoint.describe()}")
 
     # Add batch statistics callback if enabled
     log_batch_stats = getattr(config, 'log_batch_statistics', False)
@@ -1040,7 +1083,7 @@ def train_universal_pretraining(
     trainer = pl.Trainer(
         max_epochs=config.max_epochs,
         callbacks=callbacks,
-        logger=experiment_logger,
+        logger=create_trainer_loggers(experiment_logger, output_dir),
         gradient_clip_val=config.gradient_clip_val,
         precision="bf16-mixed" if config.use_bfloat16 else "32",
         accelerator="gpu" if torch.cuda.is_available() else "cpu",
@@ -1133,13 +1176,31 @@ def train_universal_pretraining(
     return model, trainer
 
 
-def main():
-    """Main function"""
-    # Single-threaded optimization (same as official ESA)
-    torch.set_num_threads(1)
+def _positive_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive finite number, got {text!r}")
+    return value
 
-    print("🚀 Starting optimized ESA pretraining script...")
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got {text!r}")
+    return value
+
+
+def _positive_int_list(text: str) -> list:
+    try:
+        values = [int(item) for item in text.split(",") if item.strip()]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected comma-separated integers, got {text!r}") from exc
+    if not values or any(value < 1 for value in values) or len(set(values)) != len(values):
+        raise argparse.ArgumentTypeError(f"expected distinct positive integers, got {text!r}")
+    return sorted(values)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Optimized ESA Universal Pretraining")
     parser.add_argument("--config-yaml-path", type=str, required=True, help="Path to YAML config file")
     parser.add_argument("--max-samples", type=int, default=None, help="Maximum number of samples to use")
@@ -1151,23 +1212,18 @@ def main():
     parser.add_argument("--strategy", type=str, default=None, help="Multi-GPU strategy (e.g. 'ddp', 'ddp_spawn', 'auto')")
     parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state")
     parser.add_argument("--output-dir", type=str, default="./outputs/universal_pretrain", help="Output directory")
+    parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
+    parser.add_argument("--checkpoint-every-n-epochs", type=_non_negative_int, default=None,
+                        help="Override checkpoint_every_n_epochs (0 = off)")
+    parser.add_argument("--checkpoint-epochs", type=_positive_int_list, default=None,
+                        help="Override checkpoint_milestone_epochs: completed epochs, e.g. 25,50,75,100")
+    parser.add_argument("--checkpoint-steps", type=_positive_int_list, default=None,
+                        help="Override checkpoint_milestone_steps: optimizer steps, e.g. 1000,2000")
+    return parser
 
-    args = parser.parse_args()
-    ckpt_path = None
-    if args.ckpt_path is not None:
-        candidate = Path(args.ckpt_path).expanduser().resolve()
-        if not candidate.is_file():
-            parser.error(f"checkpoint does not exist or is not a file: {candidate}")
-        ckpt_path = str(candidate)
-    print(f"📋 Parsed arguments: {args}")
 
-    # Load config from YAML
-    print(f"📂 Loading config from: {args.config_yaml_path}")
-    config_dict = load_config_yaml(args.config_yaml_path)
-    check_yaml_keys(config_dict, args.config_yaml_path)
-    print(f"✅ Config loaded: {config_dict['dataset']}")
-
-    # Override config with command line arguments
+def apply_cli_overrides(config_dict: dict, args, parser) -> dict:
+    """Apply command-line overrides to a loaded YAML dict; the result is saved in hyperparameters."""
     if args.max_samples is not None:
         config_dict['max_samples'] = args.max_samples
         print(f"🔬 Using max_samples: {args.max_samples} (for testing)")
@@ -1200,11 +1256,53 @@ def main():
     if args.strategy is not None:
         config_dict['strategy'] = args.strategy
 
+    if args.lr is not None:
+        config_dict['lr'] = args.lr
+        print(f"Using learning rate: {args.lr}")
+
+    if args.checkpoint_every_n_epochs is not None:
+        config_dict['checkpoint_every_n_epochs'] = args.checkpoint_every_n_epochs
+    if args.checkpoint_epochs is not None:
+        config_dict['checkpoint_milestone_epochs'] = args.checkpoint_epochs
+    if args.checkpoint_steps is not None:
+        config_dict['checkpoint_milestone_steps'] = args.checkpoint_steps
+    return config_dict
+
+
+def main():
+    """Main function"""
+    # Single-threaded optimization (same as official ESA)
+    torch.set_num_threads(1)
+
+    print("🚀 Starting optimized ESA pretraining script...")
+
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    ckpt_path = None
+    if args.ckpt_path is not None:
+        candidate = Path(args.ckpt_path).expanduser().resolve()
+        if not candidate.is_file():
+            parser.error(f"checkpoint does not exist or is not a file: {candidate}")
+        ckpt_path = str(candidate)
+    print(f"📋 Parsed arguments: {args}")
+
+    # Load config from YAML
+    print(f"📂 Loading config from: {args.config_yaml_path}")
+    config_dict = load_config_yaml(args.config_yaml_path)
+    check_yaml_keys(config_dict, args.config_yaml_path)
+    print(f"✅ Config loaded: {config_dict['dataset']}")
+
+    # Override config with command line arguments
+    config_dict = apply_cli_overrides(config_dict, args, parser)
+
     # Create config object
     config = create_pretraining_config(**config_dict)
 
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)
+    # Spawned DDP ranks set LOCAL_RANK > 0; only the launching process records itself.
+    if os.environ.get("LOCAL_RANK", "0") == "0":
+        print(f"🧾 Process record: {write_process_record(args.output_dir)}")
 
     # Train the model
     model, trainer = train_universal_pretraining(

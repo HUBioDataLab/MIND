@@ -1,0 +1,18 @@
+# ===================================================================
+# MIND - width-scaling series, W256-L6 (downstream encoder 5,056,730 parameters)
+# ===================================================================
+# pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml at its own width:
+# graph_dim, hidden_dims and mlp_hidden_size = 256 / 256 / 512, 16 heads per layer (head dimension 16),
+# six layers M,S,M,S,M,S. Data, sampling, masking, hiding and losses come from the base; the
+# overlay changes only width, the per-step LR schedule, early stopping and milestone checkpoints.
+# core.train_pretrain --lr overrides the base peak LR; --checkpoint-epochs adds milestone epochs (e.g. quarters).
+# Early stopping is effectively off: patience counts validation runs (two per epoch).
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_6m EPOCHS=<n> SEED=<seed> LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml
+wandb_run_name: "scale-6m"
+early_stopping_patience: 100000
+lr_schedule_interval: step
+lr_warmup_fraction: 0.1
+checkpoint_every_n_epochs: 10

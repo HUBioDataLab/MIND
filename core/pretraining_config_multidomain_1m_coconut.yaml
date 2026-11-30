@@ -97,10 +97,16 @@ compute_per_type_losses: true   # Track losses per dataset type (protein, RNA, U
 log_per_type_frequency: 25      # Log per-type losses every N batches (reduce overhead)  
 
 lr: 0.0005
+lr_schedule_interval: epoch  # epoch | step (step: warmup and cosine per optimizer step)
+lr_warmup_fraction: 0.1      # share of the run spent in linear warmup
 early_stopping_patience: 15
 gradient_clip_val: 0.5
 optimiser_weight_decay: 1.0e-10
 monitor_loss_name: "val_total_loss"
+# Extra checkpoints next to best and last: completed epochs (epoch-NNN.ckpt) and optimizer steps (step-NNNNNNNN.ckpt)
+checkpoint_every_n_epochs: 0     # 0 = off
+checkpoint_milestone_epochs: []
+checkpoint_milestone_steps: []
 use_bfloat16: true  # Required for flash_varlen
 devices: 1  # read by train_pretrain.py (the --devices flag overrides it)
 num_sanity_val_steps: 0

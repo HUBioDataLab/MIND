@@ -118,6 +118,9 @@ class BatchStatisticsCallback(Callback):
             f"{record['peak_gpu_mb']:.0f}" if record['peak_gpu_mb'] is not None else "na"
         )
         if record['emit_telemetry']:
+            # The model stores the raw norm as a tensor; reading it here costs one sync per line.
+            grad_norm = getattr(pl_module, 'last_grad_norm', None)
+            grad_norm = f"{float(grad_norm):.4f}" if grad_norm is not None else "na"
             print(
                 f"TELEMETRY epoch={record['epoch']} batch={batch_idx} "
                 f"graphs={record['num_graphs']} atoms={record['num_nodes']} "
@@ -126,7 +129,7 @@ class BatchStatisticsCallback(Callback):
                 f"edges_s={record['edges_per_second']:.1f} "
                 f"graphs_s={record['graphs_per_second']:.2f} "
                 f"template_ms={template_ms} edge_rebuild_ms={edge_rebuild_ms} "
-                f"peak_gpu_mb={peak_gpu}"
+                f"peak_gpu_mb={peak_gpu} grad_norm={grad_norm}"
             )
         self._previous_batch_end = ended_at
         self._active_batch_stat = None

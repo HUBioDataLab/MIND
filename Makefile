@@ -42,6 +42,8 @@ EPOCHS ?=
 SEED ?=
 CKPT ?=
 MAX_ATOMS ?=
+# Extra core.train_pretrain flags, e.g. TRAIN_ARGS="--lr 0.00025 --checkpoint-epochs 25 75"
+TRAIN_ARGS ?=
 PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
 
 ifneq ($(strip $(EPOCHS)),)
@@ -131,7 +133,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
+.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
 
 PLAN_EPOCHS ?= 5
 
@@ -183,10 +185,20 @@ train:
 		$(TRAIN_SEED_ARGS) \
 		$(TRAIN_CKPT_ARGS) \
 		$(TRAIN_MAX_ATOMS_ARGS) \
+		$(TRAIN_ARGS) \
 		--output-dir $(OUTPUT_DIR) \
 		> $(LOG_FILE) 2>&1 &
 	@echo "PID: $$!"
 	@echo "Follow: tail -f $(LOG_FILE)"
+
+# Step-time and memory benchmark of a config on one GPU (detached); REPORT and OUT must be new paths.
+#   make bench-steps GPU=<id> CONFIG=pretraining_config_scale_30m [STEPS=100] REPORT=<new json> OUT=<new dir>
+bench-steps:
+	@test -n "$(GPU)" -a -n "$(REPORT)" -a -n "$(OUT)" || { echo "ERROR: set GPU, REPORT and OUT (new paths)"; exit 1; }
+	@mkdir -p $(LOG_MONTH_DIR)
+	$(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(GPU) setsid nohup python -u -m core.benchmark_pretraining_steps \
+		--config $(CONFIG_FILE) --steps $(or $(strip $(STEPS)),100) --output-dir "$(OUT)" --report "$(REPORT)" \
+		> $(LOG_MONTH_DIR)/bench_steps_$(_LOG_DATETIME).log 2>&1 < /dev/null &
 
 stop:
 	@echo "Killing training processes on GPU $(GPU)..."
@@ -646,6 +658,8 @@ help:
 	@echo "    make train CONFIG=f SEED=43          Independent seeded run"
 	@echo "    make train CONFIG=m CKPT=path EPOCHS=101  Resume full checkpoint state"
 	@echo "    make train CONFIG=m MAX_ATOMS=18000      Override dynamic atom budget"
+	@echo "    make train CONFIG=pretraining_config_scale_30m TRAIN_ARGS=\"--lr 0.00025\"  Extra train_pretrain flags"
+	@echo "    make bench-steps GPU=<id> CONFIG=<cfg> REPORT=<new json> OUT=<new dir>  Step-time benchmark (GPU, detached)"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
 	@echo "    make test-unit                       Run the complete unit-test suite"
