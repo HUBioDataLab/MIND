@@ -136,7 +136,8 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual pilot-summary scale-eta
+.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual pilot-summary scale-eta \
+	scale-run scale-status scale-stop scale-pilot scale-pilot-pick
 
 PLAN_EPOCHS ?= 5
 
@@ -230,6 +231,53 @@ scale-eta:
 	@test -n "$(REPORT)" || { echo "ERROR: set REPORT=<bench-steps json>"; exit 1; }
 	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -m core.scale_eta --report "$(REPORT)" \
 		--epochs $(or $(strip $(EPOCHS)),100) --gpus $(or $(strip $(GPUS)),2)
+
+# Scaling runs (core/scaling.py, Docs/training/SCALING_RUNS.md): preflight, then a detached driver that runs
+# train -> snapshot -> eval for one run; one GPU per training run. PLAN=1 prints stages and commands, writes nothing.
+#   make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [MILESTONES="25 50 75"]
+#        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>] [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
+#        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1]
+#   make scale-status RUN=<id> [BENCH=<json>] [INTERVAL=<s>]   make scale-stop RUN=<id>
+#   make scale-pilot SIZE=30m LRS="<lr> <lr> <lr>" GPUS="<id> <id> <id>" EPOCHS=10 SEED=42 [PLAN=1]
+#   make scale-pilot-pick SIZE=30m [SEED=42]
+# GPU reservations live under <outputs root>/scaling/gpu_locks unless MIND_GPU_LOCK_DIR names a shared directory.
+MIND_GPU_LOCK_DIR ?=
+SCALE_HEADS = $(if $(filter file undefined,$(origin HEADS)),linear$(_comma)mlp$(_comma)finetune,$(HEADS))
+SCALE_COMMON = --log-dir $(LOG_MONTH_DIR) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) \
+	$(if $(strip $(MIND_GPU_LOCK_DIR)),--lock-dir "$(MIND_GPU_LOCK_DIR)",)
+SCALE_LAUNCH_ARGS = $(if $(strip $(EXPECTED)),--expected "$(EXPECTED)",) $(if $(strip $(BENCH)),--bench "$(BENCH)",) \
+	$(if $(filter 1,$(ALLOW_DIRTY)),--allow-dirty,) $(if $(filter 1,$(PLAN)),--plan,)
+SCALE_CMD = $(CONDA_RUN) $(LEDGER_ENV) python -m core.scaling
+
+scale-run:
+	@test -n "$(SIZE)" -a -n "$(SEED)" -a -n "$(LR)" -a -n "$(EPOCHS)" || { echo "ERROR: set SIZE, SEED, LR and EPOCHS"; exit 1; }
+	$(SCALE_CMD) run --size $(SIZE) --seed $(SEED) --lr $(LR) --epochs $(EPOCHS) \
+		$(if $(strip $(TRAIN_GPU)),--train-gpu $(TRAIN_GPU),) $(if $(strip $(EVAL_GPUS)),--eval-gpus $(EVAL_GPUS),) \
+		$(if $(strip $(MILESTONES)),--milestones "$(MILESTONES)",) --eval-tasks "$(or $(strip $(EVAL_TASKS)),all)" \
+		--heads $(SCALE_HEADS) $(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(STAGES)),--stages $(STAGES),) \
+		$(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
+
+# Liveness is verified on the host (process identity, GPU PID, log progress over two observations).
+scale-status:
+	@test -n "$(RUN)" || { echo "ERROR: set RUN=<run id>"; exit 1; }
+	$(SCALE_CMD) status --run "$(RUN)" $(if $(strip $(BENCH)),--bench "$(BENCH)",) \
+		$(if $(strip $(INTERVAL)),--interval $(INTERVAL),) $(SCALE_COMMON)
+
+# Re-verifies the recorded process groups right before every signal; refuses stale or ambiguous records.
+scale-stop:
+	@test -n "$(RUN)" || { echo "ERROR: set RUN=<run id>"; exit 1; }
+	$(SCALE_CMD) stop --run "$(RUN)" $(SCALE_COMMON)
+
+scale-pilot:
+	@test -n "$(SIZE)" -a -n "$(SEED)" -a -n "$(EPOCHS)" -a -n "$(strip $(LRS))" -a -n "$(strip $(GPUS))" || \
+		{ echo "ERROR: set SIZE, SEED, EPOCHS, LRS and GPUS (one GPU per learning rate)"; exit 1; }
+	$(SCALE_CMD) pilot --size $(SIZE) --seed $(SEED) --epochs $(EPOCHS) --lrs $(LRS) --gpus $(GPUS) \
+		$(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
+
+# Ranks finished pilot runs (core.scale_pilot_summary) and prints CHOSEN_LR; starts nothing.
+scale-pilot-pick:
+	@test -n "$(SIZE)" || { echo "ERROR: set SIZE"; exit 1; }
+	$(SCALE_CMD) pilot-pick --size $(SIZE) $(if $(strip $(SEED)),--seed $(SEED),) $(SCALE_COMMON)
 
 stop:
 	@echo "Killing training processes on GPU $(GPU)..."
@@ -694,6 +742,9 @@ help:
 	@echo "    make bench-steps GPU=<id> CONFIG=<cfg> REPORT=<new json> OUT=<new dir>  Step-time benchmark (GPU, detached)"
 	@echo "    make scale-eta REPORT=<bench-steps json> [EPOCHS=100] [GPUS=2]  Hours/days per run and for the two-seed series (CPU)"
 	@echo "    make pilot-summary RUNS=\"<output dir> <output dir>\"  Validation loss, grad norm and flags per run from csv_logs (CPU)"
+	@echo "    make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [PLAN=1]  Train, snapshot, evaluate (detached)"
+	@echo "    make scale-status RUN=<id> / scale-stop RUN=<id>  Verified state of a scaling run / stop it"
+	@echo "    make scale-pilot SIZE=30m LRS=\"<lr> ..\" GPUS=\"<id> ..\" EPOCHS=10 SEED=42  One pilot per LR; scale-pilot-pick SIZE=30m"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
 	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"
