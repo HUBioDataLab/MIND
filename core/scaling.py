@@ -1,0 +1,1746 @@
+"""Model-size scaling runs with one command: preflight, supervised pretraining, snapshots, downstream evaluation.
+
+    python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100 --train-gpu 3 --eval-gpus 4
+        [--milestones 25,50,75] [--eval-tasks all] [--heads linear,mlp,finetune] [--run ID]
+        [--stages train,snapshot,eval] [--expected INVENTORY.yaml] [--bench REPORT.json] [--plan] [--allow-dirty]
+    python -m core.scaling status --run ID [--bench REPORT.json] [--interval 5]
+    python -m core.scaling stop --run ID [--timeout 120]
+    python -m core.scaling pilot --size 30m --lrs 0.000125 0.00025 0.0005 --gpus 1 2 3 --epochs 10 --seed 42 [--plan]
+    python -m core.scaling pilot-pick --size 30m [--seed 42]
+
+``run`` checks everything it can before anything starts, then starts a driver process in its own session (closing
+the terminal does not stop it) and returns once the driver reports that its first stage has begun. The driver runs
+the stages in order and stops at the first failure:
+
+* ``train``: ``core.train_pretrain`` with the size's config, ``--seed``, ``--lr``, ``--max-epochs`` and the
+  milestone epochs (the final epoch is always one), in its own session on one reserved GPU. FAILED when the trainer
+  exits non-zero, a milestone checkpoint is missing or holds another step count than planned (completed epochs x
+  ``epoch_num_batches``), or the CSV log holds a non-finite loss or no validation loss.
+* ``snapshot``: one registry snapshot per milestone checkpoint, named ``<run>_epoch<k>``. An existing snapshot of the
+  same name is accepted only when its checkpoint hash matches; changed content is refused.
+* ``eval``: ``downstream.run_all`` (embed, probe, fine-tune, ledger add, report) on the evaluation GPUs, once for the
+  final snapshot together with its random-init control (``--compare-to <final>.random_init``) and once per other
+  milestone snapshot. The stage waits until every evaluation GPU is idle and unreserved and one GPU stays free.
+
+Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, else ``<repo>/outputs``)::
+
+    scaling/runs/<run>/          one run (pilot runs: scaling/pilot/<run>/)
+        run.json                 parameter set, config identity and git commit, fixed when the run is created
+        state.json               driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed
+        driver.json              identity of the driver process
+        manifest.json            run manifest of the training process
+        active.json              identity of the process the driver waits for (training or evaluation)
+        stages/<stage>.json      completion markers (done or failed, with the reason)
+        train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt)
+    scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
+
+Every file is written through a temporary sibling and a rename. Re-running ``run`` with the same run id skips the
+stages marked done and refuses a different parameter set. A failed snapshot or eval stage is retried; a failed or
+interrupted train stage is refused (its output stays for inspection; a new run id starts afresh).
+
+A process is identified by pid, start time (clock ticks since boot), boot id, PID namespace, host name, process
+group, session, user and command line. ``status`` and ``stop`` act only on a process whose every field matches the
+record; without a host-level view of it (another host, boot or PID namespace) they say that liveness cannot be
+checked from here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import fcntl
+import hashlib
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SIZES = ("6m", "15m", "30m")
+# parameter_counts() of each size's config (tests/test_scale_configs.py holds the same numbers)
+EXPECTED_PARAMETERS = {
+    "6m": {"downstream_encoder": 5_056_730, "pretraining_heads": 317_843, "graph_readout": 0, "total": 5_374_573},
+    "15m": {"downstream_encoder": 15_180_506, "pretraining_heads": 943_187, "graph_readout": 0, "total": 16_123_693},
+    "30m": {"downstream_encoder": 30_760_154, "pretraining_heads": 1_900_307, "graph_readout": 0, "total": 32_660_461},
+}
+STAGES = ("train", "snapshot", "eval")
+HEAD_CHOICES = ("linear", "mlp", "finetune")
+IDLE_MEMORY_MIB = 1024          # a GPU using more memory than this counts as busy
+KEEP_FREE_GPUS = 1              # GPUs that must stay idle and unreserved after a reservation
+CHECKPOINT_BYTES_PER_PARAMETER = 8   # fp32 weights + 8-bit optimizer state, rounded up
+DISK_MARGIN_GIB = 20.0          # logs, embeddings and downstream outputs on top of the checkpoints
+READY_TIMEOUT_SECONDS = 300.0
+POLL_SECONDS = 15.0
+GPU_WAIT_POLL_SECONDS = 60.0
+STOP_TIMEOUT_SECONDS = 120.0
+STATUS_VERDICTS = ("RUNNING", "ALIVE_NO_PROGRESS", "NOT_RUNNING", "FINISHED", "FAILED",
+                   "UNVERIFIED")  # main-ready: allow status verdict required by the process-verification rules
+
+
+class ScalingError(RuntimeError):
+    """A request that cannot be carried out; the message says why."""
+
+
+class HostError(RuntimeError):
+    """Host data (process table, nvidia-smi) is unavailable."""
+
+
+class DriverTerminated(Exception):
+    """The driver received SIGTERM."""
+
+
+class NotStarted(ScalingError):
+    """A stage could not begin (nothing was started or written for it); a re-run may try again."""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------------------------------------------
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def write_json_atomic(path: Path, record: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    with open(partial, "w") as handle:
+        handle.write(json.dumps(record, indent=1, sort_keys=True, default=str) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(partial, path)
+
+
+def read_json(path: Path) -> Optional[dict]:
+    path = Path(path)
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(16 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha256_json(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def git_state(repo: Path = REPO_ROOT) -> tuple[str, bool]:
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ScalingError(f"cannot read the git state of {repo}: {exc}") from exc
+    return commit, dirty
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Process identity (Linux /proc)
+# ---------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ProcInfo:
+    pid: int
+    state: str
+    ppid: int
+    pgid: int
+    sid: int
+    start_ticks: int
+    uid: int
+    argv: tuple
+
+
+def read_proc(pid: int, proc: Path = Path("/proc")) -> Optional[ProcInfo]:
+    """The process table entry of ``pid``, or None when no such process exists."""
+    base = proc / str(int(pid))
+    try:
+        stat = (base / "stat").read_text()
+        status = (base / "status").read_text()
+        cmdline = (base / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except PermissionError as exc:
+        raise HostError(f"cannot read {base}: {exc}") from exc
+    fields = stat[stat.rindex(")") + 2:].split()   # the command name may hold spaces and parentheses
+    uid = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("Uid:"))
+    argv = tuple(part.decode(errors="replace") for part in cmdline.split(b"\0")[:-1])
+    return ProcInfo(pid=int(pid), state=fields[0], ppid=int(fields[1]), pgid=int(fields[2]), sid=int(fields[3]),
+                    start_ticks=int(fields[19]), uid=uid, argv=argv)
+
+
+def host_identity() -> dict:
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        pid_namespace = os.readlink("/proc/self/ns/pid")
+    except OSError as exc:
+        raise HostError(f"no host process view: {exc}") from exc
+    return {"host": socket.gethostname(), "boot_id": boot_id, "pid_namespace": pid_namespace}
+
+
+def process_record(pid: int) -> dict:
+    info = read_proc(pid)
+    if info is None:
+        raise ScalingError(f"process {pid} vanished before it could be recorded")
+    return {**host_identity(), "pid": info.pid, "pgid": info.pgid, "sid": info.sid, "start_ticks": info.start_ticks,
+            "uid": info.uid, "argv": list(info.argv), "recorded_utc": utc_now()}
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """``alive`` (every field matches), ``exited`` (zombie), ``gone`` (no such process, or the host rebooted),
+    ``reused`` (the pid belongs to another process), ``mismatch`` (same pid and start, other group or command),
+    ``no_view`` (no host-level view of the recorded process)."""
+
+    kind: str
+    detail: str
+    info: Optional[ProcInfo] = None
+
+
+def check_process(record: Optional[dict]) -> Verdict:
+    if not record:
+        return Verdict("gone", "no process recorded")
+    try:
+        here = host_identity()
+    except HostError as exc:
+        return Verdict("no_view", str(exc))
+    if record.get("host") != here["host"]:
+        return Verdict("no_view", f"recorded on host {record.get('host')!r}, this is {here['host']!r}")
+    if record.get("boot_id") != here["boot_id"]:
+        return Verdict("gone", "the host has rebooted since the process was recorded")
+    if record.get("pid_namespace") != here["pid_namespace"]:
+        return Verdict("no_view", "recorded in another PID namespace (container or sandbox)")
+    try:
+        info = read_proc(record["pid"])
+    except HostError as exc:
+        return Verdict("no_view", str(exc))
+    if info is None:
+        return Verdict("gone", f"no process {record['pid']} in the process table")
+    if info.start_ticks != record["start_ticks"]:
+        return Verdict("reused", f"pid {info.pid} now belongs to another process (started at tick "
+                                 f"{info.start_ticks}, recorded {record['start_ticks']})", info)
+    if info.state == "Z":
+        return Verdict("exited", f"pid {info.pid} has exited and is not yet reaped", info)
+    differing = [name for name, now, then in (("pgid", info.pgid, record["pgid"]), ("sid", info.sid, record["sid"]),
+                                              ("uid", info.uid, record["uid"]),
+                                              ("argv", list(info.argv), record["argv"])) if now != then]
+    if differing:
+        return Verdict("mismatch", f"pid {info.pid} differs from the record in {', '.join(differing)}", info)
+    return Verdict("alive", f"pid {info.pid} state {info.state}", info)
+
+
+def group_members(pgid: int, proc: Path = Path("/proc")) -> list[ProcInfo]:
+    members = []
+    for entry in proc.iterdir():
+        if entry.name.isdigit():
+            try:
+                info = read_proc(int(entry.name), proc)
+            except HostError:
+                continue
+            if info is not None and info.pgid == pgid:
+                members.append(info)
+    return members
+
+
+def processes_with_argument(text: str, proc: Path = Path("/proc")) -> list[ProcInfo]:
+    found = []
+    for entry in proc.iterdir():
+        if entry.name.isdigit() and int(entry.name) != os.getpid():
+            try:
+                info = read_proc(int(entry.name), proc)
+            except HostError:
+                continue
+            if info is not None and text in info.argv:
+                found.append(info)
+    return found
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# GPUs
+# ---------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Gpu:
+    index: str
+    uuid: str
+    memory_used_mib: Optional[int]
+
+
+def _int_or_none(text: str) -> Optional[int]:
+    return int(text) if text.strip().isdigit() else None
+
+
+class GpuHost:
+    """GPU inventory and compute processes from ``nvidia-smi`` (CSV queries)."""
+
+    def __init__(self, nvidia_smi: str = "nvidia-smi", timeout: float = 60.0):
+        self.nvidia_smi, self.timeout = nvidia_smi, timeout
+
+    def _rows(self, query: list) -> list[list[str]]:
+        try:
+            result = subprocess.run([self.nvidia_smi, *query, "--format=csv,noheader,nounits"], capture_output=True,
+                                    text=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise HostError(f"nvidia-smi unavailable: {exc}") from exc
+        if result.returncode != 0:
+            raise HostError(f"nvidia-smi exited with {result.returncode}: {result.stderr.strip()[:300]}")
+        return [[cell.strip() for cell in line.split(",")] for line in result.stdout.splitlines()
+                if line.strip() and "no running processes found" not in line.lower()]
+
+    def gpus(self) -> list[Gpu]:
+        gpus = []
+        for row in self._rows(["--query-gpu=index,uuid,memory.used"]):
+            if len(row) != 3 or not row[0].isdigit() or not row[1]:
+                raise HostError(f"unexpected nvidia-smi GPU line {row}")
+            gpus.append(Gpu(row[0], row[1], _int_or_none(row[2])))
+        if not gpus:
+            raise HostError("nvidia-smi lists no GPU")
+        return gpus
+
+    def assigned(self, proc: Path = Path("/proc")) -> dict:
+        """GPU index or UUID -> pids whose environment names it in CUDA_VISIBLE_DEVICES.
+
+        Covers processes that hold a GPU assignment but have not created a CUDA context yet (a trainer still loading
+        its data). Only environments this user may read are seen.
+        """
+        found = {}
+        for entry in proc.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                environ = (entry / "environ").read_bytes()
+            except OSError:
+                continue
+            for item in environ.split(b"\0"):
+                if item.startswith(b"CUDA_VISIBLE_DEVICES="):
+                    for token in item.split(b"=", 1)[1].decode(errors="replace").split(","):
+                        if token.strip():
+                            found.setdefault(token.strip(), []).append(int(entry.name))
+        return found
+
+    def compute_apps(self) -> list[tuple[str, int]]:
+        apps = []
+        for row in self._rows(["--query-compute-apps=gpu_uuid,pid"]):
+            if len(row) != 2 or not row[1].isdigit():
+                raise HostError(f"unexpected nvidia-smi process line {row}")
+            apps.append((row[0], int(row[1])))
+        return apps
+
+
+class GpuLocks:
+    """One lock file per GPU UUID, created exclusively under a directory-wide ``flock``.
+
+    The owner is the driver process; a lock whose owner is verified gone (or whose pid now names another process)
+    is stale and is replaced. A lock held by a process that cannot be verified from this host is respected.
+    """
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory)
+
+    @contextlib.contextmanager
+    def mutex(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        handle = os.open(self.directory / ".mutex", os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def path(self, uuid: str) -> Path:
+        return self.directory / f"{uuid}.json"
+
+    def holder(self, uuid: str) -> Optional[dict]:
+        """The live (or unverifiable) holder of a GPU, None when it is free or its lock is stale."""
+        record = read_json(self.path(uuid))
+        if record is None:
+            return None
+        verdict = check_process(record.get("owner"))
+        return None if verdict.kind in ("gone", "reused", "exited") else {**record, "verdict": verdict.kind}
+
+    def acquire(self, select: Callable[[], tuple], *, run: str, purpose: str, owner: dict) -> list:
+        """Reserve every GPU ``select`` returns, or none.
+
+        ``select`` runs under the mutex and returns ``(problems, gpus)``; any problem refuses the reservation.
+        """
+        with self.mutex():
+            problems, gpus = select()
+            if problems:
+                raise ScalingError("; ".join(problems))
+            created = []
+            try:
+                for gpu in gpus:
+                    path = self.path(gpu.uuid)
+                    if path.exists():
+                        if self.holder(gpu.uuid) is not None:
+                            raise ScalingError(f"GPU {gpu.index} ({gpu.uuid}) is reserved: {path}")
+                        path.unlink()
+                    record = {"run": run, "purpose": purpose, "gpu_index": gpu.index, "uuid": gpu.uuid,
+                              "owner": owner, "acquired_utc": utc_now()}
+                    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                    with os.fdopen(handle, "w") as stream:
+                        stream.write(json.dumps(record, indent=1, sort_keys=True) + "\n")
+                    created.append(path)
+            except BaseException:
+                for path in created:
+                    path.unlink(missing_ok=True)
+                raise
+            return gpus
+
+    def release(self, uuids: list, owner: dict) -> None:
+        with self.mutex():
+            for uuid in uuids:
+                record = read_json(self.path(uuid))
+                if record and (record.get("owner") or {}).get("pid") == owner["pid"] and \
+                        (record.get("owner") or {}).get("start_ticks") == owner["start_ticks"]:
+                    self.path(uuid).unlink()
+
+
+def gpu_problems(host: GpuHost, locks: GpuLocks, requested: list, *, keep_free: int = KEEP_FREE_GPUS,
+                 idle_memory_mib: int = IDLE_MEMORY_MIB) -> tuple[list, dict]:
+    """Problems with taking ``requested`` GPU indices now, and the GPUs by index."""
+    try:
+        gpus = {gpu.index: gpu for gpu in host.gpus()}
+        apps = host.compute_apps()
+    except HostError as exc:
+        return [str(exc)], {}
+    assigned = host.assigned()
+    problems = []
+    if len(set(requested)) != len(requested):
+        problems.append(f"GPU list {requested} names a GPU twice")
+    busy_uuids = {}
+    for uuid, pid in apps:
+        busy_uuids.setdefault(uuid, []).append(pid)
+
+    def why_busy(gpu: Gpu) -> Optional[str]:
+        if gpu.uuid in busy_uuids:
+            return f"compute process(es) {busy_uuids[gpu.uuid]}"
+        waiting = assigned.get(gpu.index, []) + assigned.get(gpu.uuid, [])
+        if waiting:
+            return f"assigned to process(es) {sorted(waiting)} by CUDA_VISIBLE_DEVICES (no CUDA context yet)"
+        if gpu.memory_used_mib is None or gpu.memory_used_mib >= idle_memory_mib:
+            return f"memory used {gpu.memory_used_mib} MiB (idle means < {idle_memory_mib} MiB)"
+        holder = locks.holder(gpu.uuid)
+        if holder is not None:
+            return f"reserved by run {holder.get('run')!r} ({holder.get('purpose')}, {locks.path(gpu.uuid)})"
+        return None
+
+    for index in dict.fromkeys(requested):
+        if index not in gpus:
+            problems.append(f"GPU {index} does not exist (this host has {', '.join(sorted(gpus, key=int))})")
+            continue
+        reason = why_busy(gpus[index])
+        if reason:
+            problems.append(f"GPU {index} is not idle: {reason}")
+    free_after = sum(1 for index, gpu in gpus.items() if index not in requested and why_busy(gpu) is None)
+    if free_after < keep_free:
+        problems.append(f"taking GPU(s) {','.join(requested)} would leave {free_after} idle GPU(s); at least "
+                        f"{keep_free} must stay free")
+    return problems, gpus
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Parameters, config and layout
+# ---------------------------------------------------------------------------------------------------------------
+
+def config_path(size: str) -> Path:
+    return REPO_ROOT / "core" / f"pretraining_config_scale_{size}.yaml"
+
+
+@dataclass(frozen=True)
+class ConfigInfo:
+    path: str
+    sha256: str
+    resolved_sha256: str
+    parameter_counts: dict
+    batches_per_epoch: int
+    checkpoint_every_n_epochs: int
+
+
+def inspect_config(size: str) -> ConfigInfo:
+    """Load and check the size's config and count its parameters on the meta device (no data, no GPU)."""
+    import torch
+
+    from core.pretraining_config import check_yaml_keys, create_pretraining_config, load_config_yaml
+    from core.pretraining_model import PretrainingESAModel
+
+    path = config_path(size)
+    values = load_config_yaml(path)
+    check_yaml_keys(values, path)
+    sampling = (values.get("multi_domain") or {}).get("atom_sampling") or {}
+    batches = sampling.get("epoch_num_batches")
+    if not sampling.get("enabled") or type(batches) is not int or batches < 1:
+        raise ScalingError(f"{path}: multi_domain.atom_sampling must be enabled with a fixed epoch_num_batches; "
+                           "without it the planned step count of a run is unknown")
+    config = create_pretraining_config(**values)
+    with torch.device("meta"):
+        model = PretrainingESAModel(config)
+    return ConfigInfo(path=str(path.relative_to(REPO_ROOT)), sha256=sha256_file(path),
+                      resolved_sha256=sha256_json(values), parameter_counts=dict(model.parameter_counts()),
+                      batches_per_epoch=batches,
+                      checkpoint_every_n_epochs=int(values.get("checkpoint_every_n_epochs") or 0))
+
+
+def lr_text(lr: float) -> str:
+    return format(lr, ".10g")
+
+
+def default_run_id(size: str, seed: int, lr: float, *, pilot: bool) -> str:
+    return f"{'pilot' if pilot else 'scale'}{size}_s{seed}_lr{lr_text(lr)}"
+
+
+def snapshot_name(run: str, epoch: int) -> str:
+    return f"{run}_epoch{epoch}"
+
+
+def checkpoint_name(epoch: int) -> str:
+    from core.milestone_checkpoint import epoch_milestone_name
+
+    return epoch_milestone_name(epoch)
+
+
+def _check_id(value: str) -> str:
+    from downstream.common.registry import _check_name
+
+    try:
+        return _check_name("run id", value)
+    except ValueError as exc:
+        raise ScalingError(str(exc)) from exc
+
+
+def expand_tasks(text: str) -> str:
+    """``all``, or a comma list where molnet / npass / rnalig stand for their task groups (as ``make ds-run``)."""
+    from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, RNALIG_TASKS, TASKS
+
+    names = [item.strip() for item in text.replace(" ", ",").split(",") if item.strip()]
+    if names == ["all"]:
+        return "all"
+    groups = {"molnet": MOLNET_TASKS, "npass": NPASS_TASKS, "rnalig": RNALIG_TASKS}
+    expanded = list(dict.fromkeys(task for name in names for task in groups.get(name, (name,))))
+    unknown = [task for task in expanded if task not in TASKS]
+    if not expanded or unknown or "all" in expanded:
+        raise ScalingError(f"EVAL_TASKS={text!r}: give 'all' or a comma list of {', '.join(TASKS)} "
+                           "(molnet, npass and rnalig stand for their groups)")
+    return ",".join(expanded)
+
+
+def _int_list(text: str, name: str) -> list:
+    items = [item for item in text.replace(",", " ").split() if item]
+    if not all(item.isdigit() for item in items):
+        raise ScalingError(f"{name}={text!r}: expected non-negative integers")
+    return [int(item) for item in items]
+
+
+@dataclass(frozen=True)
+class Params:
+    """The parameter set of a run; ``fingerprint`` is what a re-run must repeat exactly."""
+
+    size: str
+    seed: int
+    lr: float
+    epochs: int
+    milestones: tuple
+    eval_tasks: str
+    heads: str
+    run: str
+    pilot: bool
+
+    @property
+    def fingerprint(self) -> dict:
+        return {"size": self.size, "seed": self.seed, "lr": lr_text(self.lr), "epochs": self.epochs,
+                "milestones": list(self.milestones), "eval_tasks": self.eval_tasks, "heads": self.heads,
+                "run": self.run, "pilot": self.pilot}
+
+
+def make_params(*, size: str, seed: int, lr: float, epochs: int, milestones: str = "", eval_tasks: str = "all",
+                heads: str = "linear,mlp,finetune", run: Optional[str] = None, pilot: bool = False) -> Params:
+    if size not in SIZES:
+        raise ScalingError(f"SIZE={size!r}: choose one of {', '.join(SIZES)}")
+    if seed < 0:
+        raise ScalingError(f"SEED={seed}: must be a non-negative integer")
+    if not (math.isfinite(lr) and lr > 0):
+        raise ScalingError(f"LR={lr}: must be a positive finite number")
+    if epochs < 1:
+        raise ScalingError(f"EPOCHS={epochs}: must be at least 1")
+    listed = _int_list(milestones, "MILESTONES")
+    outside = [value for value in listed if not 1 <= value <= epochs]
+    if outside or len(set(listed)) != len(listed):
+        raise ScalingError(f"MILESTONES={milestones!r}: completed epochs between 1 and {epochs}, each once")
+    chosen = [h.strip() for h in heads.split(",") if h.strip()]
+    if not chosen or len(set(chosen)) != len(chosen) or any(h not in HEAD_CHOICES for h in chosen):
+        raise ScalingError(f"HEADS={heads!r}: a comma list of {', '.join(HEAD_CHOICES)}, each at most once")
+    run = _check_id(run or default_run_id(size, seed, lr, pilot=pilot))
+    return Params(size=size, seed=seed, lr=lr, epochs=epochs, milestones=tuple(sorted(set(listed) | {epochs})),
+                  eval_tasks=expand_tasks(eval_tasks), heads=",".join(chosen), run=run, pilot=pilot)
+
+
+def parse_stages(text: str) -> list:
+    stages = [s.strip() for s in text.split(",") if s.strip()]
+    if not stages or len(set(stages)) != len(stages) or any(s not in STAGES for s in stages):
+        raise ScalingError(f"STAGES={text!r}: a comma list of {', '.join(STAGES)}")
+    return [s for s in STAGES if s in stages]
+
+
+def parse_gpus(text: Optional[str], name: str, *, single: bool = False) -> list:
+    gpus = [g for g in (text or "").replace(",", " ").split() if g]
+    if not all(g.isdigit() for g in gpus) or len(set(gpus)) != len(gpus):
+        raise ScalingError(f"{name}={text!r}: GPU indices like 3 or 4,5, each once")
+    if single and len(gpus) > 1:
+        raise ScalingError(f"{name}={text!r}: one GPU per training run")
+    return gpus
+
+
+@dataclass(frozen=True)
+class Layout:
+    outputs_root: Path
+    log_dir: Path
+    lock_dir: Path
+
+    def run_dir(self, run: str, *, pilot: bool) -> Path:
+        return self.outputs_root / "scaling" / ("pilot" if pilot else "runs") / run
+
+    def find_run(self, run: str) -> Path:
+        found = [path for path in (self.run_dir(run, pilot=False), self.run_dir(run, pilot=True))
+                 if (path / "run.json").is_file()]
+        if len(found) != 1:
+            raise ScalingError(f"run {run!r}: " + ("no run.json under " + str(self.outputs_root / "scaling")
+                                                   if not found else f"found twice: {found}"))
+        return found[0]
+
+
+def make_layout(outputs_root: Optional[Path], log_dir: Optional[Path], lock_dir: Optional[Path]) -> Layout:
+    from downstream.common import registry
+
+    root = registry.outputs_root(outputs_root).resolve()
+    logs = Path(log_dir) if log_dir else REPO_ROOT / "logs" / datetime.now().strftime("%B%Y")
+    locks = Path(lock_dir or os.environ.get("MIND_GPU_LOCK_DIR") or root / "scaling" / "gpu_locks")
+    return Layout(root, logs.resolve(), locks.resolve())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Commands (replaceable in tests)
+# ---------------------------------------------------------------------------------------------------------------
+
+def _default_snapshot(ckpt: Path, name: str, *, root: Path, config_path: Path, notes: str) -> Path:
+    from downstream.common import registry
+
+    return registry.snapshot_model(ckpt, name, root=root, config_path=config_path, notes=notes)
+
+
+def checkpoint_progress(path: Path) -> tuple[int, int]:
+    """(epoch, global_step) stored in a Lightning checkpoint."""
+    import torch
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    return int(checkpoint["epoch"]), int(checkpoint["global_step"])
+
+
+@dataclass
+class Commands:
+    python: str = sys.executable
+    train: Optional[list] = None
+    run_all: Optional[list] = None
+    env_check: Optional[list] = None
+    verify_data: Optional[list] = None
+    driver: Optional[list] = None
+    snapshot: Callable = _default_snapshot
+    inspect_config: Callable = inspect_config
+    checkpoint_progress: Callable = checkpoint_progress
+    git_state: Callable = git_state
+
+    def __post_init__(self):
+        self.train = self.train or [self.python, "-u", "-m", "core.train_pretrain"]
+        self.run_all = self.run_all or [self.python, "-u", "-m", "downstream.run_all"]
+        self.env_check = self.env_check or [self.python, str(REPO_ROOT / "tools" / "env_check.py")]
+        self.verify_data = self.verify_data or [self.python, "-m", "data_loading.verify_data"]
+        self.driver = self.driver or [self.python, "-u", "-m", "core.scaling"]
+
+
+def train_argv(commands: Commands, params: Params, config: ConfigInfo, train_dir: Path) -> list:
+    return commands.train + ["--config-yaml-path", config.path, "--seed", str(params.seed),
+                             "--max-epochs", str(params.epochs), "--lr", lr_text(params.lr),
+                             "--checkpoint-epochs", ",".join(map(str, params.milestones)),
+                             "--output-dir", str(train_dir)]
+
+
+def eval_jobs(params: Params) -> list[tuple[str, list]]:
+    """(label, extra run_all arguments): the final snapshot with its random-init control, then the other ones."""
+    final = snapshot_name(params.run, params.epochs)
+    jobs = [(final, ["--model", final, "--compare-to", f"{final}.random_init"])]
+    jobs += [(snapshot_name(params.run, k), ["--model", snapshot_name(params.run, k)])
+             for k in params.milestones if k != params.epochs]
+    return jobs
+
+
+def eval_argv(commands: Commands, params: Params, extra: list, gpus: list, layout: Layout) -> list:
+    return commands.run_all + extra + ["--tasks", params.eval_tasks, "--heads", params.heads,
+                                       "--gpus", ",".join(gpus), "--log-root", str(layout.log_dir),
+                                       "--outputs-root", str(layout.outputs_root)]
+
+
+def shell_line(argv: list, env: Optional[dict] = None) -> str:
+    import shlex
+
+    prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in (env or {}).items())
+    return (prefix + " " if prefix else "") + " ".join(shlex.quote(str(part)) for part in argv)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Run state
+# ---------------------------------------------------------------------------------------------------------------
+
+class RunFiles:
+    def __init__(self, run_dir: Path):
+        self.dir = Path(run_dir)
+
+    run_json = property(lambda self: self.dir / "run.json")
+    state_json = property(lambda self: self.dir / "state.json")
+    driver_json = property(lambda self: self.dir / "driver.json")
+    manifest_json = property(lambda self: self.dir / "manifest.json")
+    active_json = property(lambda self: self.dir / "active.json")
+    train_dir = property(lambda self: self.dir / "train")
+
+    def marker_path(self, stage: str) -> Path:
+        return self.dir / "stages" / f"{stage}.json"
+
+    def marker(self, stage: str) -> Optional[dict]:
+        return read_json(self.marker_path(stage))
+
+    def done(self, stage: str) -> bool:
+        return (self.marker(stage) or {}).get("status") == "done"
+
+    def mark(self, stage: str, status: str, reason: str = "", **details) -> None:
+        write_json_atomic(self.marker_path(stage), {"stage": stage, "status": status, "reason": reason,
+                                                    "finished_utc": utc_now(), **details})
+
+    def set_state(self, state: str, **details) -> None:
+        write_json_atomic(self.state_json, {"state": state, "updated_utc": utc_now(), "driver_pid": os.getpid(),
+                                            **details})
+
+
+def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool) -> dict:
+    return {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
+            "created_utc": utc_now()}
+
+
+def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages: list) -> list:
+    """Why the run directory cannot take these stages with these parameters (empty: it can)."""
+    record = read_json(files.run_json)
+    if record is None:
+        if files.dir.exists():
+            return [f"{files.dir} exists without run.json; inspect it or choose another RUN"]
+        return []
+    problems = []
+    changed = {key: (record["params"].get(key), value) for key, value in params.fingerprint.items()
+               if record["params"].get(key) != value}
+    if changed:
+        problems.append(f"run {params.run} was created with another parameter set ({changed} as recorded vs "
+                        "requested); choose another RUN")
+    if record["config"].get("resolved_sha256") != config.resolved_sha256:
+        problems.append(f"the resolved config of {config.path} changed since run {params.run} was created; "
+                        "choose another RUN")
+    previous = read_json(files.driver_json)
+    driver = check_process(None if (previous or {}).get("ended_utc") else previous)
+    if driver.kind in ("alive", "mismatch", "no_view"):
+        problems.append(f"a driver of run {params.run} may still be running ({driver.kind}: {driver.detail})")
+    train = files.marker("train")
+    if "train" in stages and not files.done("train"):
+        if train and train.get("status") == "failed":
+            problems.append(f"the train stage of run {params.run} failed ({train.get('reason')}); its output stays "
+                            f"in {files.train_dir} for inspection; start a new RUN")
+        elif files.train_dir.exists():
+            problems.append(f"{files.train_dir} exists without a finished train marker (an interrupted run?); "
+                            f"check `make scale-status RUN={params.run}`, then start a new RUN")
+    for stage, needs in (("snapshot", "train"), ("eval", "snapshot")):
+        if stage in stages and needs not in stages and not files.done(needs):
+            problems.append(f"stage {stage} needs a finished {needs} stage; add {needs} to STAGES")
+    return problems
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------------------------------------------
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass
+class Request:
+    params: Params
+    stages: list
+    train_gpu: list
+    eval_gpus: list
+    layout: Layout
+    expected: Optional[Path] = None
+    bench: Optional[Path] = None
+    allow_dirty: bool = False
+    nvidia_smi: str = "nvidia-smi"
+
+    @property
+    def files(self) -> RunFiles:
+        return RunFiles(self.layout.run_dir(self.params.run, pilot=self.params.pilot))
+
+
+@dataclass
+class Preflight:
+    checks: list = field(default_factory=list)
+    config: Optional[ConfigInfo] = None
+    commit: str = ""
+    dirty: bool = False
+    gpus: dict = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return all(check.ok for check in self.checks)
+
+    def add(self, name: str, problems, detail_ok: str) -> None:
+        problems = [problems] if isinstance(problems, str) else list(problems)
+        self.checks.append(Check(name, not problems, "; ".join(problems) if problems else detail_ok))
+
+    def text(self) -> str:
+        return "\n".join(f"  [{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}" for c in self.checks)
+
+
+def _run_check(argv: list, env: dict) -> tuple[int, str]:
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, cwd=REPO_ROOT, env={**os.environ, **env})
+    except OSError as exc:
+        return 127, str(exc)
+    lines = [line for line in (result.stdout + result.stderr).splitlines() if line.strip()]
+    return result.returncode, " | ".join(lines[-3:])[:600]
+
+
+def required_disk_bytes(params: Params, config: ConfigInfo) -> int:
+    every = config.checkpoint_every_n_epochs
+    epochs = set(params.milestones) | ({k for k in range(every, params.epochs + 1, every)} if every else set())
+    checkpoints = len(epochs) + 2   # plus best and last
+    per_checkpoint = config.parameter_counts["total"] * CHECKPOINT_BYTES_PER_PARAMETER
+    return per_checkpoint * (checkpoints + len(params.milestones)) + int(DISK_MARGIN_GIB * 1024 ** 3)
+
+
+def _existing_parent(path: Path) -> Path:
+    while not path.exists():
+        path = path.parent
+    return path
+
+
+def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLocks,
+              shared_gpus: Optional[list] = None) -> Preflight:
+    """Every check that can run before a launch; reads only. ``shared_gpus``: all GPUs of a joint launch."""
+    params, files, result = request.params, request.files, Preflight()
+    try:
+        config = commands.inspect_config(params.size)
+        expected = EXPECTED_PARAMETERS[params.size]
+        result.config = config
+        if config.parameter_counts != expected:
+            result.add("parameters", f"{config.path} counts {config.parameter_counts}, expected {expected} for "
+                                     f"size {params.size}", "")
+        else:
+            result.add("parameters", [], f"{params.size}: " + ", ".join(f"{k} {v:,}" for k, v in expected.items()))
+    except Exception as exc:  # noqa: BLE001 - any config problem refuses the launch
+        result.add("config", f"{config_path(params.size)}: {type(exc).__name__}: {exc}", "")
+        return result
+    code, tail = _run_check(commands.env_check, {"CUDA_VISIBLE_DEVICES": ""})
+    result.add("environment", [] if code == 0 else f"env_check exited {code}: {tail}", "matches environment/lock.txt")
+    if request.expected is not None:
+        code, tail = _run_check(commands.verify_data + ["--config-yaml-path", config.path, "--expected",
+                                                        str(request.expected), "--seed", str(params.seed),
+                                                        "--epochs", str(params.epochs)], {"CUDA_VISIBLE_DEVICES": ""})
+        result.add("data", [] if code == 0 else f"verify_data exited {code}: {tail}", f"matches {request.expected}")
+    try:
+        result.commit, result.dirty = commands.git_state()
+        result.add("git", f"uncommitted changes in {REPO_ROOT} (ALLOW_DIRTY=1 records them as dirty)"
+                   if result.dirty and not request.allow_dirty else [],
+                   f"{result.commit}{' (dirty)' if result.dirty else ''}")
+    except ScalingError as exc:
+        result.add("git", str(exc), "")
+    problems = resume_problems(files, params, config, request.stages)
+    if "train" in request.stages and not files.done("train"):
+        others = processes_with_argument(str(files.train_dir))
+        problems += [f"process {info.pid} already writes {files.train_dir}" for info in others]
+    result.add("run directory", problems, f"{files.dir} ({'resume' if files.run_json.is_file() else 'new'})")
+    if "train" in request.stages and not files.done("train"):
+        if len(request.train_gpu) != 1:
+            result.add("GPUs", "the train stage needs TRAIN_GPU=<one index>", "")
+        else:
+            gpu_list = shared_gpus if shared_gpus is not None else request.train_gpu
+            problems, result.gpus = gpu_problems(host, locks, gpu_list)
+            result.add("GPUs", problems, f"GPU {request.train_gpu[0]} idle and unreserved; at least "
+                                         f"{KEEP_FREE_GPUS} other GPU stays free")
+    if "eval" in request.stages:
+        problems = [] if request.eval_gpus else ["the eval stage needs EVAL_GPUS=<indices>"]
+        try:
+            known = {gpu.index: gpu for gpu in host.gpus()}
+            problems += [f"EVAL_GPUS: GPU {g} does not exist" for g in request.eval_gpus if g not in known]
+            result.gpus = {**known, **result.gpus}
+        except HostError as exc:
+            problems.append(str(exc))
+        if not os.environ.get("MIND_RESULTS_ROOT"):
+            problems.append("MIND_RESULTS_ROOT is not set (the Makefile sets it); the eval stage writes the ledger")
+        result.add("evaluation", problems, f"GPU(s) {','.join(request.eval_gpus)} exist; the stage waits until "
+                                           "they are idle")
+    if "train" in request.stages and not files.done("train"):
+        free = shutil.disk_usage(_existing_parent(request.layout.outputs_root)).free
+        need = required_disk_bytes(params, config)
+        result.add("disk", [] if free >= need else f"{free / 1024 ** 3:.1f} GiB free under "
+                   f"{request.layout.outputs_root}, about {need / 1024 ** 3:.1f} GiB needed",
+                   f"{free / 1024 ** 3:.1f} GiB free, about {need / 1024 ** 3:.1f} GiB needed")
+    return result
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------------------------------------------
+
+def eta_text(bench: Optional[Path], params: Params, config: Optional[ConfigInfo]) -> str:
+    if bench is None:
+        return "ETA: give BENCH=<bench-steps report> for an estimate (core.scale_eta)"
+    from core import scale_eta
+
+    try:
+        estimate = scale_eta.estimate_run(scale_eta.load_report(bench), epochs=params.epochs,
+                                          batches_per_epoch=config.batches_per_epoch if config else
+                                          scale_eta.BATCHES_PER_EPOCH)
+    except (scale_eta.EtaError, OSError, ValueError) as exc:
+        return f"ETA: unavailable ({exc})"
+    bands = estimate["bands"]
+    return ("ETA of the train stage (core.scale_eta, " + str(bench) + "): " +
+            ", ".join(f"{name} {bands[name]['run_hours']:.1f} h" for name in ("low", "central", "high")) +
+            "; downstream evaluation not included")
+
+
+def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
+    params, files, layout = request.params, request.files, request.layout
+    config = check.config
+    stamp = "<start time>"
+    lines = [f"Run {params.run}: {files.dir}", f"Parameters: {json.dumps(params.fingerprint, sort_keys=True)}"]
+    if config:
+        lines.append(f"Config {config.path} (sha256 {config.sha256}); expected parameters: " +
+                     ", ".join(f"{k} {v:,}" for k, v in EXPECTED_PARAMETERS[params.size].items()))
+    lines += ["Preflight:", check.text(), ""]
+    for stage in request.stages:
+        if files.done(stage):
+            lines.append(f"Stage {stage}: SKIP (done: {files.marker_path(stage)})")
+            continue
+        if stage == "train":
+            gpu = request.train_gpu[0] if request.train_gpu else "?"
+            uuid = check.gpus.get(gpu).uuid if gpu in check.gpus else "?"
+            argv = train_argv(commands, params, config, files.train_dir) if config else ["<config failed>"]
+            steps = params.epochs * config.batches_per_epoch if config else "?"
+            lines += [f"Stage train: 1 GPU, GPU {gpu} ({uuid}), reserved under {layout.lock_dir}",
+                      f"  {shell_line(argv, {'CUDA_VISIBLE_DEVICES': gpu})}",
+                      f"  log {layout.log_dir}/scale_{params.run}_train_{stamp}.log; expected optimizer steps {steps}; "
+                      f"checkpoints {', '.join(checkpoint_name(k) for k in params.milestones)}"]
+        elif stage == "snapshot":
+            lines.append("Stage snapshot: " + "; ".join(
+                f"{files.train_dir / checkpoint_name(k)} -> {layout.outputs_root / 'models' / snapshot_name(params.run, k)}"
+                for k in params.milestones))
+        else:
+            lines.append(f"Stage eval: {len(request.eval_gpus)} GPU(s), GPU {','.join(request.eval_gpus)} (waits "
+                         f"until idle and unreserved, at least {KEEP_FREE_GPUS} other GPU free); one after another:")
+            lines += [f"  {shell_line(eval_argv(commands, params, extra, request.eval_gpus, layout))}"
+                      for _, extra in eval_jobs(params)]
+    lines += ["", eta_text(request.bench, params, config)]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Training checks
+# ---------------------------------------------------------------------------------------------------------------
+
+def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, worker_pid: Optional[int],
+                      returncode: Optional[int], commands: Commands) -> tuple[list, list]:
+    """(problems, warnings) of a finished training process."""
+    from core import scale_pilot_summary as pilot
+
+    problems, warnings = [], []
+    if returncode is not None and returncode != 0:
+        problems.append(f"trainer exited with code {returncode}" +
+                        (f" (signal {-returncode})" if returncode < 0 else ""))
+    process = read_json(train_dir / "process.json")
+    if process is None:
+        problems.append(f"{train_dir / 'process.json'} missing (the trainer never started)")
+    elif worker_pid is not None and process.get("pid") != worker_pid:
+        problems.append(f"process.json names pid {process.get('pid')}, the started trainer was {worker_pid}")
+    for epoch in params.milestones:
+        path = train_dir / checkpoint_name(epoch)
+        if not path.is_file():
+            problems.append(f"milestone checkpoint {path} missing")
+            continue
+        try:
+            _, step = commands.checkpoint_progress(path)
+        except Exception as exc:  # noqa: BLE001 - an unreadable checkpoint fails the stage
+            problems.append(f"{path} unreadable: {type(exc).__name__}: {exc}")
+            continue
+        planned = epoch * config.batches_per_epoch
+        if step != planned:
+            problems.append(f"{path.name} holds global_step {step}, planned {planned} ({epoch} epochs x "
+                            f"{config.batches_per_epoch} batches)")
+    try:
+        summary = pilot.summarize_run(train_dir, expected=params.epochs * config.batches_per_epoch,
+                                      batches_per_epoch=config.batches_per_epoch)
+    except (pilot.PilotSummaryError, OSError) as exc:
+        problems.append(f"CSV metrics unreadable: {exc}")
+    else:
+        if "NONFINITE" in summary["flags"]:
+            problems.append(f"non-finite values in the CSV log: {summary['nonfinite']}")
+        if "NO_VAL" in summary["flags"]:
+            problems.append("no validation loss in the CSV log")
+        warnings += [f"CSV log flag {flag}" for flag in summary["flags"] if flag in ("UNFINISHED", "VAL_SPIKE",
+                                                                                     "TRAIN_SPIKE")]
+    return problems, warnings
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------------------------------------------
+
+def _stamp() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def new_log(directory: Path, stem: str) -> Path:
+    """``<directory>/<stem>_<time>.log``, with a counter when that name exists."""
+    base = Path(directory) / f"{stem}_{_stamp()}"
+    path, counter = base.with_suffix(".log"), 1
+    while path.exists():
+        counter += 1
+        path = Path(f"{base}_{counter}.log")
+    return path
+
+
+def _raise_terminated(signum, frame):
+    raise DriverTerminated()
+
+
+class Driver:
+    """Runs the requested stages of one run in this process; children run in their own sessions."""
+
+    def __init__(self, request: Request, commands: Commands, host: GpuHost, locks: GpuLocks, *,
+                 poll: float = POLL_SECONDS, gpu_wait_poll: float = GPU_WAIT_POLL_SECONDS, out=print,
+                 sleep=time.sleep):
+        self.request, self.commands, self.host, self.locks = request, commands, host, locks
+        self.sleep = sleep
+        self.files = request.files
+        self.params = request.params
+        self.poll, self.gpu_wait_poll, self.out = poll, gpu_wait_poll, out
+        self.owner: Optional[dict] = None
+        self.held: list = []
+        self.child: Optional[subprocess.Popen] = None
+        self.record = read_json(self.files.run_json)
+
+    def say(self, message: str) -> None:
+        self.out(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}")
+
+    @property
+    def config(self) -> ConfigInfo:
+        return ConfigInfo(**self.record["config"])
+
+    def _claim_driver(self) -> None:
+        previous = read_json(self.files.driver_json)
+        verdict = check_process(None if (previous or {}).get("ended_utc") else previous)
+        if verdict.kind not in ("gone", "reused", "exited"):
+            raise ScalingError(f"another driver of run {self.params.run} is recorded ({verdict.kind}: "
+                               f"{verdict.detail}); refusing to start a second one")
+        self.owner = process_record(os.getpid())
+        write_json_atomic(self.files.driver_json, self.owner)
+
+    def run(self) -> int:
+        if self.record is None or self.record["params"] != self.params.fingerprint:
+            self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
+            return 2
+        self._claim_driver()
+        self.files.set_state("starting")
+        previous = {signal.SIGTERM: signal.signal(signal.SIGTERM, _raise_terminated),
+                    signal.SIGHUP: signal.signal(signal.SIGHUP, signal.SIG_IGN)}
+        current = None
+        try:
+            for stage in self.request.stages:
+                if self.files.done(stage):
+                    self.say(f"stage {stage}: done earlier, skipped ({self.files.marker_path(stage)})")
+                    continue
+                current = stage
+                self.say(f"stage {stage}: start")
+                problems, details = getattr(self, f"stage_{stage}")()
+                if problems:
+                    reason = "; ".join(problems)
+                    self.files.mark(stage, "failed", reason, **details)
+                    self.files.set_state("failed", stage=stage, reason=reason)
+                    self.say(f"stage {stage}: FAILED: {reason}")
+                    return 1
+                self.files.mark(stage, "done", **details)
+                self.say(f"stage {stage}: done")
+            self.files.set_state("done")
+            self.say(f"run {self.params.run}: every requested stage is done")
+            return 0
+        except NotStarted as exc:
+            self.files.set_state("failed", stage=current, reason=f"not started: {exc}")
+            self.say(f"stage {current}: NOT STARTED: {exc}")
+            return 1
+        except DriverTerminated:
+            reason = "driver terminated by SIGTERM"
+            self._terminate_child()
+            if current:
+                self.files.mark(current, "failed", reason)
+            self.files.set_state("failed", stage=current, reason=reason)
+            self.say(f"FAILED: {reason}")
+            return 143
+        except Exception as exc:  # noqa: BLE001 - every driver error ends as a recorded failure
+            reason = f"{type(exc).__name__}: {exc}"
+            self._terminate_child()
+            if current:
+                self.files.mark(current, "failed", reason)
+            self.files.set_state("failed", stage=current, reason=reason)
+            self.say(f"FAILED: {reason}")
+            return 1
+        finally:
+            self._release()
+            write_json_atomic(self.files.driver_json, {**self.owner, "ended_utc": utc_now()})
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    # -- GPUs ---------------------------------------------------------------------------------------------------
+
+    def _reserve(self, indices: list, purpose: str, *, wait: bool) -> list:
+        def select():
+            problems, found = gpu_problems(self.host, self.locks, indices)
+            return problems, ([] if problems else [found[index] for index in indices])
+
+        while True:
+            try:
+                chosen = self.locks.acquire(select, run=self.params.run, purpose=purpose, owner=self.owner)
+            except ScalingError as exc:
+                if not wait:
+                    raise
+                self.files.set_state("waiting_for_gpus", gpus=indices, reason=str(exc))
+                self.say(f"waiting for GPU(s) {','.join(indices)}: {exc}")
+                self.sleep(self.gpu_wait_poll)
+                continue
+            self.held += [gpu.uuid for gpu in chosen]
+            self.say(f"reserved GPU(s) {', '.join(f'{g.index} ({g.uuid})' for g in chosen)} for {purpose}")
+            return chosen
+
+    def _release(self) -> None:
+        if self.held and self.owner:
+            self.locks.release(self.held, self.owner)
+            self.say(f"released GPU reservation(s) {', '.join(self.held)}")
+        self.held = []
+
+    # -- children -----------------------------------------------------------------------------------------------
+
+    def _start(self, argv: list, env: dict, log: Path, label: str, gpus: list,
+               model: Optional[str] = None) -> subprocess.Popen:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "x") as handle:
+            self.child = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                          cwd=REPO_ROOT, env={**os.environ, **env}, start_new_session=True)
+        record = {**process_record(self.child.pid), "label": label, "log": str(log), "model": model,
+                  "gpus": [{"index": g.index, "uuid": g.uuid} for g in gpus]}
+        write_json_atomic(self.files.active_json, record)
+        self.say(f"started {label}: pid {self.child.pid}, log {log}")
+        return self.child
+
+    def _wait(self, process: subprocess.Popen) -> int:
+        while True:
+            try:
+                code = process.wait(timeout=self.poll)
+            except subprocess.TimeoutExpired:
+                continue
+            self.child = None
+            return code
+
+    def _terminate_child(self, grace: float = 60.0) -> None:
+        process = self.child
+        if process is None or process.poll() is not None:
+            return
+        record = read_json(self.files.active_json)
+        if check_process(record).kind != "alive":
+            return
+        os.killpg(record["pgid"], signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(1.0)
+        if process.poll() is None and check_process(record).kind == "alive":
+            os.killpg(record["pgid"], signal.SIGKILL)
+            process.wait()
+
+    # -- stages -------------------------------------------------------------------------------------------------
+
+    def stage_train(self) -> tuple[list, dict]:
+        params, files, config = self.params, self.files, self.config
+        if files.train_dir.exists():
+            return [f"{files.train_dir} exists before the train stage started"], {}
+        try:
+            gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
+        except ScalingError as exc:
+            raise NotStarted(str(exc)) from exc
+        argv = train_argv(self.commands, params, config, files.train_dir)
+        env = {"CUDA_VISIBLE_DEVICES": gpu.index}
+        log = new_log(self.request.layout.log_dir, f"scale_{params.run}_train")
+        files.train_dir.mkdir(parents=True)
+        process = self._start(argv, env, log, "train", [gpu])
+        manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
+                    "config": config.__dict__, "git_commit": self.record["git_commit"],
+                    "git_dirty": self.record["git_dirty"], "seed": params.seed, "lr": lr_text(params.lr),
+                    "epochs": params.epochs, "milestones": list(params.milestones),
+                    "expected_steps": params.epochs * config.batches_per_epoch,
+                    "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
+                    "log_path": str(log), "worker": read_json(files.active_json), "driver": self.owner,
+                    "start_utc": utc_now()}
+        write_json_atomic(files.manifest_json, manifest)
+        files.set_state("training", pid=process.pid, log=str(log), gpu=gpu.index)
+        code = self._wait(process)
+        self._release()
+        self.say(f"trainer exited with code {code}")
+        problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=process.pid,
+                                               returncode=code, commands=self.commands)
+        for warning in warnings:
+            self.say(f"warning: {warning}")
+        return problems, {"returncode": code, "log": str(log), "warnings": warnings}
+
+    def stage_snapshot(self) -> tuple[list, dict]:
+        params, config = self.params, self.config
+        models = self.request.layout.outputs_root / "models"
+        problems, names = [], {}
+        self.files.set_state("snapshot")
+        for epoch in params.milestones:
+            ckpt = self.files.train_dir / checkpoint_name(epoch)
+            name = snapshot_name(params.run, epoch)
+            if not ckpt.is_file():
+                problems.append(f"{ckpt} missing")
+                break
+            _, step = self.commands.checkpoint_progress(ckpt)
+            if step != epoch * config.batches_per_epoch:
+                problems.append(f"{ckpt.name} holds global_step {step}, planned {epoch * config.batches_per_epoch}")
+                break
+            sha = sha256_file(ckpt)
+            card = read_json(models / name / "card.json")
+            if card is not None:
+                if card.get("sha256") != sha:
+                    problems.append(f"snapshot {name} exists with sha256 {card.get('sha256')}, but {ckpt} is {sha}; "
+                                    "refusing changed content under one name")
+                    break
+                self.say(f"snapshot {name}: exists with the same sha256, kept")
+            elif (models / name).exists():
+                problems.append(f"{models / name} exists without card.json; inspect it by hand")
+                break
+            else:
+                destination = self.commands.snapshot(ckpt, name, root=self.request.layout.outputs_root,
+                                                     config_path=REPO_ROOT / config.path,
+                                                     notes=f"scaling run {params.run}, epoch {epoch}")
+                card = read_json(Path(destination) / "card.json")
+                if card is None or card.get("sha256") != sha:
+                    problems.append(f"snapshot {destination} does not record sha256 {sha}")
+                    break
+                self.say(f"snapshot {name}: created ({destination})")
+            counts = card.get("param_counts")
+            expected = EXPECTED_PARAMETERS[params.size]["downstream_encoder"]
+            if counts is not None and counts.get("downstream_encoder") != expected:
+                problems.append(f"snapshot {name} counts {counts.get('downstream_encoder')} encoder parameters, "
+                                f"expected {expected}")
+                break
+            names[name] = sha
+        return problems, {"snapshots": names}
+
+    def stage_eval(self) -> tuple[list, dict]:
+        params, layout = self.params, self.request.layout
+        if not os.environ.get("MIND_RESULTS_ROOT"):
+            return ["MIND_RESULTS_ROOT is not set; the eval stage writes the results ledger"], {}
+        gpus = self._reserve(self.request.eval_gpus, "eval", wait=True)
+        indices = [gpu.index for gpu in gpus]
+        finished = {}
+        for label, extra in eval_jobs(params):
+            marker = f"eval_{label}"
+            if self.files.done(marker):
+                self.say(f"eval {label}: done earlier, skipped")
+                finished[label] = (self.files.marker(marker) or {}).get("log")
+                continue
+            argv = eval_argv(self.commands, params, extra, indices, layout)
+            log = new_log(layout.log_dir, f"scale_{params.run}_eval_{label}")
+            process = self._start(argv, {"CUDA_VISIBLE_DEVICES": ""}, log, f"eval {label}", gpus, model=label)
+            self.files.set_state("eval", model=label, pid=process.pid, log=str(log), gpus=indices)
+            code = self._wait(process)
+            if code != 0:
+                self.files.mark(marker, "failed", f"run_all exited with code {code}", log=str(log))
+                self._release()
+                return [f"downstream.run_all for {label} exited with code {code}; its summary and the list of "
+                        f"missing jobs are in {log}"], {"finished": finished}
+            self.files.mark(marker, "done", log=str(log))
+            finished[label] = str(log)
+        self._release()
+        return [], {"finished": finished}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Launch
+# ---------------------------------------------------------------------------------------------------------------
+
+def create_run(request: Request, check: Preflight) -> None:
+    files = request.files
+    if files.run_json.is_file():
+        return
+    files.dir.mkdir(parents=True, exist_ok=False)
+    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty))
+
+
+def driver_argv(commands: Commands, request: Request) -> list:
+    params, layout = request.params, request.layout
+    argv = commands.driver + ["drive", "--size", params.size, "--seed", str(params.seed), "--lr", lr_text(params.lr),
+                              "--epochs", str(params.epochs), "--milestones", ",".join(map(str, params.milestones)),
+                              "--eval-tasks", params.eval_tasks, "--heads", params.heads, "--run", params.run,
+                              "--stages", ",".join(request.stages), "--outputs-root", str(layout.outputs_root),
+                              "--log-dir", str(layout.log_dir), "--lock-dir", str(layout.lock_dir),
+                              "--nvidia-smi", request.nvidia_smi]
+    argv += ["--train-gpu", request.train_gpu[0]] if request.train_gpu else []
+    argv += ["--eval-gpus", ",".join(request.eval_gpus)] if request.eval_gpus else []
+    return argv + (["--pilot"] if params.pilot else [])
+
+
+def spawn_driver(argv: list, log: Path) -> int:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "x") as handle:
+        process = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   cwd=REPO_ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                                   start_new_session=True)
+    return process.pid
+
+
+def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) -> dict:
+    """The driver's first state beyond ``starting`` (or its failure), or {} when the timeout passes first."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = read_json(files.state_json) or {}
+        if state.get("driver_pid") == pid and state.get("state") not in (None, "starting"):
+            return state
+        info = read_proc(pid)
+        if info is None or info.state == "Z":
+            return read_json(files.state_json) or {"state": "failed", "reason": "the driver exited before it "
+                                                                                "recorded a state"}
+        time.sleep(poll)
+    return {}
+
+
+def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spawn_driver,
+           ready_timeout: float = READY_TIMEOUT_SECONDS) -> int:
+    files, params = request.files, request.params
+    create_run(request, check)
+    log = new_log(request.layout.log_dir, f"scale_{params.run}")
+    pid = spawn(driver_argv(commands, request), log)
+    print(f"Run {params.run}: driver pid {pid}, log {log}", flush=True)
+    state = wait_ready(files, pid, timeout=ready_timeout)
+    if not state:
+        print(f"The driver has not reported a stage within {ready_timeout:.0f} s; check "
+              f"`make scale-status RUN={params.run}` and {log}")
+        return 0
+    if state.get("state") == "failed":
+        print(f"FAILED: {state.get('reason')} (log {log})")
+        return 1
+    detail = ", ".join(f"{k} {v}" for k, v in state.items() if k not in ("updated_utc", "driver_pid"))
+    print(f"Running: {detail}\nRun directory: {files.dir}\nFollow: make scale-status RUN={params.run}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Status and stop
+# ---------------------------------------------------------------------------------------------------------------
+
+def csv_progress(train_dir: Path) -> dict:
+    """Last epoch, step and validation loss in the CSV logs of a training output directory."""
+    files = sorted((train_dir / "csv_logs").glob("version_*/metrics.csv"),
+                   key=lambda path: int(path.parent.name.rsplit("_", 1)[-1]))
+    progress = {"step": None, "epoch": None, "val_loss": None}
+    for path in files:
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                if (row.get("step") or "").strip():
+                    progress["step"] = int(float(row["step"]))
+                if (row.get("epoch") or "").strip():
+                    progress["epoch"] = int(float(row["epoch"]))
+                for column in ("val_total_loss", "val_total_loss_epoch"):
+                    if (row.get(column) or "").strip():
+                        progress["val_loss"] = float(row[column])
+    return progress
+
+
+def _log_stat(path: Path) -> Optional[tuple]:
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.0,
+                bench: Optional[Path] = None, sleep=time.sleep) -> tuple[str, str]:
+    """(report, verdict); the verdict is one of ``STATUS_VERDICTS``."""
+    files = RunFiles(layout.find_run(run))
+    record = read_json(files.run_json)
+    state = read_json(files.state_json) or {"state": "unknown"}
+    lines = [f"Run {run}: {files.dir}", f"Parameters: {json.dumps(record['params'], sort_keys=True)}",
+             f"State: {state.get('state')}" + (f" ({state.get('reason')})" if state.get("reason") else "")
+             + f", updated {state.get('updated_utc')}"]
+    for stage in STAGES:
+        marker = files.marker(stage)
+        lines.append(f"  {stage:8s} {marker['status'] if marker else '-'}"
+                     + (f": {marker['reason']}" if marker and marker.get("reason") else ""))
+    driver_record = read_json(files.driver_json) or {}
+    driver = (Verdict("gone", f"ended at {driver_record['ended_utc']}") if driver_record.get("ended_utc")
+              else check_process(driver_record or None))
+    active_record = read_json(files.active_json)
+    active = check_process(active_record)
+    lines.append(f"Driver: {driver.kind} ({driver.detail})")
+    lines.append(f"Active process ({(active_record or {}).get('label', '-')}): {active.kind} ({active.detail})")
+    verdict = None
+    if "no_view" in (driver.kind, active.kind):
+        verdict = "UNVERIFIED"  # main-ready: allow status verdict required by the process-verification rules
+        lines.append("No host-level view of the recorded processes: liveness is not verified.")
+    elif active.kind == "alive":
+        members = group_members(active_record["pgid"])
+        states = ", ".join(f"{m.pid}:{m.state}" for m in members)
+        lines.append(f"Process group {active_record['pgid']}: {states}" +
+                     (" (D = uninterruptible I/O wait, still alive)" if any(m.state == "D" for m in members) else ""))
+        try:
+            apps = host.compute_apps()
+            pids = {m.pid for m in members}
+            on_gpu = [(uuid, pid) for uuid, pid in apps if pid in pids]
+            expected = {g["uuid"] for g in active_record.get("gpus", [])}
+            wrong = [(uuid, pid) for uuid, pid in on_gpu if uuid not in expected]
+            lines.append("GPU: " + (", ".join(f"pid {pid} on {uuid}" for uuid, pid in on_gpu) or
+                                    "no compute process of this group on any GPU") +
+                         (f"; NOT the reserved GPU: {wrong}" if wrong else ""))
+        except HostError as exc:
+            lines.append(f"GPU: not checked ({exc})")
+        watched = [Path(active_record["log"])] + sorted(files.train_dir.glob("csv_logs/version_*/metrics.csv"))
+        if active_record.get("model"):
+            watched += sorted(Path(active_record["log"]).parent.glob(f"ds_run_{active_record['model']}_*/*.log"))
+        before = [_log_stat(path) for path in watched]
+        sleep(interval)
+        after = [_log_stat(path) for path in watched]
+        advanced = any(a is not None and a != b for a, b in zip(after, before))
+        lines.append(f"Log progress over {interval:g} s: {'advanced' if advanced else 'none'} ({len(watched)} "
+                     f"file(s), first {watched[0]})" + ("" if advanced else "; the process is alive, not stopped; "
+                                                        "check again with a longer INTERVAL"))
+        verdict = "RUNNING" if advanced else "ALIVE_NO_PROGRESS"
+    if files.train_dir.is_dir() and (files.train_dir / "csv_logs").is_dir():
+        manifest = read_json(files.manifest_json) or {}
+        progress = csv_progress(files.train_dir)
+        planned = manifest.get("expected_steps")
+        lines.append(f"Training: epoch {progress['epoch']}, step {progress['step']}"
+                     + (f" of {planned}" if planned else "") + f", last validation loss {progress['val_loss']}")
+        if planned and progress["step"] and not files.done("train") and verdict in ("RUNNING", "ALIVE_NO_PROGRESS"):
+            lines.append(remaining_text(progress["step"], planned, manifest.get("start_utc"), bench,
+                                        record["params"]["epochs"], record["config"]["batches_per_epoch"]))
+    if verdict is None:
+        if state.get("state") == "done":
+            verdict = "FINISHED"
+        elif state.get("state") == "failed":
+            verdict = "FAILED"
+        else:
+            verdict = "NOT_RUNNING"
+            if driver.kind != "alive":
+                lines.append("The driver is not running and the run did not record an end state: it was killed "
+                             "or the host restarted; the last recorded state is above.")
+    lines.append(f"Verdict: {verdict}")
+    return "\n".join(lines), verdict
+
+
+def remaining_text(step: int, planned: int, start_utc: Optional[str], bench: Optional[Path], epochs: int,
+                   batches: int) -> str:
+    fraction = min(1.0, step / planned)
+    parts = [f"{100 * fraction:.1f}% of the planned steps"]
+    if start_utc:
+        elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start_utc)).total_seconds()
+        if fraction > 0:
+            parts.append(f"remaining at the observed rate {elapsed / fraction * (1 - fraction) / 3600:.1f} h")
+    if bench is not None:
+        from core import scale_eta
+
+        try:
+            estimate = scale_eta.estimate_run(scale_eta.load_report(bench), epochs=epochs, batches_per_epoch=batches)
+            central = estimate["bands"]["central"]["run_hours"]
+            parts.append(f"remaining by core.scale_eta (central) {central * (1 - fraction):.1f} h")
+        except (scale_eta.EtaError, OSError, ValueError) as exc:
+            parts.append(f"core.scale_eta unavailable ({exc})")
+    return "ETA: " + "; ".join(parts)
+
+
+def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_TIMEOUT_SECONDS,
+             poll: float = 2.0, out=print) -> int:
+    """TERM the verified active process group and the driver, then KILL what is still verified after ``timeout``."""
+    files = RunFiles(layout.find_run(run))
+    targets = []
+    for label, record in (("active process", read_json(files.active_json)), ("driver", read_json(files.driver_json))):
+        if not record:
+            continue
+        if record.get("ended_utc"):
+            out(f"{label}: ended at {record['ended_utc']}")
+            continue
+        verdict = check_process(record)
+        if verdict.kind in ("gone", "reused", "exited"):
+            out(f"{label}: not running ({verdict.kind}: {verdict.detail})")
+            continue
+        if verdict.kind != "alive":
+            out(f"REFUSED: {label} cannot be verified ({verdict.kind}: {verdict.detail}); nothing was signalled")
+            return 2
+        if record["uid"] != os.getuid():
+            out(f"REFUSED: {label} pid {record['pid']} belongs to uid {record['uid']}, not to this user")
+            return 2
+        if record["pgid"] != record["pid"]:
+            out(f"REFUSED: {label} pid {record['pid']} does not lead its process group {record['pgid']}")
+            return 2
+        targets.append((label, record))
+    if not targets:
+        out(f"Run {run}: nothing to stop (verified).")
+        return 0
+    for label, record in targets:
+        if check_process(record).kind == "alive":
+            os.killpg(record["pgid"], signal.SIGTERM)
+            out(f"SIGTERM -> {label} process group {record['pgid']}")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(check_process(r).kind == "alive" for _, r in targets):
+        time.sleep(poll)
+    for label, record in targets:
+        if check_process(record).kind == "alive":
+            os.killpg(record["pgid"], signal.SIGKILL)
+            out(f"SIGKILL -> {label} process group {record['pgid']} (still running after {timeout:g} s)")
+    time.sleep(min(poll, 1.0))
+    survivors = []
+    for label, record in targets:
+        survivors += [(label, info) for info in group_members(record["pgid"])
+                      if info.sid == record["sid"] and info.state != "Z"]
+    try:
+        apps = [(uuid, pid) for uuid, pid in host.compute_apps() if pid in {info.pid for _, info in survivors}]
+    except HostError as exc:
+        apps = []
+        out(f"GPU check not possible: {exc}")
+    for label, info in survivors:
+        out(f"STILL PRESENT: {label} group member pid {info.pid} state {info.state}"
+            + (" (D: uninterruptible I/O wait)" if info.state == "D" else ""))
+    for uuid, pid in apps:
+        out(f"STILL ON GPU: pid {pid} on {uuid}")
+    if survivors:
+        return 1
+    out(f"Run {run}: stopped (every signalled group is gone).")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Pilot selection
+# ---------------------------------------------------------------------------------------------------------------
+
+def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> int:
+    from core import scale_pilot_summary as pilot
+
+    root = layout.outputs_root / "scaling" / "pilot"
+    runs = []
+    for path in sorted(root.glob("*/run.json")):
+        record = json.loads(path.read_text())
+        params = record["params"]
+        if params["size"] == size and (seed is None or params["seed"] == seed):
+            runs.append((path.parent, record))
+    if not runs:
+        out(f"ERROR: no pilot run of size {size}" + (f" and seed {seed}" if seed is not None else "") + f" in {root}")
+        return 1
+    if len({(r["params"]["epochs"], r["params"]["seed"]) for _, r in runs}) != 1:
+        out("ERROR: the pilot runs differ in epochs or seed: " +
+            ", ".join(f"{d.name} (epochs {r['params']['epochs']}, seed {r['params']['seed']})" for d, r in runs))
+        return 1
+    unfinished = [d.name for d, _ in runs if not (RunFiles(d).marker("train") or {}).get("status")]
+    if unfinished:
+        out(f"ERROR: pilot run(s) without a finished train stage: {', '.join(unfinished)}")
+        return 1
+    summaries = []
+    for directory, record in runs:
+        expected = record["params"]["epochs"] * record["config"]["batches_per_epoch"]
+        summary = pilot.summarize_run(directory / "train", expected=expected,
+                                      batches_per_epoch=record["config"]["batches_per_epoch"])
+        if not RunFiles(directory).done("train"):
+            summary["flagged"] = True
+            summary["status"] = "TRAIN_FAILED+" + summary["status"]
+        summaries.append(summary)
+    out(pilot.format_table(summaries))
+    ranked = sorted(summaries, key=pilot.sort_key)
+    best = ranked[0]
+    if best["flagged"]:
+        out("ERROR: every pilot run is flagged; no learning rate is chosen")
+        return 1
+    rates = sorted(s["lr"] for s in summaries)
+    out(f"CHOSEN_LR {lr_text(best['lr'])} ({Path(best['run']).parent.name}; lower learning rate wins ties)")
+    if len(rates) >= 3 and best["lr"] in (rates[0], rates[-1]):
+        out("EDGE: the chosen learning rate is at the edge of the grid; extend the grid before relying on it")
+        return 3
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------------------------------------------
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--outputs-root", type=Path, default=None, help="default: $MIND_OUTPUTS_ROOT or <repo>/outputs")
+    parser.add_argument("--log-dir", type=Path, default=None, help="default: <repo>/logs/<MonthYear>")
+    parser.add_argument("--lock-dir", type=Path, default=None,
+                        help="GPU reservations (default: $MIND_GPU_LOCK_DIR or <outputs root>/scaling/gpu_locks)")
+    parser.add_argument("--nvidia-smi", default="nvidia-smi")
+
+
+def _add_run_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--size", required=True, choices=SIZES)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--lr", type=float, required=True)
+    parser.add_argument("--epochs", type=int, required=True)
+    parser.add_argument("--milestones", default="", help="completed epochs to checkpoint, snapshot and evaluate; "
+                                                         "the final epoch is always one")
+    parser.add_argument("--eval-tasks", default="all")
+    parser.add_argument("--heads", default="linear,mlp,finetune")
+    parser.add_argument("--run", default=None, help="run id (default scale<size>_s<seed>_lr<lr>)")
+    parser.add_argument("--stages", default=",".join(STAGES))
+    parser.add_argument("--train-gpu", default=None)
+    parser.add_argument("--eval-gpus", default=None)
+    parser.add_argument("--pilot", action="store_true", help=argparse.SUPPRESS)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="preflight, then the detached driver")
+    _add_run_args(run)
+    _add_common(run)
+    run.add_argument("--expected", type=Path, default=None, help="expected data inventory (make verify-data)")
+    run.add_argument("--bench", type=Path, default=None, help="bench-steps report for the ETA")
+    run.add_argument("--plan", action="store_true", help="print the stages and commands; start and write nothing")
+    run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
+    drive = commands.add_parser("drive", help="the driver itself (started by run)")
+    _add_run_args(drive)
+    _add_common(drive)
+    status = commands.add_parser("status")
+    status.add_argument("--run", required=True)
+    status.add_argument("--interval", type=float, default=5.0, help="seconds between the two log observations")
+    status.add_argument("--bench", type=Path, default=None)
+    _add_common(status)
+    stop = commands.add_parser("stop")
+    stop.add_argument("--run", required=True)
+    stop.add_argument("--timeout", type=float, default=STOP_TIMEOUT_SECONDS)
+    _add_common(stop)
+    pilot = commands.add_parser("pilot", help="one training-only run per learning rate, one GPU each")
+    pilot.add_argument("--size", required=True, choices=SIZES)
+    pilot.add_argument("--seed", type=int, required=True)
+    pilot.add_argument("--epochs", type=int, required=True)
+    pilot.add_argument("--lrs", nargs="+", type=float, required=True)
+    pilot.add_argument("--gpus", nargs="+", required=True)
+    pilot.add_argument("--expected", type=Path, default=None)
+    pilot.add_argument("--bench", type=Path, default=None)
+    pilot.add_argument("--plan", action="store_true")
+    pilot.add_argument("--allow-dirty", action="store_true")
+    pilot.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
+    _add_common(pilot)
+    pick = commands.add_parser("pilot-pick", help="rank finished pilot runs and print the chosen learning rate")
+    pick.add_argument("--size", required=True, choices=SIZES)
+    pick.add_argument("--seed", type=int, default=None)
+    _add_common(pick)
+    return parser
+
+
+def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
+    params = make_params(size=args.size, seed=args.seed, lr=args.lr, epochs=args.epochs, milestones=args.milestones,
+                         eval_tasks=args.eval_tasks, heads=args.heads, run=args.run, pilot=pilot or args.pilot)
+    return Request(params=params, stages=parse_stages(args.stages),
+                   train_gpu=parse_gpus(args.train_gpu, "TRAIN_GPU", single=True),
+                   eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
+                   expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
+                   allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi)
+
+
+def run_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *, spawn=spawn_driver) -> int:
+    request = request_from_args(args, layout)
+    check = preflight(request, commands, host, locks)
+    if args.plan:
+        print(plan_text(request, check, commands))
+        print("PLAN: nothing was started and nothing was written.")
+        return 0 if check.ok else 2
+    print("Preflight:\n" + check.text(), flush=True)
+    if not check.ok:
+        print("REFUSED: fix the failed checks above; nothing was started.")
+        return 2
+    return launch(request, check, commands, spawn=spawn, ready_timeout=args.ready_timeout)
+
+
+def pilot_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *,
+                  spawn=spawn_driver) -> int:
+    if len(args.lrs) != len(args.gpus):
+        raise ScalingError(f"{len(args.lrs)} learning rate(s) but {len(args.gpus)} GPU(s): one GPU per pilot run")
+    if len(set(args.lrs)) != len(args.lrs):
+        raise ScalingError(f"LRS={args.lrs}: each learning rate once")
+    gpus = parse_gpus(" ".join(args.gpus), "GPUS")
+    requests = []
+    for lr, gpu in zip(args.lrs, gpus):
+        params = make_params(size=args.size, seed=args.seed, lr=lr, epochs=args.epochs, pilot=True)
+        requests.append(Request(params=params, stages=["train"], train_gpu=[gpu], eval_gpus=[], layout=layout,
+                                expected=args.expected, bench=args.bench, allow_dirty=args.allow_dirty,
+                                nvidia_smi=args.nvidia_smi))
+    checks = [preflight(request, commands, host, locks, shared_gpus=gpus) for request in requests]
+    for request, check in zip(requests, checks):
+        if args.plan:
+            print(plan_text(request, check, commands) + "\n")
+        else:
+            print(f"Preflight {request.params.run}:\n{check.text()}", flush=True)
+    if args.plan:
+        print("PLAN: nothing was started and nothing was written.")
+        return 0 if all(check.ok for check in checks) else 2
+    if not all(check.ok for check in checks):
+        print("REFUSED: fix the failed checks above; no pilot run was started.")
+        return 2
+    codes = [launch(request, check, commands, spawn=spawn, ready_timeout=args.ready_timeout)
+             for request, check in zip(requests, checks)]
+    return max(codes)
+
+
+def main(argv=None, *, commands: Optional[Commands] = None, spawn=spawn_driver) -> int:
+    args = build_parser().parse_args(argv)
+    commands = commands or Commands()
+    host = GpuHost(args.nvidia_smi)
+    try:
+        layout = make_layout(args.outputs_root, args.log_dir, args.lock_dir)
+        locks = GpuLocks(layout.lock_dir)
+        if args.command == "run":
+            return run_command(args, commands, host, locks, layout, spawn=spawn)
+        if args.command == "pilot":
+            return pilot_command(args, commands, host, locks, layout, spawn=spawn)
+        if args.command == "drive":
+            request = request_from_args(args, layout)
+            return Driver(request, commands, host, locks, out=lambda m: print(m, flush=True)).run()
+        if args.command == "status":
+            text, _ = status_text(layout, args.run, host, interval=args.interval, bench=args.bench)
+            print(text)
+            return 0
+        if args.command == "stop":
+            return stop_run(layout, args.run, host, timeout=args.timeout)
+        return pilot_pick(layout, args.size, args.seed)
+    except ScalingError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

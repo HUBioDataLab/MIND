@@ -1,0 +1,785 @@
+"""Scaling-run orchestration (core.scaling) with a stand-in trainer, a stand-in run_all and a fake nvidia-smi.
+
+No test starts a real training or touches a GPU: the trainer and the downstream runner are small Python scripts,
+nvidia-smi is a shell script that prints prepared CSV lines, and every run lives in a temporary directory.
+"""
+
+import csv
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from core import scaling
+
+SIZE = "6m"
+BATCHES = 4
+UUIDS = ["GPU-aaaa", "GPU-bbbb", "GPU-cccc", "GPU-dddd"]
+
+FAKE_SMI = """#!/bin/sh
+dir="$(dirname "$0")"
+if [ -f "$dir/fail" ]; then echo "NVIDIA-SMI has failed" >&2; exit 9; fi
+case "$1" in
+  --query-gpu=*) cat "$dir/gpus.csv" ;;
+  --query-compute-apps=*) cat "$dir/apps.csv" ;;
+esac
+"""
+
+FAKE_TRAINER = r'''
+import argparse, csv, json, os, sys, time
+parser = argparse.ArgumentParser()
+for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir"):
+    parser.add_argument(name)
+parser.add_argument("--max-epochs", type=int)
+args = parser.parse_args()
+mode = os.environ.get("FAKE_TRAIN_MODE", "ok")
+batches = int(os.environ.get("FAKE_BATCHES", "4"))
+out = args.output_dir
+os.makedirs(out, exist_ok=True)
+with open(os.path.join(out, "process.json"), "w") as handle:
+    json.dump({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": sys.argv}, handle)
+if mode == "crash":
+    print("trainer failed", flush=True)
+    sys.exit(3)
+if mode == "sleep":
+    while True:
+        print("tick", flush=True)
+        time.sleep(0.05)
+os.makedirs(os.path.join(out, "csv_logs", "version_0"))
+rows = []
+for epoch in range(args.max_epochs):
+    for batch in range(batches):
+        step = epoch * batches + batch
+        loss = "nan" if mode == "nan" and step == 1 else 1.0 / (step + 1)
+        rows.append({"epoch": epoch, "step": step, "train_total_loss_step": loss, "val_total_loss": ""})
+    rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
+                 "val_total_loss": 1.0 / (epoch + 2)})
+with open(os.path.join(out, "csv_logs", "version_0", "metrics.csv"), "w", newline="") as handle:
+    writer = csv.DictWriter(handle, fieldnames=["epoch", "step", "train_total_loss_step", "val_total_loss"])
+    writer.writeheader()
+    writer.writerows(rows)
+for epoch in [int(item) for item in args.checkpoint_epochs.split(",")]:
+    if mode == "nockpt" and epoch == args.max_epochs:
+        continue
+    step = epoch * batches - (1 if mode == "short" else 0)
+    with open(os.path.join(out, f"epoch-{epoch:03d}.ckpt"), "w") as handle:
+        json.dump({"epoch": epoch - 1, "global_step": step}, handle)
+print("finished", flush=True)
+'''
+
+FAKE_RUN_ALL = r'''
+import json, os, sys
+with open(os.environ["FAKE_EVAL_RECORD"], "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\n")
+sys.exit(int(os.environ.get("FAKE_EVAL_CODE", "0")))
+'''
+
+
+# -- helpers ---------------------------------------------------------------------------------------------------
+
+def _set_gpus(smi_dir: Path, memory=(0, 0, 0, 0), apps=()):
+    (smi_dir / "gpus.csv").write_text("".join(f"{i}, {UUIDS[i]}, {m}\n" for i, m in enumerate(memory)))
+    (smi_dir / "apps.csv").write_text("".join(f"{uuid}, {pid}\n" for uuid, pid in apps))
+
+
+def _config_info(size=SIZE, counts=None):
+    return scaling.ConfigInfo(path=f"core/pretraining_config_scale_{size}.yaml", sha256="0" * 64,
+                              resolved_sha256="1" * 64,
+                              parameter_counts=dict(counts or scaling.EXPECTED_PARAMETERS[size]),
+                              batches_per_epoch=BATCHES, checkpoint_every_n_epochs=0)
+
+
+def _progress(path):
+    record = json.loads(Path(path).read_text())
+    return record["epoch"], record["global_step"]
+
+
+def _fake_snapshot(ckpt, name, *, root, config_path, notes):
+    destination = Path(root) / "models" / name
+    destination.mkdir(parents=True)
+    (destination / "card.json").write_text(json.dumps({
+        "sha256": scaling.sha256_file(ckpt),
+        "param_counts": {"downstream_encoder": scaling.EXPECTED_PARAMETERS[SIZE]["downstream_encoder"]}}))
+    return destination
+
+
+class Env:
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp = tmp_path
+        self.smi_dir = tmp_path / "smi"
+        self.smi_dir.mkdir()
+        smi = self.smi_dir / "nvidia-smi"
+        smi.write_text(FAKE_SMI)
+        smi.chmod(0o755)
+        _set_gpus(self.smi_dir)
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "fake_trainer.py").write_text(FAKE_TRAINER)
+        (scripts / "fake_run_all.py").write_text(FAKE_RUN_ALL)
+        self.eval_record = tmp_path / "eval_calls.jsonl"
+        monkeypatch.setenv("FAKE_EVAL_RECORD", str(self.eval_record))
+        monkeypatch.setenv("FAKE_BATCHES", str(BATCHES))
+        monkeypatch.setenv("MIND_RESULTS_ROOT", str(tmp_path / "results"))
+        monkeypatch.delenv("MIND_GPU_LOCK_DIR", raising=False)
+        # the host's own CUDA_VISIBLE_DEVICES assignments must not leak into the fake GPU inventory
+        monkeypatch.setattr(scaling.GpuHost, "assigned", lambda self, proc=None: {})
+        self.layout = scaling.Layout(tmp_path / "outputs", tmp_path / "logs", tmp_path / "locks")
+        self.host = scaling.GpuHost(str(smi))
+        self.locks = scaling.GpuLocks(self.layout.lock_dir)
+        self.env_ok = [sys.executable, "-c", "raise SystemExit(0)"]
+        self.commands = scaling.Commands(
+            train=[sys.executable, str(scripts / "fake_trainer.py")],
+            run_all=[sys.executable, str(scripts / "fake_run_all.py")],
+            env_check=self.env_ok, verify_data=self.env_ok, snapshot=_fake_snapshot,
+            inspect_config=lambda size: _config_info(size), checkpoint_progress=_progress,
+            git_state=lambda: ("c0ffee", False))
+
+    def request(self, *, epochs=2, milestones="", lr=0.00025, seed=42, stages="train,snapshot,eval", train_gpu="1",
+                eval_gpus="2", run=None, pilot=False, expected=None):
+        params = scaling.make_params(size=SIZE, seed=seed, lr=lr, epochs=epochs, milestones=milestones,
+                                     eval_tasks="ec", heads="linear,mlp", run=run, pilot=pilot)
+        return scaling.Request(params=params, stages=scaling.parse_stages(stages),
+                               train_gpu=scaling.parse_gpus(train_gpu, "TRAIN_GPU", single=True),
+                               eval_gpus=scaling.parse_gpus(eval_gpus, "EVAL_GPUS"), layout=self.layout,
+                               expected=expected, nvidia_smi=str(self.smi_dir / "nvidia-smi"))
+
+    def preflight(self, request, **kwargs):
+        return scaling.preflight(request, self.commands, self.host, self.locks, **kwargs)
+
+    def drive(self, request, **kwargs):
+        check = self.preflight(request)
+        assert check.ok, check.text()
+        scaling.create_run(request, check)
+        messages = []
+        driver = scaling.Driver(request, self.commands, self.host, self.locks, poll=0.05, gpu_wait_poll=0.01,
+                                out=messages.append, **kwargs)
+        return driver.run(), messages
+
+    def eval_calls(self):
+        if not self.eval_record.is_file():
+            return []
+        return [json.loads(line) for line in self.eval_record.read_text().splitlines()]
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    return Env(tmp_path, monkeypatch)
+
+
+def _failed(check, name):
+    return [c for c in check.checks if c.name == name and not c.ok]
+
+
+def _sleeper(tmp_path, name="sleeper.log"):
+    """A stand-in trainer in sleep mode, in its own session, printing to a log."""
+    log = tmp_path / name
+    handle = open(log, "w")
+    process = subprocess.Popen([sys.executable, "-c", "import time\nwhile True:\n print('tick', flush=True)\n"
+                                                      " time.sleep(0.05)"],
+                               stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+    handle.close()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and log.stat().st_size == 0:
+        time.sleep(0.02)
+    return process, log
+
+
+# -- parameters ------------------------------------------------------------------------------------------------
+
+def test_parameters_are_validated_and_the_final_epoch_is_always_a_milestone():
+    params = scaling.make_params(size="30m", seed=42, lr=2.5e-4, epochs=100, milestones="25 50,75")
+    assert params.milestones == (25, 50, 75, 100)
+    assert params.run == "scale30m_s42_lr0.00025"
+    assert scaling.snapshot_name(params.run, 100) == "scale30m_s42_lr0.00025_epoch100"
+    assert scaling.make_params(size="6m", seed=1, lr=1e-3, epochs=10, pilot=True).run == "pilot6m_s1_lr0.001"
+    for kwargs in ({"size": "40m"}, {"lr": 0.0}, {"lr": float("nan")}, {"epochs": 0}, {"milestones": "101"},
+                   {"milestones": "5 5"}, {"heads": "linear,svm"}, {"eval_tasks": "nope"}, {"run": "a/b"}):
+        values = {"size": "30m", "seed": 42, "lr": 1e-4, "epochs": 100, **kwargs}
+        with pytest.raises(scaling.ScalingError):
+            scaling.make_params(**values)
+    assert scaling.expand_tasks("molnet,ec").startswith("mn_bbbp,")
+    with pytest.raises(scaling.ScalingError):
+        scaling.parse_stages("train,deploy")
+    with pytest.raises(scaling.ScalingError):
+        scaling.parse_gpus("1,2", "TRAIN_GPU", single=True)
+
+
+def test_nvidia_smi_csv_is_parsed_and_failures_are_loud(env):
+    _set_gpus(env.smi_dir, memory=(5, 20000, 0, 0), apps=[(UUIDS[1], 4242)])
+    assert [g.index for g in env.host.gpus()] == ["0", "1", "2", "3"]
+    assert env.host.gpus()[1].memory_used_mib == 20000
+    assert env.host.compute_apps() == [(UUIDS[1], 4242)]
+    (env.smi_dir / "fail").write_text("")
+    with pytest.raises(scaling.HostError, match="exited with 9"):
+        env.host.gpus()
+    assert scaling.gpu_problems(env.host, env.locks, ["1"])[0][0].startswith("nvidia-smi exited")
+
+
+# -- preflight refusals ------------------------------------------------------------------------------------------
+
+def test_preflight_passes_on_an_idle_host(env):
+    check = env.preflight(env.request())
+    assert check.ok, check.text()
+
+
+def test_preflight_refuses_a_busy_gpu(env):
+    _set_gpus(env.smi_dir, apps=[(UUIDS[1], 999999)])
+    assert "compute process" in _failed(env.preflight(env.request()), "GPUs")[0].detail
+    _set_gpus(env.smi_dir, memory=(0, 5000, 0, 0))
+    assert "memory used 5000" in _failed(env.preflight(env.request()), "GPUs")[0].detail
+
+
+def test_preflight_refuses_when_no_gpu_would_stay_free(env):
+    _set_gpus(env.smi_dir, apps=[(UUIDS[0], 11), (UUIDS[2], 12), (UUIDS[3], 13)])
+    detail = _failed(env.preflight(env.request()), "GPUs")[0].detail
+    assert "would leave 0 idle GPU(s)" in detail
+    # a joint pilot launch on three of four idle GPUs leaves one free; on all four it does not
+    _set_gpus(env.smi_dir)
+    assert env.preflight(env.request(), shared_gpus=["1", "2", "3"]).ok
+    assert _failed(env.preflight(env.request(), shared_gpus=["0", "1", "2", "3"]), "GPUs")
+
+
+def test_a_gpu_assigned_to_a_process_without_a_cuda_context_is_busy(env, tmp_path, monkeypatch):
+    monkeypatch.undo()
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                               env={**os.environ, "CUDA_VISIBLE_DEVICES": "1"})
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and scaling.read_proc(process.pid).argv[:1] != (sys.executable,):
+            time.sleep(0.02)
+        assigned = env.host.assigned()
+        assert process.pid in assigned.get("1", [])
+        problems, _ = scaling.gpu_problems(env.host, env.locks, ["1"])
+        assert any("assigned to process(es)" in p and str(process.pid) in p for p in problems)
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_preflight_refuses_a_gpu_reserved_by_a_live_run(env):
+    owner = scaling.process_record(os.getpid())
+    gpu = env.host.gpus()[1]
+    env.locks.acquire(lambda: ([], [gpu]), run="other", purpose="train", owner=owner)
+    assert "reserved by run 'other'" in _failed(env.preflight(env.request()), "GPUs")[0].detail
+
+
+def test_a_stale_reservation_is_replaced(env):
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    owner = {**scaling.host_identity(), "pid": process.pid, "pgid": process.pid, "sid": process.pid,
+             "start_ticks": 1, "uid": os.getuid(), "argv": []}
+    gpu = env.host.gpus()[1]
+    (env.layout.lock_dir).mkdir(parents=True)
+    env.locks.path(gpu.uuid).write_text(json.dumps({"run": "dead", "owner": owner}))
+    assert env.locks.holder(gpu.uuid) is None
+    assert env.preflight(env.request()).ok
+    mine = scaling.process_record(os.getpid())
+    env.locks.acquire(lambda: ([], [gpu]), run="mine", purpose="train", owner=mine)
+    assert json.loads(env.locks.path(gpu.uuid).read_text())["run"] == "mine"
+    env.locks.release([gpu.uuid], mine)
+    assert not env.locks.path(gpu.uuid).exists()
+
+
+def test_preflight_refuses_an_existing_output_dir(env):
+    request = env.request()
+    request.files.dir.mkdir(parents=True)
+    assert "without run.json" in _failed(env.preflight(request), "run directory")[0].detail
+    check = env.preflight(env.request(run="other_run"))
+    scaling.create_run(env.request(run="other_run"), check)
+    env.request(run="other_run").files.train_dir.mkdir()
+    assert "without a finished train marker" in _failed(env.preflight(env.request(run="other_run")),
+                                                        "run directory")[0].detail
+
+
+def test_preflight_refuses_wrong_parameter_counts(env):
+    wrong = {**scaling.EXPECTED_PARAMETERS[SIZE], "downstream_encoder": 1}
+    env.commands.inspect_config = lambda size: _config_info(size, counts=wrong)
+    assert "expected" in _failed(env.preflight(env.request()), "parameters")[0].detail
+
+
+def test_preflight_refuses_environment_data_git_and_missing_results_root(env, monkeypatch):
+    failing = [sys.executable, "-c", "print('FAIL: mismatch'); raise SystemExit(1)"]
+    env.commands.env_check = failing
+    env.commands.verify_data = failing
+    env.commands.git_state = lambda: ("c0ffee", True)
+    monkeypatch.delenv("MIND_RESULTS_ROOT")
+    check = env.preflight(env.request(expected=env.tmp / "expected.yaml"))
+    assert {c.name for c in check.checks if not c.ok} == {"environment", "data", "git", "evaluation"}
+    assert "mismatch" in _failed(check, "environment")[0].detail
+    request = env.request()
+    request.allow_dirty = True
+    assert not _failed(env.preflight(request), "git")
+
+
+def test_plan_prints_commands_and_writes_nothing(env, capsys):
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "2", "--train-gpu", "1",
+            "--eval-gpus", "2,3", "--milestones", "1", "--eval-tasks", "ec", "--plan",
+            "--outputs-root", str(env.layout.outputs_root), "--log-dir", str(env.layout.log_dir),
+            "--lock-dir", str(env.layout.lock_dir), "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    assert scaling.main(argv, commands=env.commands) == 0
+    text = capsys.readouterr().out
+    assert "--max-epochs 2 --lr 0.00025 --checkpoint-epochs 1,2" in text
+    assert "CUDA_VISIBLE_DEVICES=1" in text and f"GPU 1 ({UUIDS[1]})" in text
+    assert "--compare-to scale6m_s42_lr0.00025_epoch2.random_init" in text and "--gpus 2,3" in text
+    assert "downstream_encoder 5,056,730" in text and "PLAN: nothing was started" in text
+    assert not env.layout.outputs_root.exists() and not env.layout.log_dir.exists()
+    assert not env.layout.lock_dir.exists()
+
+
+# -- the pipeline ----------------------------------------------------------------------------------------------
+
+def test_all_stages_succeed_and_record_their_outputs(env):
+    request = env.request(epochs=2, milestones="1", eval_gpus="2,3")
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    files = request.files
+    assert [files.marker(s)["status"] for s in scaling.STAGES] == ["done"] * 3
+    manifest = json.loads(files.manifest_json.read_text())
+    assert manifest["gpu_uuid"] == UUIDS[1] and manifest["seed"] == 42 and manifest["lr"] == "0.00025"
+    assert manifest["expected_steps"] == 2 * BATCHES and manifest["git_commit"] == "c0ffee"
+    assert manifest["worker"]["pid"] == json.loads((files.train_dir / "process.json").read_text())["pid"]
+    assert Path(manifest["log_path"]).is_file() and manifest["config"]["sha256"] == "0" * 64
+    models = env.layout.outputs_root / "models"
+    assert sorted(p.name for p in models.iterdir()) == ["scale6m_s42_lr0.00025_epoch1", "scale6m_s42_lr0.00025_epoch2"]
+    calls = env.eval_calls()
+    assert [call[:2] for call in calls] == [["--model", "scale6m_s42_lr0.00025_epoch2"],
+                                            ["--model", "scale6m_s42_lr0.00025_epoch1"]]
+    assert calls[0][2:4] == ["--compare-to", "scale6m_s42_lr0.00025_epoch2.random_init"]
+    assert calls[0][calls[0].index("--gpus") + 1] == "2,3" and "--outputs-root" in calls[0]
+    assert json.loads(files.state_json.read_text())["state"] == "done"
+    assert not list(env.layout.lock_dir.glob("*.json"))
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("crash", "exited with code 3"),
+    ("nan", "non-finite"),
+    ("short", "planned 8"),
+    ("nockpt", "epoch-002.ckpt missing"),
+])
+def test_a_failed_training_stops_the_pipeline(env, monkeypatch, mode, reason):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", mode)
+    request = env.request(epochs=2)
+    code, messages = env.drive(request)
+    assert code == 1
+    marker = request.files.marker("train")
+    assert marker["status"] == "failed" and reason in marker["reason"]
+    assert request.files.marker("snapshot") is None and request.files.marker("eval") is None
+    assert not (env.layout.outputs_root / "models").exists() and env.eval_calls() == []
+    state = json.loads(request.files.state_json.read_text())
+    assert state["state"] == "failed" and state["stage"] == "train"
+    assert not list(env.layout.lock_dir.glob("*.json"))
+    # a failed train stage is never re-run in the same directory
+    assert "failed" in _failed(env.preflight(request), "run directory")[0].detail
+
+
+def test_a_failed_snapshot_stops_before_eval_and_changed_content_is_refused(env):
+    request = env.request(epochs=1, stages="train")
+    assert env.drive(request)[0] == 0
+    name = scaling.snapshot_name(request.params.run, 1)
+    (env.layout.outputs_root / "models" / name).mkdir(parents=True)
+    (env.layout.outputs_root / "models" / name / "card.json").write_text(json.dumps({"sha256": "f" * 64}))
+    request = env.request(epochs=1)
+    code, _ = env.drive(request)
+    assert code == 1
+    assert "refusing changed content" in request.files.marker("snapshot")["reason"]
+    assert request.files.marker("eval") is None and env.eval_calls() == []
+
+
+def test_snapshots_are_idempotent(env):
+    request = env.request(epochs=1, stages="train,snapshot")
+    assert env.drive(request)[0] == 0
+    card = env.layout.outputs_root / "models" / scaling.snapshot_name(request.params.run, 1) / "card.json"
+    before = card.read_text()
+    request.files.marker_path("snapshot").unlink()
+    code, messages = env.drive(env.request(epochs=1, stages="snapshot"))
+    assert code == 0 and any("exists with the same sha256, kept" in m for m in messages)
+    assert card.read_text() == before
+
+
+def test_a_failed_eval_is_retried_on_rerun_and_done_stages_are_skipped(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 1
+    assert request.files.marker("eval")["status"] == "failed" and len(env.eval_calls()) == 1
+    assert json.loads(request.files.state_json.read_text())["stage"] == "eval"
+    monkeypatch.setenv("FAKE_EVAL_CODE", "0")
+    train_log = request.files.marker("train")["log"]
+    code, messages = env.drive(env.request(epochs=1))
+    assert code == 0 and len(env.eval_calls()) == 2
+    assert any("stage train: done earlier, skipped" in m for m in messages)
+    assert request.files.marker("train")["log"] == train_log
+    code, messages = env.drive(env.request(epochs=1))
+    assert code == 0 and len(env.eval_calls()) == 2
+
+
+def test_a_changed_parameter_set_is_refused(env):
+    request = env.request(epochs=1, run="fixed_id", stages="train")
+    assert env.drive(request)[0] == 0
+    for changed in (env.request(epochs=1, run="fixed_id", lr=0.0005, stages="snapshot"),
+                    env.request(epochs=2, run="fixed_id", stages="snapshot")):
+        assert "another parameter set" in _failed(env.preflight(changed), "run directory")[0].detail
+    other_config = _config_info()
+    env.commands.inspect_config = lambda size: scaling.ConfigInfo(**{**other_config.__dict__,
+                                                                     "resolved_sha256": "2" * 64})
+    assert "resolved config" in _failed(env.preflight(env.request(epochs=1, run="fixed_id", stages="snapshot")),
+                                        "run directory")[0].detail
+
+
+def test_eval_waits_for_busy_gpus(env):
+    _set_gpus(env.smi_dir, apps=[(UUIDS[2], 31)])
+    request = env.request(epochs=1)
+    waits = []
+
+    def sleep(seconds):
+        waits.append(json.loads(request.files.state_json.read_text())["state"])
+        _set_gpus(env.smi_dir)
+    code, messages = env.drive(request, sleep=sleep)
+    assert code == 0 and waits == ["waiting_for_gpus"]
+    assert any("waiting for GPU(s) 2" in m for m in messages)
+
+
+def test_a_train_stage_that_cannot_reserve_its_gpu_leaves_no_marker(env):
+    request = env.request(epochs=1)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    other = scaling.process_record(os.getpid())
+    gpu = env.host.gpus()[1]
+    env.locks.acquire(lambda: ([], [gpu]), run="other", purpose="train", owner=other)
+    driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+    assert driver.run() == 1
+    assert request.files.marker("train") is None and not request.files.train_dir.exists()
+    assert "not started" in json.loads(request.files.state_json.read_text())["reason"]
+    env.locks.release([gpu.uuid], other)
+    assert env.drive(env.request(epochs=1))[0] == 0
+
+
+def test_sigterm_stops_the_trainer_and_records_the_failure(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
+    request = env.request(epochs=1)
+    timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        code, _ = env.drive(request)
+    finally:
+        timer.cancel()
+    assert code == 143
+    assert request.files.marker("train")["reason"] == "driver terminated by SIGTERM"
+    worker = json.loads(request.files.active_json.read_text())
+    assert scaling.check_process(worker).kind in ("gone", "exited")
+    assert not list(env.layout.lock_dir.glob("*.json"))
+
+
+def test_launch_spawns_the_driver_and_waits_for_its_first_state(env, capsys):
+    request = env.request(epochs=1)
+
+    def spawn(argv, log):
+        assert argv[len(env.commands.driver)] == "drive"
+        code = scaling.main(argv[len(env.commands.driver):], commands=env.commands)
+        assert code == 0
+        return os.getpid()
+    check = env.preflight(request)
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=5) == 0
+    assert "Running: state done" in capsys.readouterr().out
+
+
+def test_the_driver_runs_in_its_own_session(tmp_path):
+    log = tmp_path / "logs" / "driver.log"
+    pid = scaling.spawn_driver([sys.executable, "-c", "import os, time; print(os.getsid(0)); time.sleep(0.3)"], log)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not log.read_text().strip():
+        time.sleep(0.02)
+    assert int(log.read_text().split()[0]) == pid
+    with pytest.raises(FileExistsError):
+        scaling.spawn_driver([sys.executable, "-c", "pass"], log)
+
+
+# -- process identity, status and stop -------------------------------------------------------------------------
+
+def test_process_verdicts_cover_live_reused_mismatched_hidden_and_gone(tmp_path):
+    process, _ = _sleeper(tmp_path)
+    try:
+        record = scaling.process_record(process.pid)
+        assert record["pgid"] == process.pid and record["sid"] == process.pid
+        assert scaling.check_process(record).kind == "alive"
+        assert scaling.check_process({**record, "start_ticks": record["start_ticks"] + 1}).kind == "reused"
+        assert scaling.check_process({**record, "argv": ["other"]}).kind == "mismatch"
+        assert scaling.check_process({**record, "pid_namespace": "pid:[1]"}).kind == "no_view"
+        assert scaling.check_process({**record, "host": "elsewhere"}).kind == "no_view"
+        assert scaling.check_process({**record, "boot_id": "earlier-boot"}).kind == "gone"
+    finally:
+        process.kill()
+        process.wait()
+    assert scaling.check_process(record).kind == "gone"
+
+
+def _running_run(env, process, log):
+    request = env.request(epochs=1)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    files = request.files
+    files.train_dir.mkdir()
+    record = {**scaling.process_record(process.pid), "label": "train", "log": str(log),
+              "gpus": [{"index": "1", "uuid": UUIDS[1]}]}
+    scaling.write_json_atomic(files.active_json, record)
+    scaling.write_json_atomic(files.manifest_json, {"expected_steps": BATCHES, "start_utc": scaling.utc_now()})
+    files.set_state("training", pid=process.pid)
+    return request, record
+
+
+def test_status_verifies_a_live_worker_and_reports_reused_pids(env, tmp_path):
+    process, log = _sleeper(tmp_path)
+    try:
+        request, record = _running_run(env, process, log)
+        _set_gpus(env.smi_dir, apps=[(UUIDS[1], process.pid)])
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0.3)
+        assert verdict == "RUNNING", text
+        assert f"pid {process.pid} on {UUIDS[1]}" in text and "Log progress over 0.3 s: advanced" in text
+        _set_gpus(env.smi_dir, apps=[(UUIDS[3], process.pid)])
+        text, _ = scaling.status_text(env.layout, request.params.run, env.host, interval=0.1)
+        assert "NOT the reserved GPU" in text
+        os.kill(process.pid, signal.SIGSTOP)
+        try:
+            text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0.2)
+        finally:
+            os.kill(process.pid, signal.SIGCONT)
+        assert verdict == "ALIVE_NO_PROGRESS" and f"{process.pid}:T" in text
+        scaling.write_json_atomic(request.files.active_json, {**record, "start_ticks": record["start_ticks"] - 1})
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0.1)
+        assert verdict == "NOT_RUNNING" and "belongs to another process" in text
+        scaling.write_json_atomic(request.files.active_json, {**record, "pid_namespace": "pid:[1]"})
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0.1)
+        assert verdict == "UNVERIFIED" and "not verified" in text  # main-ready: allow status verdict under test
+    finally:
+        process.kill()
+        process.wait()
+    scaling.write_json_atomic(request.files.active_json, record)
+    request.files.mark("train", "failed", "trainer exited with code -9")
+    request.files.set_state("failed", stage="train", reason="trainer exited with code -9")
+    assert scaling.status_text(env.layout, request.params.run, env.host, interval=0.1)[1] == "FAILED"
+
+
+def test_stop_terminates_only_a_verified_group(env, tmp_path):
+    process, log = _sleeper(tmp_path)
+    try:
+        request, record = _running_run(env, process, log)
+        messages = []
+        scaling.write_json_atomic(request.files.active_json, {**record, "start_ticks": record["start_ticks"] + 7})
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append) == 0
+        assert process.poll() is None and "not running (reused" in messages[0]
+        scaling.write_json_atomic(request.files.active_json, {**record, "argv": ["python", "something-else"]})
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append) == 2
+        assert process.poll() is None and messages[-1].startswith("REFUSED")
+        scaling.write_json_atomic(request.files.active_json, {**record, "pid_namespace": "pid:[1]"})
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append) == 2
+        assert process.poll() is None
+        scaling.write_json_atomic(request.files.active_json, record)
+        messages.clear()
+        assert scaling.stop_run(env.layout, request.params.run, env.host, timeout=10, poll=0.05,
+                                out=messages.append) == 0
+        assert process.wait(timeout=10) == -signal.SIGTERM
+        assert any(m.startswith("SIGTERM -> active process") for m in messages)
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append) == 0
+        assert "nothing to stop" in messages[-1]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_stop_escalates_to_kill_for_a_group_that_ignores_term(env, tmp_path):
+    log = tmp_path / "stubborn.log"
+    with open(log, "w") as handle:
+        process = subprocess.Popen([sys.executable, "-c", "import signal, time\nsignal.signal(signal.SIGTERM, "
+                                    "signal.SIG_IGN)\nprint('ready', flush=True)\nwhile True: time.sleep(0.05)"],
+                                   stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "ready" not in log.read_text():
+        time.sleep(0.02)
+    try:
+        request, _ = _running_run(env, process, log)
+        messages = []
+        assert scaling.stop_run(env.layout, request.params.run, env.host, timeout=0.5, poll=0.05,
+                                out=messages.append) == 0
+        assert process.wait(timeout=10) == -signal.SIGKILL
+        assert any(m.startswith("SIGKILL -> active process") for m in messages)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+# -- pilot -----------------------------------------------------------------------------------------------------
+
+def _pilot_run(env, lr, final_val, *, done=True):
+    request = env.request(epochs=1, lr=lr, stages="train", pilot=True)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    train = request.files.train_dir
+    (train / "csv_logs" / "version_0").mkdir(parents=True)
+    with open(train / "csv_logs" / "version_0" / "metrics.csv", "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["epoch", "step", "train_total_loss_step", "val_total_loss"])
+        writer.writeheader()
+        writer.writerows([{"epoch": 0, "step": s, "train_total_loss_step": 1.0, "val_total_loss": ""}
+                          for s in range(BATCHES)] + [{"epoch": 0, "step": BATCHES - 1, "val_total_loss": final_val}])
+    (train / "process.json").write_text(json.dumps({"argv": ["train", "--lr", scaling.lr_text(lr),
+                                                             "--max-epochs", "1"]}))
+    if done:
+        request.files.mark("train", "done")
+    return request
+
+
+def test_pilot_pick_prefers_the_lower_learning_rate_on_ties_and_flags_the_grid_edge(env):
+    for lr, val in ((0.000125, 0.9), (0.00025, 0.5), (0.0005, 0.5)):
+        _pilot_run(env, lr, val)
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0
+    assert messages[-1].startswith("CHOSEN_LR 0.00025")
+    _pilot_run(env, 0.001, 0.1)
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 3
+    assert messages[-2].startswith("CHOSEN_LR 0.001") and messages[-1].startswith("EDGE")
+
+
+def test_pilot_pick_refuses_unfinished_and_failed_runs(env):
+    _pilot_run(env, 0.00025, 0.5)
+    _pilot_run(env, 0.0005, 0.4, done=False)
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    assert "without a finished train stage" in messages[-1]
+    scaling.RunFiles(env.layout.run_dir("pilot6m_s42_lr0.0005", pilot=True)).mark("train", "failed", "crash")
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0
+    assert messages[-1].startswith("CHOSEN_LR 0.00025")
+    assert scaling.pilot_pick(env.layout, "30m", 42, out=messages.append) == 1
+
+
+def test_pilot_launches_one_training_only_run_per_gpu(env):
+    launched = []
+
+    def spawn(argv, log):
+        launched.append(argv)
+        scaling.main(argv[len(env.commands.driver):], commands=env.commands)
+        return os.getpid()
+    common = ["--size", SIZE, "--seed", "42", "--epochs", "1", "--outputs-root", str(env.layout.outputs_root),
+              "--log-dir", str(env.layout.log_dir), "--lock-dir", str(env.layout.lock_dir),
+              "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    with pytest.raises(SystemExit):
+        scaling.build_parser().parse_args(["pilot"])
+    assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "--gpus", "1"] + common, commands=env.commands) == 2
+    assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "0.004", "0.008", "--gpus", "0", "1", "2", "3"]
+                        + common, commands=env.commands, spawn=spawn) == 2
+    assert launched == []
+    assert scaling.main(["pilot", "--lrs", "0.001", "0.002", "--gpus", "1", "2"] + common, commands=env.commands,
+                        spawn=spawn) == 0
+    assert [argv[argv.index("--train-gpu") + 1] for argv in launched] == ["1", "2"]
+    assert all("--pilot" in argv and argv[argv.index("--stages") + 1] == "train" for argv in launched)
+    for lr in ("0.001", "0.002"):
+        files = scaling.RunFiles(env.layout.run_dir(f"pilot6m_s42_lr{lr}", pilot=True))
+        assert files.done("train") and files.marker("snapshot") is None
+
+
+# -- end to end: a detached driver process -----------------------------------------------------------------------
+
+DRIVER_WRAPPER = r'''
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["SCALING_TEST_REPO"])
+from core import scaling
+
+scaling.GpuHost.assigned = lambda self, proc=None: {}
+
+setup = json.loads(os.environ["SCALING_TEST_SETUP"])
+
+
+def info(size):
+    return scaling.ConfigInfo(path=f"core/pretraining_config_scale_{size}.yaml", sha256="0" * 64,
+                              resolved_sha256="1" * 64, parameter_counts=scaling.EXPECTED_PARAMETERS[size],
+                              batches_per_epoch=setup["batches"], checkpoint_every_n_epochs=0)
+
+
+def progress(path):
+    record = json.loads(Path(path).read_text())
+    return record["epoch"], record["global_step"]
+
+
+def snapshot(ckpt, name, *, root, config_path, notes):
+    destination = Path(root) / "models" / name
+    destination.mkdir(parents=True)
+    (destination / "card.json").write_text(json.dumps({"sha256": scaling.sha256_file(ckpt)}))
+    return destination
+
+
+commands = scaling.Commands(train=[sys.executable, setup["trainer"]], run_all=[sys.executable, setup["run_all"]],
+                            env_check=[sys.executable, "-c", "pass"], snapshot=snapshot, inspect_config=info,
+                            checkpoint_progress=progress, git_state=lambda: ("c0ffee", False),
+                            driver=[sys.executable, os.path.abspath(__file__)])
+sys.exit(scaling.main(sys.argv[1:], commands=commands))
+'''
+
+
+@pytest.fixture
+def detached(env, monkeypatch):
+    wrapper = env.tmp / "scripts" / "driver_wrapper.py"
+    wrapper.write_text(DRIVER_WRAPPER)
+    monkeypatch.setenv("SCALING_TEST_REPO", str(scaling.REPO_ROOT))
+    monkeypatch.setenv("SCALING_TEST_SETUP", json.dumps({
+        "batches": BATCHES, "trainer": env.commands.train[1], "run_all": env.commands.run_all[1]}))
+    env.commands.driver = [sys.executable, str(wrapper)]
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "1", "--train-gpu", "1",
+            "--eval-gpus", "2", "--eval-tasks", "ec", "--heads", "linear,mlp", "--ready-timeout", "60",
+            "--outputs-root", str(env.layout.outputs_root), "--log-dir", str(env.layout.log_dir),
+            "--lock-dir", str(env.layout.lock_dir), "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
+    files = scaling.RunFiles(env.layout.run_dir("scale6m_s42_lr0.00025", pilot=False))
+    yield argv, files
+    for path in (files.active_json, files.driver_json):
+        record = scaling.read_json(path)
+        if record and scaling.check_process(record).kind == "alive":
+            os.killpg(record["pgid"], signal.SIGKILL)
+
+
+def _wait_for(predicate, timeout=60.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_detached_driver_runs_every_stage(env, detached, capsys):
+    argv, files = detached
+    assert scaling.main(argv, commands=env.commands) == 0
+    assert _wait_for(lambda: (scaling.read_json(files.state_json) or {}).get("state") in ("done", "failed"))
+    state = scaling.read_json(files.state_json)
+    assert state["state"] == "done", (state, sorted(env.layout.log_dir.iterdir()))
+    driver = scaling.read_json(files.driver_json)
+    assert driver["pid"] == driver["pgid"] == driver["sid"] and driver["ended_utc"]
+    assert len(env.eval_calls()) == 1 and not list(env.layout.lock_dir.glob("*.json"))
+    assert "Run scale6m_s42_lr0.00025: driver pid" in capsys.readouterr().out
+
+
+def test_detached_driver_status_and_stop(env, detached, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
+    argv, files = detached
+    assert scaling.main(argv, commands=env.commands) == 0
+    assert scaling.read_json(files.state_json)["state"] == "training"
+    worker = scaling.read_json(files.active_json)
+    assert worker["pid"] == worker["pgid"] and worker["argv"][-1] == str(files.train_dir)
+    assert json.loads(env.locks.path(UUIDS[1]).read_text())["run"] == "scale6m_s42_lr0.00025"
+    _set_gpus(env.smi_dir, apps=[(UUIDS[1], worker["pid"])])
+    text, verdict = scaling.status_text(env.layout, "scale6m_s42_lr0.00025", env.host, interval=0.5)
+    assert verdict == "RUNNING", text
+    assert "Driver: alive" in text
+    messages = []
+    assert scaling.stop_run(env.layout, "scale6m_s42_lr0.00025", env.host, timeout=30, poll=0.1,
+                            out=messages.append) == 0, messages
+    assert _wait_for(lambda: (scaling.read_json(files.state_json) or {}).get("state") == "failed")
+    assert files.marker("train")["status"] == "failed"
+    assert scaling.check_process(worker).kind == "gone"
+    assert not list(env.layout.lock_dir.glob("*.json"))
+    text, verdict = scaling.status_text(env.layout, "scale6m_s42_lr0.00025", env.host, interval=0.1)
+    assert verdict == "FAILED"

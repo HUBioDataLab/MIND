@@ -147,3 +147,34 @@ def test_pilot_summary_and_scale_eta_targets():
     for args in (["pilot-summary"], ["scale-eta"]):
         result = subprocess.run(["make", "--no-print-directory", *args], cwd=REPO, capture_output=True, text=True)
         assert result.returncode != 0 and "ERROR: set" in result.stdout + result.stderr
+
+
+def test_scaling_targets():
+    run = _make("-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=100", "TRAIN_GPU=3", "EVAL_GPUS=4,5",
+                "MILESTONES=25 50 75", "RUN=custom_id", "STAGES=train,snapshot", "EXPECTED=/r/expected.yaml",
+                "BENCH=/r/bench.json", "PLAN=1")
+    assert "python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100" in run
+    assert "--train-gpu 3 --eval-gpus 4,5" in run and '--milestones "25 50 75"' in run
+    assert '--eval-tasks "all"' in run and "--heads linear,mlp,finetune" in run
+    assert '--run "custom_id"' in run and "--stages train,snapshot" in run and "--plan" in run
+    assert '--expected "/r/expected.yaml"' in run and '--bench "/r/bench.json"' in run
+    assert 'CUDA_VISIBLE_DEVICES=""' in run and "MIND_RESULTS_ROOT=" in run and "--log-dir logs/" in run
+    default = _make("-n", "scale-run", "SIZE=6m", "SEED=1", "LR=0.001", "EPOCHS=10", "HEADS=linear",
+                    "EVAL_TASKS=molnet", "OUTPUTS_ROOT=/o", "MIND_GPU_LOCK_DIR=/locks")
+    assert "--heads linear " in default and '--eval-tasks "molnet"' in default and "--plan" not in default
+    assert '--outputs-root "/o"' in default and '--lock-dir "/locks"' in default
+    status = _make("-n", "scale-status", "RUN=custom_id", "BENCH=/r/bench.json")
+    assert 'core.scaling status --run "custom_id" --bench "/r/bench.json"' in status
+    assert 'core.scaling stop --run "custom_id"' in _make("-n", "scale-stop", "RUN=custom_id")
+    pilot = _make("-n", "scale-pilot", "SIZE=30m", "LRS=0.000125 0.00025 0.0005", "GPUS=1 2 3", "EPOCHS=10",
+                  "SEED=42", "PLAN=1")
+    assert "core.scaling pilot --size 30m --seed 42 --epochs 10 --lrs 0.000125 0.00025 0.0005 --gpus 1 2 3" in pilot
+    assert "--plan" in pilot
+    pick = _make("-n", "scale-pilot-pick", "SIZE=30m", "SEED=42")
+    assert "core.scaling pilot-pick --size 30m --seed 42" in pick
+    help_text = _make("help")
+    assert "scale-run" in help_text and "scale-pilot" in help_text and "scale-status" in help_text
+    for args in (["scale-run", "SIZE=30m"], ["scale-status"], ["scale-stop"], ["scale-pilot", "SIZE=30m"],
+                 ["scale-pilot-pick"]):
+        result = subprocess.run(["make", "--no-print-directory", *args], cwd=REPO, capture_output=True, text=True)
+        assert result.returncode != 0 and "ERROR: set" in result.stdout + result.stderr
