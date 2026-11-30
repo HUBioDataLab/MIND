@@ -250,6 +250,72 @@ def _checkpoint_parameter_names(model_cls, checkpoint, state_keys):
     return [name for name, _ in source.named_parameters()]
 
 
+def epoch_lr_factor(epoch: int, total_epochs: int, warmup_fraction: float = 0.1) -> float:
+    """Per-epoch LR factor: stepped linear warmup, then cosine towards 0.1x."""
+    warmup_epochs = max(1, int(total_epochs * warmup_fraction))
+    if epoch < warmup_epochs:
+        return float(epoch + 1) / float(warmup_epochs)
+    progress = (epoch - warmup_epochs) / max(1, (total_epochs - warmup_epochs))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return 0.1 + 0.9 * cosine
+
+
+def step_warmup_steps(total_steps: int, warmup_fraction: float) -> int:
+    if warmup_fraction <= 0.0:
+        return 0
+    return max(1, int(total_steps * warmup_fraction))
+
+
+def step_lr_factor(step: int, total_steps: int, warmup_steps: int) -> float:
+    """LR factor used by optimizer step ``step`` (zero-based).
+
+    Linear warmup reaches 1.0 at step ``warmup_steps - 1``; the cosine then ends at
+    exactly 0.1x on the last step ``total_steps - 1`` and stays there if training runs longer.
+    """
+    if step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    progress = min(1.0, (step - warmup_steps + 1) / max(1, total_steps - warmup_steps))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return 0.1 + 0.9 * cosine
+
+
+def resolve_total_optimizer_steps(trainer) -> int:
+    """Optimizer steps of the whole run as the trainer resolves them (max_steps caps epochs)."""
+    if trainer is None:
+        raise RuntimeError("lr_schedule_interval=step needs the model to be attached to a Trainer")
+    total = trainer.estimated_stepping_batches
+    if not math.isfinite(total) or int(total) < 1:
+        raise ValueError(f"cannot build a step LR schedule: the trainer resolves {total!r} optimizer steps")
+    return int(total)
+
+
+def build_lr_scheduler(optimizer, config, trainer=None) -> dict:
+    """Lightning scheduler config for ``config.lr_schedule_interval`` (epoch or step)."""
+    interval = getattr(config, "lr_schedule_interval", "epoch")
+    fraction = float(getattr(config, "lr_warmup_fraction", 0.1))
+    if interval == "epoch":
+        total_epochs = getattr(config, "max_epochs", 100)
+        lr_lambda = lambda epoch: epoch_lr_factor(epoch, total_epochs, fraction)
+    elif interval == "step":
+        total_steps = resolve_total_optimizer_steps(trainer)
+        warmup_steps = step_warmup_steps(total_steps, fraction)
+        lr_lambda = lambda step: step_lr_factor(step, total_steps, warmup_steps)
+        print(f"LR schedule: per step, total_steps={total_steps}, warmup_steps={warmup_steps}, floor=0.1x")
+    else:
+        raise ValueError(f"lr_schedule_interval must be 'epoch' or 'step', got {interval!r}")
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+    return {"scheduler": scheduler, "interval": interval, "monitor": config.monitor_loss_name}
+
+
+def gradient_norm_fp32(parameters) -> Optional[torch.Tensor]:
+    """Global L2 norm of all gradients in FP32 as one tensor (no host synchronization)."""
+    grads = [p.grad.detach() for p in parameters if p.grad is not None]
+    if not grads:
+        return None
+    norms = torch._foreach_norm(grads, 2, dtype=torch.float32)
+    return torch.linalg.vector_norm(torch.stack(norms), 2)
+
+
 class PretrainingESAModel(pl.LightningModule):
     """
     Universal pretraining ESA model for all molecular systems.
@@ -1948,12 +2014,19 @@ class PretrainingESAModel(pl.LightningModule):
         return outputs
 
     def on_before_optimizer_step(self, optimizer):
-        total_norm = 0.0
-        for p in self.parameters():
-            if p.grad is not None:
-                total_norm += p.grad.data.norm(2).item() ** 2
-        total_norm = total_norm ** 0.5
-        self.log("grad_norm_before_clip", total_norm, on_step=True, logger=True)
+        # Lightning calls this hook before it clips, so the norm is the raw one.
+        total_norm = gradient_norm_fp32(self.parameters())
+        if total_norm is None:
+            total_norm = torch.zeros((), dtype=torch.float32, device=self.device)
+        self.last_grad_norm = total_norm.detach()
+        self.log("grad_norm_before_clip", total_norm, on_step=True, logger=True, batch_size=1)
+        trainer = self._trainer
+        clip_val = getattr(trainer, "gradient_clip_val", None) if trainer is not None else None
+        algorithm = getattr(trainer, "gradient_clip_algorithm", None) if trainer is not None else None
+        if clip_val and (algorithm is None or algorithm == "norm"):
+            clipped = (total_norm > float(clip_val)).float()
+            self.last_grad_clipped = clipped.detach()
+            self.log("grad_clipped", clipped, on_step=True, on_epoch=True, logger=True, batch_size=1)
 
     def configure_optimizers(self):
         optimizer = bnb.optim.AdamW8bit(
@@ -1961,19 +2034,9 @@ class PretrainingESAModel(pl.LightningModule):
             lr=self.config.lr,
             weight_decay=self.config.optimiser_weight_decay,
         )
-
-        total_epochs = getattr(self.config, 'max_epochs', 100)
-        warmup_epochs = max(1, int(total_epochs * 0.1))
-
-        def lr_lambda(current_epoch: int):
-            if current_epoch < warmup_epochs:
-                return float(current_epoch + 1) / float(warmup_epochs)
-            progress = (current_epoch - warmup_epochs) / max(1, (total_epochs - warmup_epochs))
-            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-            return 0.1 + 0.9 * cosine
-
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
-        return [optimizer], [{"scheduler": scheduler, "interval": "epoch", "monitor": self.config.monitor_loss_name}]
+        interval = getattr(self.config, "lr_schedule_interval", "epoch")
+        trainer = self.trainer if interval == "step" else None
+        return [optimizer], [build_lr_scheduler(optimizer, self.config, trainer)]
 
     def get_embeddings(self, batch):
         """Get embeddings for downstream tasks (no gradient)."""

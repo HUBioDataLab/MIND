@@ -252,6 +252,16 @@ class PretrainingConfig:
     set_max_items: int = 0
     early_stopping_patience: int = 30
     optimiser_weight_decay: float = 1e-10
+    # Learning-rate schedule: linear warmup over lr_warmup_fraction of the run, then cosine
+    # to 0.1x. "epoch" steps it once per epoch; "step" once per optimizer step, with the
+    # total from the resolved trainer.
+    lr_schedule_interval: str = "epoch"
+    lr_warmup_fraction: float = 0.1
+    # Extra checkpoints next to best and last. Epoch milestones count completed epochs
+    # (epoch-NNN.ckpt), step milestones count optimizer steps (step-NNNNNNNN.ckpt).
+    checkpoint_every_n_epochs: int = 0
+    checkpoint_milestone_epochs: Optional[List[int]] = None
+    checkpoint_milestone_steps: Optional[List[int]] = None
     num_workers: int = 4
     mlp_hidden_size: int = 512
     mlp_type: str = "standard"
@@ -407,11 +417,44 @@ def check_yaml_keys(config_dict: dict, source) -> None:
         )
 
 
+LR_SCHEDULE_INTERVALS = ("epoch", "step")
+
+
+def _milestone_list(value, name: str) -> List[int]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{name} must be a list of positive integers, got {value!r}")
+    for item in value:
+        if type(item) is not int or item < 1:
+            raise ValueError(f"{name} must hold positive integers, got {item!r}")
+    if len(set(value)) != len(value):
+        raise ValueError(f"{name} has duplicate entries: {list(value)}")
+    return sorted(value)
+
+
+def validate_schedule_and_checkpoint_fields(config) -> None:
+    """Check the LR-schedule and milestone-checkpoint fields in place (lists come back sorted)."""
+    interval = getattr(config, "lr_schedule_interval", "epoch")
+    if interval not in LR_SCHEDULE_INTERVALS:
+        raise ValueError(f"lr_schedule_interval must be one of {LR_SCHEDULE_INTERVALS}, got {interval!r}")
+    fraction = getattr(config, "lr_warmup_fraction", 0.1)
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 <= fraction < 1.0:
+        raise ValueError(f"lr_warmup_fraction must be a number in [0, 1), got {fraction!r}")
+    config.lr_warmup_fraction = float(fraction)
+    every = getattr(config, "checkpoint_every_n_epochs", 0)
+    if type(every) is not int or every < 0:
+        raise ValueError(f"checkpoint_every_n_epochs must be a non-negative integer, got {every!r}")
+    for name in ("checkpoint_milestone_epochs", "checkpoint_milestone_steps"):
+        setattr(config, name, _milestone_list(getattr(config, name, None), name))
+
+
 def create_pretraining_config(**kwargs) -> PretrainingConfig:
     """Create a PretrainingConfig with optional keyword overrides."""
     config = PretrainingConfig()
     for key, value in kwargs.items():
         setattr(config, key, value)
+    validate_schedule_and_checkpoint_fields(config)
     if config.esa_packed_rows and getattr(config, "use_equivariant_features", False):
         raise ValueError("esa_packed_rows is not supported with use_equivariant_features")
     if config.esa_packed_rows and getattr(config, "use_distance_bias", False):
