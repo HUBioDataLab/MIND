@@ -26,13 +26,17 @@ the run when its failure fraction exceeds ``--max-failure-fraction``.
 
 Books. ``raw records = rejected + failed + built`` must hold exactly, the number of
 chunk directories must equal the plan, and the built plus failed records of every chunk
-must be exactly its planned records. ``--verify-only`` re-runs that check from the files.
+must be exactly its planned records. ``--verify-only`` re-runs that check from the files: the
+plan must match its recorded hash, plan and rejected ids must cover every raw record exactly
+once, and a chunk whose sidecar records ``pt_sha256`` must match it.
 
 Layout. Chunks are written as ``<dest>_<split>_chunk_NNN/processed/`` in the stored-edge
 layout of the UniMol/COCONUT route (``cache_to_pyg``: radius edges, ``bond_edge_index``),
-plus the metadata sidecar. Writes are atomic (``.partial`` then rename), existing chunks
-are never rewritten, and a restart resumes only when the recorded plan and parameters
-are identical.
+plus the metadata sidecar. Writes are atomic (a staging directory of the writer,
+``<chunk>.partial-<random>``, then rename), existing chunks are never rewritten, and a restart
+resumes only when the recorded plan and parameters are identical. One build per destination
+prefix: a build holds ``<dest>_build.lock`` exclusively and removes staging directories that
+interrupted writers left behind; ``--verify-only`` takes it shared.
 
 Example (detached, survives logout):
     setsid nohup python -u -m data_loading.build_coconut --input <coconut.sdf|coconut.zip> \\
@@ -42,6 +46,7 @@ Example (detached, survives logout):
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 import io
@@ -51,6 +56,7 @@ import platform
 import random
 import shutil
 import sys
+import tempfile
 import time
 import zipfile
 from collections import Counter, deque
@@ -93,6 +99,7 @@ REASON_NAMES = {1: "too_few_heavy_atoms", 2: "disallowed_element", 3: "flat_2d_c
 REJECTED_SPLIT = 255
 
 PLAN_COLUMNS = ["record", "split", "chunk", "position", "molecule", "conformer"]
+STAGING_MARKER = ".partial-"  # <chunk dir name>.partial-<random>: the staging directory of one writer
 
 
 class BuildVerificationError(RuntimeError):
@@ -476,11 +483,21 @@ def write_stored_edge_chunk(samples: list, chunk_dir: Path, *, record_ids: list[
         raise FileExistsError(f"refusing to overwrite {chunk_dir}")
     if not samples:
         raise ValueError(f"{chunk_dir}: no samples to write")
-    partial = chunk_dir.with_name(chunk_dir.name + ".partial")
-    if partial.exists():
-        shutil.rmtree(partial)
+    # A staging directory of this call only: another writer's staging is never touched.
+    partial = Path(tempfile.mkdtemp(prefix=f"{chunk_dir.name}{STAGING_MARKER}", dir=chunk_dir.parent))
+    try:
+        written = _write_staged_chunk(samples, chunk_dir, partial, record_ids=record_ids,
+                                      extra_metadata=extra_metadata)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    return written
+
+
+def _write_staged_chunk(samples: list, chunk_dir: Path, partial: Path, *, record_ids: list[int],
+                        extra_metadata: dict) -> dict:
     processed = partial / "processed"
-    processed.mkdir(parents=True)
+    processed.mkdir()
     stem = chunk_dir.name
     data, slices, _ = collate(samples[0].__class__, data_list=samples, increment=False, add_batch=False)
     pt_path = processed / f"{stem}.pt"
@@ -500,6 +517,7 @@ def write_stored_edge_chunk(samples: list, chunk_dir: Path, *, record_ids: list[
         "total_atoms": sum(entry["num_atoms"] for entry in records),
         "total_edges": sum(entry["num_edges"] for entry in records),
         "pt_bytes": pt_path.stat().st_size,
+        "pt_sha256": _sha256(pt_path),
         "samples": records,
         **extra_metadata,
     }
@@ -509,6 +527,8 @@ def write_stored_edge_chunk(samples: list, chunk_dir: Path, *, record_ids: list[
     reloaded_data, reloaded_slices = torch.load(pt_path, weights_only=False, mmap=True)
     if len(reloaded_slices["pos"]) - 1 != len(samples) or len(reloaded_data.mol_id) != len(samples):
         raise ValueError(f"{partial}: written chunk failed reload verification")
+    if chunk_dir.exists():
+        raise FileExistsError(f"refusing to overwrite {chunk_dir}")
     os.replace(partial, chunk_dir)
     return {
         "samples": len(samples),
@@ -586,12 +606,49 @@ def _chunk_files(chunk_dir: Path) -> tuple[Path, Path]:
     return pts[0], sidecar
 
 
+def _record_coverage_errors(plan: pd.DataFrame, rejected: pd.DataFrame, raw_records: int) -> list[str]:
+    """Plan and rejected rows together must name every raw record ``0 .. raw_records - 1`` exactly once."""
+    columns = []
+    for name, frame in (("plan", plan), ("rejected list", rejected)):
+        values = frame["record"]
+        if len(values) and not pd.api.types.is_integer_dtype(values):
+            return [f"{name} record ids are not integers"]
+        columns.append(values.to_numpy(dtype=np.int64))
+    records = np.concatenate(columns)
+    outside = int(((records < 0) | (records >= raw_records)).sum())
+    counts = np.bincount(records[(records >= 0) & (records < raw_records)], minlength=raw_records)
+    duplicated, missing = int((counts > 1).sum()), int((counts == 0).sum())
+    if outside or duplicated or missing:
+        return [f"plan and rejected record ids must cover 0..{raw_records - 1} exactly once: {outside} outside "
+                f"that range, {duplicated} listed more than once, {missing} missing"]
+    return []
+
+
+def _plan_position_errors(plan: pd.DataFrame) -> list[str]:
+    """Chunks of a split are numbered 0..k-1 and positions inside a chunk are 0..n-1."""
+    errors = []
+    ordered = plan.sort_values(["split", "chunk", "position"], kind="stable")
+    expected = ordered.groupby(["split", "chunk"], sort=False).cumcount().to_numpy()
+    if not np.array_equal(ordered["position"].to_numpy(), expected):
+        errors.append("plan positions are not 0..n-1 inside every chunk")
+    for split, chunks in plan.groupby("split")["chunk"]:
+        numbers = sorted(set(int(value) for value in chunks))
+        if numbers != list(range(len(numbers))):
+            errors.append(f"plan chunks of {split} are not numbered 0..{len(numbers) - 1}")
+    return errors
+
+
 def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = None,
-                 reason_names: dict = REASON_NAMES, label: str = "COCONUT") -> dict:
+                 reason_names: dict = REASON_NAMES, label: str = "COCONUT", require_payload_digest: bool = False,
+                 source_key: Optional[str] = None, expected_source: Optional[dict] = None) -> dict:
     """Check the finished build against its plan and record books; raise on any gap.
 
-    Reads only files: the manifest (raw count, parameters), the plan, the rejected list and
-    every chunk directory with its sidecar. Returns the reconciliation report.
+    Reads only files: the manifest (raw count, parameters, plan hash), the plan, the rejected list and
+    every chunk directory with its sidecar. The plan must hash to the recorded ``plan_sha256``; plan and
+    rejected ids must cover every raw record exactly once; chunk positions must be complete; every
+    chunk's ``.pt`` must match the ``pt_sha256`` of its sidecar (required with ``require_payload_digest``)
+    and, with ``expected_source``, its ``source_key`` provenance must agree on those fields. Returns the
+    reconciliation report.
     """
     manifest_path = Path(f"{dest_prefix}_build_manifest.json")
     if not manifest_path.exists():
@@ -599,7 +656,10 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
     manifest = json.loads(manifest_path.read_text())
     errors: list[str] = []
 
-    plan = pd.read_csv(Path(f"{dest_prefix}_plan.csv.gz"), dtype={"molecule": str})
+    plan_bytes = Path(f"{dest_prefix}_plan.csv.gz").read_bytes()
+    if hashlib.sha256(plan_bytes).hexdigest() != manifest.get("plan_sha256"):
+        errors.append(f"plan file hash differs from the manifest's plan_sha256 {manifest.get('plan_sha256')}")
+    plan = pd.read_csv(io.BytesIO(plan_bytes), compression="gzip", dtype={"molecule": str})
     rejected = pd.read_csv(Path(f"{dest_prefix}_rejected.csv"))
     raw_records = int(manifest["counts"]["raw_records"])
     check_no_molecule_in_two_splits(plan)
@@ -607,8 +667,8 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
         errors.append(
             f"plan ({len(plan)}) + rejected ({len(rejected)}) != raw records ({raw_records})"
         )
-    if plan["record"].duplicated().any() or set(plan["record"]) & set(rejected["record"]):
-        errors.append("a raw record appears more than once in the plan and the rejected list")
+    errors += _record_coverage_errors(plan, rejected, raw_records)
+    errors += _plan_position_errors(plan)
     rejected_by_reason = {
         reason: int(count) for reason, count in rejected["reason"].value_counts().items()
     }
@@ -635,6 +695,7 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
                          "built": 0, "failed": 0} for split in SPLITS}
     failures_rows = []
     pt_bytes_total = 0
+    chunk_git_shas = set()
     for (split, chunk), records in sorted(planned.items()):
         per_split[split]["planned_records"] += len(records)
         per_split[split]["chunks_planned"] += 1
@@ -648,10 +709,24 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
             continue
         metadata = json.loads(sidecar.read_text())
         per_split[split]["chunks_built"] += 1
-        built = {int(entry["record"]) for entry in metadata["samples"]}
-        failed = {int(entry["record"]) for entry in metadata["failures"]}
+        built_list = [int(entry["record"]) for entry in metadata["samples"]]
+        failed_list = [int(entry["record"]) for entry in metadata["failures"]]
+        built, failed = set(built_list), set(failed_list)
+        if len(built) != len(built_list) or len(failed) != len(failed_list):
+            errors.append(f"{chunk_dir.name}: a record is listed twice among the built or the failed records")
         if metadata["split"] != split or metadata["chunk"] != chunk:
             errors.append(f"{chunk_dir.name}: sidecar split/chunk does not match its directory")
+        if metadata.get("pt_sha256") is None:
+            if require_payload_digest:
+                errors.append(f"{chunk_dir.name}: sidecar records no payload digest (pt_sha256)")
+        elif _sha256(pt_path) != metadata["pt_sha256"]:
+            errors.append(f"{chunk_dir.name}: .pt content differs from the digest recorded at write time")
+        if source_key is not None:
+            source = metadata.get(source_key) or {}
+            chunk_git_shas.add(str(source.get("git_sha")))
+            wrong = sorted(key for key, value in (expected_source or {}).items() if source.get(key) != value)
+            if wrong:
+                errors.append(f"{chunk_dir.name}: build provenance differs from the manifest on {wrong}")
         if built & failed or (built | failed) != records:
             errors.append(
                 f"{chunk_dir.name}: built {len(built)} + failed {len(failed)} records do not equal "
@@ -698,12 +773,56 @@ def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = N
         "chunks_planned": chunks_planned, "chunks_built": chunks_built,
         "unique_molecules": int(plan["molecule"].nunique()),
         "pt_bytes": pt_bytes_total, "per_split": per_split, "failures": failures_rows,
+        **({"chunk_git_shas": sorted(chunk_git_shas)} if source_key is not None else {}),
     }
 
 
 # ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
+
+class PrefixLockedError(RuntimeError):
+    """Another process holds the build lock of the destination prefix."""
+
+
+def lock_prefix(dest_prefix: Path, *, shared: bool = False):
+    """Hold ``<dest_prefix>_build.lock``: exclusive for a build (one writer per prefix), shared for verification.
+
+    Returns the open lock file (``None`` for a shared lock when no lock file exists); the lock lasts until
+    it is closed or the process exits. Raises ``PrefixLockedError`` when another process holds a
+    conflicting lock.
+    """
+    path = Path(f"{dest_prefix}_build.lock")
+    if shared and not path.exists():
+        return None  # no build has run at this prefix with a lock; verification writes nothing
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "r" if shared else "a+")
+    try:
+        fcntl.flock(handle.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise PrefixLockedError(
+            f"{path} is held by another process: a build of {dest_prefix} is running "
+            "(one writer per destination prefix)"
+        ) from None
+    except OSError:
+        handle.close()
+        raise
+    return handle
+
+
+def remove_stale_staging(dest_prefix: Path) -> list[Path]:
+    """Remove staging directories left by interrupted writers; call only while holding the exclusive lock."""
+    prefix_name = Path(dest_prefix).name
+    stale = sorted(
+        path for split in SPLITS
+        for path in Path(dest_prefix).parent.glob(f"{prefix_name}_{split}_chunk_*{STAGING_MARKER}*")
+        if path.is_dir()
+    )
+    for path in stale:
+        shutil.rmtree(path)
+    return stale
+
 
 def _atomic_json(path: Path, payload: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
@@ -773,6 +892,17 @@ def _parameters(args: argparse.Namespace) -> dict:
 
 
 def run_build(args: argparse.Namespace) -> int:
+    """Build under the exclusive lock of the destination prefix (one writer per prefix)."""
+    lock = lock_prefix(args.dest_prefix)
+    try:
+        for path in remove_stale_staging(args.dest_prefix):
+            print(f"Removed the staging directory of an interrupted writer: {path}", flush=True)
+        return _run_build_locked(args)
+    finally:
+        lock.close()
+
+
+def _run_build_locked(args: argparse.Namespace) -> int:
     dest_prefix: Path = args.dest_prefix
     manifest_path = Path(f"{dest_prefix}_build_manifest.json")
     if manifest_path.exists() and json.loads(manifest_path.read_text()).get("status") == "complete":
@@ -940,7 +1070,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     if args.verify_only:
-        report = verify_build(args.dest_prefix)
+        lock = lock_prefix(args.dest_prefix, shared=True)
+        try:
+            report = verify_build(args.dest_prefix)
+        finally:
+            if lock is not None:
+                lock.close()
         print(f"Verification passed: raw {report['raw_records']:,} = rejected {report['rejected']:,} + "
               f"failed {report['failed']:,} + built {report['built']:,}; {report['chunks_built']} chunks.")
         return 0

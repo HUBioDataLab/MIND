@@ -394,6 +394,7 @@ eval-counterfactual:
 #   make ds-validate TASK=rnalig         conformers; validate reads and checks without writing and prints the pins)
 #   make ds-embed TASK=ec MODEL=<snapshot|alias|esm2_t6_8M_UR50D|saprot_650m_pdb> GPU=<id> [RANDOM_INIT=1]
 #   make ds-probe TASK=ec MODEL_ID=<id> HEAD=linear|mlp [POOLING=mean_residues] [SEEDS="0 1 2"]
+#     (a random-init control: MODEL_ID=<snapshot>.random_init RANDOM_INIT=1; pair tasks require the flag)
 #   make ds-finetune TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1] [SEEDS="0 1 2"] [OUTPUTS_ROOT=<dir>]
 #        (one GPU; every task kind; settings from the task.yaml finetune block, FT_ARGS="--epochs 2" overrides them)
 #   make ds-report TASK=ec
@@ -550,7 +551,7 @@ endif
 
 DS_PROBE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.probe --threads $(DS_THREADS) \
 	--task $(TASK) --model-id "$(MODEL_ID)" --head $(HEAD) --seeds $(SEEDS) $(if $(strip $(POOLING)),--pooling $(POOLING),) \
-	$(DS_LBA_ARGS)
+	$(DS_RANDOM_INIT_ARGS) $(DS_LBA_ARGS)
 
 ds-probe:
 	@test -n "$(MODEL_ID)" || { echo "ERROR: set MODEL_ID (snapshot, <snapshot>.random_init or ESM-2 name)"; exit 1; }

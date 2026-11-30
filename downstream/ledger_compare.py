@@ -435,10 +435,23 @@ def compare(state: dict, a: str, b: str, *, tasks: Optional[list] = None, n_boot
         info = ledger.metric_info(state["catalog"], task, metric)
         # mean, std and difference over the seeds both models have: the seeds of the paired interval
         common = {r["run_seed"] for r in rows_a} & {r["run_seed"] for r in rows_b}
-        stats_a, stats_b = _common_seed_stats(rows_a, common), _common_seed_stats(rows_b, common)
         check_units(key, rows_a + rows_b, info["unit"])
         if info["direction"] is None:
             continue  # metrics outside the catalog have no direction; they stay in the task tables only
+        unavailable = [f"{name}: {problem}" for name, problem in
+                       ((a, ledger_report.rows_init_problem(rows_a)), (b, ledger_report.rows_init_problem(rows_b)))
+                       if problem]
+        if unavailable:  # this cell only; the other cells of the comparison go on
+            pairs.append({"task": task, **dict(zip(_SECTION_KEY, key[1:9])), "eval_split": key[9], "subset": key[10],
+                          "metric": metric, "direction": info["direction"], "unit": info["unit"],
+                          "is_primary": rows_a[0]["is_primary"], "mean_a": None, "mean_b": None, "std_a": None,
+                          "std_b": None, "n_seeds_a": 0, "n_seeds_b": 0, "diff_b_better": None, "ci_low": None,
+                          "ci_high": None, "n_boot_failed": None, "common_seeds": sorted(common),
+                          "ci_reason": "; ".join(unavailable), "n_boot": n_boot, "rng_seed": rng_seed,
+                          "decision": "no decision: random-init rows from more than one initial encoder ("
+                                      + "; ".join(unavailable) + ")"})
+            continue
+        stats_a, stats_b = _common_seed_stats(rows_a, common), _common_seed_stats(rows_b, common)
         sign = 1.0 if info["direction"] == "higher" else -1.0
         diff = (None if stats_a["mean"] is None or stats_b["mean"] is None
                 else sign * (stats_b["mean"] - stats_a["mean"]))

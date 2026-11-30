@@ -288,25 +288,46 @@ def _cell(state, model, metric="fmax"):
 
 
 def test_seeds_of_one_init_seed_from_different_initial_weights_are_not_averaged(tmp_path):
+    from downstream import ledger_compare
+
     root = tmp_path / "results"
     first, second = tmp_path / "outputs_1", tmp_path / "outputs_2"
     for outputs, seed, value, weights in ((first, 0, 0.7, "a" * 64), (second, 1, 0.9, "b" * 64)):
         card(outputs, "model_a", SHA_A)
         _random_init_probe(outputs, seed, value, weights)
         write_probe(outputs, ec_metrics("model_a", seed, 0.5))
+        write_probe(outputs, ec_metrics("model_b", seed, 0.6), sha=SHA_B)
+        write_probe(outputs, ec_metrics("model_c", seed, 0.65), sha="c" * 64)
+        card(outputs, "model_b", SHA_B)
+        card(outputs, "model_c", "c" * 64)
         ledger.ingest(root, outputs_root=outputs, command="test")
     ledger.verify(root)
     state = ledger_report.load_state(root)
-    with pytest.raises(ValueError, match=r"init seed 0, start from different initial weights .*'a{64}', 'b{64}'"):
-        ledger_report.sections(state, "ec")
-    with pytest.raises(ValueError, match="different initial weights"):
-        ledger_report.task_report(state, "ec")
-    with pytest.raises(ValueError, match="different initial weights"):
-        ledger_report.timeline_report(state, "ec")
+    stats = _cell(state, "model_a.random_init")
+    assert stats["mean"] is None and stats["n_seeds"] == 0 and stats["n_rows"] == 2
+    assert re.search(r"init seed 0 start from different initial weights .*'a{64}', 'b{64}'", stats["unavailable"])
+    assert _cell(state, "model_a")["mean"] == pytest.approx(0.5)  # the same section, another model: unaffected
+    markdown, rows = ledger_report.task_report(state, "ec")
+    assert "UNAVAILABLE:mixed-init-weights (2 rows) †" in markdown and "not averaged: random-init rows" in markdown
+    cell, = [r for r in rows if (r["model_key"], r["eval_split"], r["subset"], r["metric"]) ==
+             ("model_a.random_init", "test", "all", "fmax")]
+    assert cell["mean"] is None and "different initial weights" in cell["unavailable"]
+    _, timeline = ledger_report.timeline_report(state, "ec")
+    assert any(r["model_key"] == "model_a.random_init" and r["cell"].startswith("UNAVAILABLE") for r in timeline)
+    summary = ledger_report.summary_page(state, ["model_a", "model_a.random_init"])
+    assert "UNAVAILABLE:mixed-init-weights" in summary
+    missing = ledger_report.missing_cells(state, ["model_a.random_init"], tasks=["ec"])
+    assert any(m["category"] == "UNAVAILABLE:mixed-init-weights" and "superseded" in m["hint"] for m in missing)
+    unrelated = ledger_compare.compare(state, "model_b", "model_c", tasks=["ec"], n_boot=10)["pairs"]
+    assert unrelated and all(p["mean_a"] is not None for p in unrelated if p["metric"] == "fmax")
+    against = ledger_compare.compare(state, "model_a", "model_a.random_init", tasks=["ec"], n_boot=10)["pairs"]
+    fmax, = [p for p in against if (p["eval_split"], p["subset"], p["metric"]) == ("test", "all", "fmax")]
+    assert fmax["mean_b"] is None and fmax["decision"].startswith("no decision: random-init rows")
+    ledger_report.write_reports(root, models=["model_a", "model_a.random_init"])
     ledger.annotate(root, {"init_fingerprint": "b" * 64}, "superseded", "other initial weights")
     state = ledger_report.load_state(root)
     stats = _cell(state, "model_a.random_init")
-    assert stats["seeds"] == [0] and stats["missing_provenance"] == []
+    assert stats["seeds"] == [0] and stats["missing_provenance"] == [] and stats["unavailable"] is None
     pretrained = _cell(state, "model_a")
     assert pretrained["seeds"] == [0, 1] and "init_fingerprint" not in pretrained["missing_provenance"]
 
@@ -333,8 +354,8 @@ def test_a_rerun_of_one_finetune_seed_with_other_weights_cannot_mix_with_its_old
         write_finetune(outputs, ec_metrics("model_a.random_init", 0, 0.4, protocol="finetune", macro=macro),
                        random_init=True, init_fingerprint=weights)
         ledger.ingest(root, outputs_root=outputs, command="test")
-    with pytest.raises(ValueError, match="init seed 0, start from different initial weights"):
-        ledger_report.sections(ledger_report.load_state(root), "ec")
+    stats = _cell(ledger_report.load_state(root), "model_a.random_init")
+    assert stats["mean"] is None and "init seed 0 start from different initial weights" in stats["unavailable"]
 
 
 def test_random_init_rows_without_a_fingerprint_are_unknown_provenance(tmp_path):
@@ -350,5 +371,22 @@ def test_random_init_rows_without_a_fingerprint_are_unknown_provenance(tmp_path)
     state = ledger_report.load_state(root)
     stats = _cell(state, "model_a.random_init")
     assert stats["seeds"] == [0, 1] and stats["missing_provenance"] == ["init_fingerprint"]
+    # a known encoder next to a row that records none is not averaged
+    assert stats["mean"] is None and "mix init_fingerprint " + "a" * 64 + " with 1 row(s)" in stats["unavailable"]
     markdown, _ = ledger_report.task_report(state, "ec")
-    assert "missing provenance ['init_fingerprint']" in markdown and "†" in markdown
+    assert "missing provenance ['init_fingerprint']" in markdown and "UNAVAILABLE:mixed-init-weights" in markdown
+    ledger.annotate(root, {"init_fingerprint": "a" * 64}, "superseded", "keep the historical encoder only")
+    legacy = _cell(ledger_report.load_state(root), "model_a.random_init")
+    assert legacy["unavailable"] is None and legacy["seeds"] == [1] and legacy["mean"] is not None
+    assert legacy["missing_provenance"] == ["init_fingerprint"]
+
+
+def test_random_init_cells_whose_rows_all_lack_a_fingerprint_keep_their_mean_with_the_dagger(tmp_path):
+    def build(outputs):
+        for seed in (0, 1):
+            _random_init_probe(outputs, seed, 0.6 + 0.1 * seed, None)
+
+    state = ledger_report.load_state(_ingest(tmp_path, build))
+    stats = _cell(state, "model_a.random_init")
+    assert stats["unavailable"] is None and stats["mean"] == pytest.approx(0.65)
+    assert stats["missing_provenance"] == ["init_fingerprint"] and ledger_report.format_cell(stats).endswith("†")

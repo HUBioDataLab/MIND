@@ -175,6 +175,40 @@ def test_random_init_probe_whose_splits_have_different_initial_weights_is_an_err
         ledger.ingest(tmp_path / "results", outputs_root=outputs, command="test")
 
 
+@pytest.mark.parametrize("edit,message", [
+    (lambda c: c["embeddings"]["test"].update(init_seed=3), "init seeds"),
+    (lambda c: [record.update(init_seed=3) for record in c["embeddings"].values()], "has model id 'model_a.random_init_s3'"),
+    (lambda c: c["embeddings"]["test"].update(snapshot="model_b"), "name snapshots"),
+    (lambda c: [record.update(snapshot="model_b") for record in c["embeddings"].values()], "has model id 'model_b.random_init'"),
+    (lambda c: [record.update(init_seed=None) for record in c["embeddings"].values()], "init seeds"),
+])
+def test_random_init_probe_must_agree_on_template_and_init_seed_with_its_model_id(tmp_path, edit, message):
+    outputs = tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    out = write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.3), random_init=True, init_fingerprint="p" * 64)
+    config = json.loads((out / "config.json").read_text())
+    edit(config)
+    (out / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=message):
+        ledger.ingest(tmp_path / "results", outputs_root=outputs, command="test")
+
+
+def test_random_init_probe_with_a_seeded_model_id_records_its_init_seed(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a.random_init_s4", 0, 0.3), random_init=True, init_seed=4,
+                init_fingerprint="p" * 64)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    rows = ledger.read_records(root, "measurements")
+    assert {(r["template_model_key"], r["init_seed"]) for r in rows} == {("model_a", 4)}
+
+
+def test_ledger_suffix_matches_the_registry_suffix():
+    from downstream.common.registry import RANDOM_INIT_SUFFIX
+
+    assert ledger.RANDOM_INIT_ID_SUFFIX == RANDOM_INIT_SUFFIX
+
+
 def test_rows_store_the_fingerprint_of_the_random_init_weights(tmp_path):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     card(outputs, "model_a", SHA_A)

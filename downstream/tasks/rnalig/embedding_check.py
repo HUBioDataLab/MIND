@@ -8,7 +8,9 @@ axes disjoint that the split tag promises (``disjoint_axes`` of task.yaml).
 
 The feature arrays are bound by a digest of the saved file recorded in the sidecar; the probe validates the exact bytes
 it consumes (digest, shape, finite values) and the sidecar must name the requested snapshot, its card hash and the
-requested initialization.
+requested initialization. The initialization mode is always given explicitly by the caller (``--random-init`` /
+``ModelPlan.random_init``), never read from the model id: a random-init model id is the snapshot name followed by
+``.random_init`` (and ``_s<seed>`` for a non-zero init seed), so a pretrained snapshot may itself end in ``.random_init``.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence
 
 import numpy as np
+import torch
 
 from downstream.common.registry import RANDOM_INIT_SUFFIX, sha256_file
 from downstream.tasks.rnalig import common
@@ -56,36 +59,62 @@ def sidecar_problem(record: Mapping, *, task: str, tag: str, split: str, model_i
     return None
 
 
-def model_identity(model_id: str) -> tuple:
-    """``(snapshot name, random_init, init_seed)`` of an embedding model id (``<snapshot>[.random_init[_s<seed>]]``)."""
-    snapshot, marker, rest = model_id.partition(RANDOM_INIT_SUFFIX)
-    if not marker:
-        return model_id, False, 0
-    if not rest:
-        return snapshot, True, 0
-    if not (rest.startswith("_s") and rest[2:].isdigit()):
-        raise EmbeddingCheckError(f"model id {model_id!r}: cannot read the random-init seed from {rest!r}")
-    return snapshot, True, int(rest[2:])
+def random_init_suffix(init_seed: int) -> str:
+    """Suffix that ``downstream.embed`` appends to the snapshot name of a random-init encoder."""
+    return RANDOM_INIT_SUFFIX + (f"_s{init_seed}" if init_seed else "")
 
 
-def checkpoint_problem(record: Mapping, *, model_id: str, sha256: str) -> Optional[str]:
+def model_identity(model_id: str, *, random_init: bool, init_seed: int = 0) -> str:
+    """Snapshot name of an embedding model id under the explicit initialization mode.
+
+    A pretrained model id is the snapshot name itself; a random-init model id must end in ``random_init_suffix(init_seed)``
+    and the snapshot name is what precedes that suffix.
+    """
+    if not random_init:
+        if init_seed:
+            raise EmbeddingCheckError(f"model id {model_id!r}: an init seed ({init_seed}) needs the random-init mode")
+        return model_id
+    suffix = random_init_suffix(init_seed)
+    if not model_id.endswith(suffix) or len(model_id) == len(suffix):
+        raise EmbeddingCheckError(f"model id {model_id!r} is not a random-init id with init seed {init_seed} "
+                                  f"(<snapshot>{suffix})")
+    return model_id[: -len(suffix)]
+
+
+def checkpoint_problem(record: Mapping, *, model_id: str, sha256: str, random_init: bool,
+                       init_seed: int = 0) -> Optional[str]:
     """The mismatch between the checkpoint / initialization a sidecar records and the requested one, or None.
 
-    ``sha256`` is the checkpoint hash of the requested snapshot card.
+    ``sha256`` is the checkpoint hash of the requested snapshot card; ``random_init`` and ``init_seed`` are the requested
+    initialization.
     """
-    snapshot, random_init, init_seed = model_identity(model_id)
+    snapshot = model_identity(model_id, random_init=random_init, init_seed=init_seed)
+    if bool(record.get("random_init")) != random_init:
+        return (f"random_init is {record.get('random_init')!r} in the sidecar, the request asks for {random_init}"
+                + ("" if random_init else " (a random-init control needs the explicit random-init mode)"))
     if record.get("snapshot") != snapshot:
         return f"embedded from snapshot {record.get('snapshot')!r}, requested {snapshot!r}"
     if record.get("sha256") != sha256:
         return f"embedded with checkpoint sha256 {record.get('sha256')}, the requested snapshot has {sha256}"
-    if bool(record.get("random_init")) != random_init:
-        return f"random_init is {record.get('random_init')!r} in the sidecar, the model id {model_id!r} asks for {random_init}"
     if random_init:
         if not record.get("init_fingerprint") or int(record.get("init_seed") or 0) != init_seed:
             return f"random initialization seed {record.get('init_seed')!r} / fingerprint " \
-                   f"{record.get('init_fingerprint')!r} do not match the model id {model_id!r}"
+                   f"{record.get('init_fingerprint')!r} do not match the requested init seed {init_seed}"
     elif record.get("init_fingerprint") or record.get("init_seed"):
         return "a pretrained-checkpoint sidecar records random-initialization fields"
+    return None
+
+
+def processed_entities_sha256(processed_file: Path) -> dict:
+    """Entity-file hashes recorded in the schema of a processed split (one read of the file, no entity loading)."""
+    payload = torch.load(Path(processed_file), map_location="cpu", weights_only=False)
+    return dict(payload["schema"]["entities_sha256"])
+
+
+def entity_problem(record: Mapping, *, entities_sha256: Mapping) -> Optional[str]:
+    """The mismatch between the entity-file hashes of a sidecar and those of its processed split, or None."""
+    if record.get("entities_sha256") != dict(entities_sha256):
+        return f"built against entity files {record.get('entities_sha256')}, the processed split uses {dict(entities_sha256)}"
     return None
 
 
@@ -142,12 +171,14 @@ def check_disjoint(config: dict, tag: str, rna: Mapping[str, np.ndarray], ligand
                                    f"split tag keeps the {axis} axis disjoint")
 
 
-def check_embedding_set(config: dict, *, task: str, tag: str, model_id: str, sha256: str, paths: Mapping[str, Path],
-                        records: Mapping[str, Mapping], arrays: Optional[Mapping[str, Mapping]] = None) -> dict:
+def check_embedding_set(config: dict, *, task: str, tag: str, model_id: str, sha256: str, random_init: bool,
+                        paths: Mapping[str, Path], records: Mapping[str, Mapping], init_seed: int = 0,
+                        arrays: Optional[Mapping[str, Mapping]] = None) -> dict:
     """Validate the embedding files of one split tag (``paths`` / ``records``: npz path and sidecar of each split).
 
-    ``sha256`` is the checkpoint hash of the requested snapshot card. ``arrays`` are the arrays the caller consumes
-    (from ``load_verified``); when omitted they are read here.
+    ``sha256`` is the checkpoint hash of the requested snapshot card, ``random_init`` / ``init_seed`` the requested
+    initialization. ``arrays`` are the arrays the caller consumes (from ``load_verified``, verified against the same
+    ``records``); when omitted they are read here.
 
     Raises ``EmbeddingCheckError`` naming the file and the first disagreement; returns a small audit record (counts and hashes).
     """
@@ -155,24 +186,25 @@ def check_embedding_set(config: dict, *, task: str, tag: str, model_id: str, sha
         raise EmbeddingCheckError(f"{task}/{tag}: need embeddings for exactly the splits {config['splits']}, got {sorted(paths)}")
     processed_dir = common.processed_dir(config, tag)
     shas = {records[split].get("sha256") for split in config["splits"]}
-    random_init = {bool(records[split].get("random_init")) for split in config["splits"]}
+    recorded_modes = {bool(records[split].get("random_init")) for split in config["splits"]}
     snapshots = {records[split].get("snapshot") for split in config["splits"]}
-    if len(shas) != 1 or len(random_init) != 1 or len(snapshots) != 1 or None in shas:
+    if len(shas) != 1 or len(recorded_modes) != 1 or len(snapshots) != 1 or None in shas:
         raise EmbeddingCheckError(f"{task}/{tag}: the splits were embedded by different checkpoints or initializations "
-                           f"(sha256 {sorted(map(str, shas))}, random_init {sorted(random_init)}, snapshot "
+                           f"(sha256 {sorted(map(str, shas))}, random_init {sorted(recorded_modes)}, snapshot "
                            f"{sorted(map(str, snapshots))})")
     rna_index, ligand_index, audit = {}, {}, {}
     for split in config["splits"]:
         path, record = Path(paths[split]), records[split]
         source = processed_dir / f"{split}.pt"
         problem = sidecar_problem(record, task=task, tag=tag, split=split, model_id=model_id, processed_file=source)
-        problem = problem or checkpoint_problem(record, model_id=model_id, sha256=sha256)
+        problem = problem or checkpoint_problem(record, model_id=model_id, sha256=sha256, random_init=random_init,
+                                                init_seed=init_seed)
         if problem:
             raise EmbeddingCheckError(f"{path}: {problem}")
         pairs = common.ProcessedPairs(source)
-        if record["entities_sha256"] != pairs.schema["entities_sha256"]:
-            raise EmbeddingCheckError(f"{path}: built against entity files {record['entities_sha256']}, the processed split "
-                               f"uses {pairs.schema['entities_sha256']}")
+        problem = entity_problem(record, entities_sha256=pairs.schema["entities_sha256"])
+        if problem:
+            raise EmbeddingCheckError(f"{path}: {problem}")
         expected = config["expected_counts"][tag][split]
         if len(pairs) != expected or int(pairs.labels.sum()) != config["expected_positives"][tag][split]:
             raise EmbeddingCheckError(f"{source}: {len(pairs)} pairs / {int(pairs.labels.sum())} positives, task.yaml pins "

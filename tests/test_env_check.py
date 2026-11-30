@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -180,6 +182,40 @@ def test_repository_scan_finds_the_known_third_party_modules():
     assert not {"core", "esa", "data_loading", "adapters", "data_types", "tests"} & set(modules)
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_scan_of_a_git_work_tree_ignores_untracked_files_and_an_export_scans_everything(tmp_path):
+    repo = tmp_path / "repo"
+    _write(repo / "pkg" / "tracked.py", "import numpy\n")
+    _write(repo / "Docs" / "local" / "audit.py", "import local_audit_helper\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "pkg/tracked.py"], check=True)
+    modules, errors = env_check.scan_imports(repo)
+    assert errors == [] and sorted(modules) == ["numpy"]
+    subdirectory_scan, _ = env_check.scan_imports(repo / "Docs")
+    assert sorted(subdirectory_scan) == ["local_audit_helper"]
+    exported = tmp_path / "exported"
+    shutil.copytree(repo, exported, ignore=shutil.ignore_patterns(".git"))
+    exported_modules, _ = env_check.scan_imports(exported)
+    assert sorted(exported_modules) == ["local_audit_helper", "numpy"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_scan_skips_a_tracked_file_deleted_from_the_work_tree(tmp_path):
+    repo = tmp_path / "repo"
+    _write(repo / "kept.py", "import numpy\n")
+    _write(repo / "deleted.py", "import yaml\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    (repo / "deleted.py").unlink()
+    modules, _ = env_check.scan_imports(repo)
+    assert sorted(modules) == ["numpy"]
+
+
+def test_scan_rejects_a_missing_root(tmp_path):
+    with pytest.raises(NotADirectoryError):
+        env_check.scan_imports(tmp_path / "absent")
+
+
 # -- command line ----------------------------------------------------------------------------------------
 
 def _repo_with_import(tmp_path, module):
@@ -217,6 +253,18 @@ def test_main_reports_an_undeclared_import_and_an_unreadable_lock(tmp_path, caps
     assert "undeclared pytest" in re.sub(r"\s+", " ", capsys.readouterr().out)
     assert env_check.main(["--lock", str(tmp_path / "absent.txt"), "--root", str(repo)]) == 2
     assert "cannot read lock file" in capsys.readouterr().err
+
+
+def test_main_exits_2_for_an_undecodable_lock_and_a_missing_root(tmp_path, capsys):
+    repo = _repo_with_import(tmp_path, "pytest")
+    undecodable = tmp_path / "undecodable.txt"
+    undecodable.write_bytes(b"pytest==1.0\n\xff\n")
+    assert env_check.main(["--lock", str(undecodable), "--root", str(repo)]) == 2
+    assert "cannot read lock file" in capsys.readouterr().err
+    installed = env_check.installed_versions()["pytest"]
+    good = _write(tmp_path / "good.txt", f"pytest=={installed}\n")
+    assert env_check.main(["--lock", str(good), "--root", str(tmp_path / "absent")]) == 2
+    assert "is not a directory" in capsys.readouterr().err
 
 
 # -- checked-in lock files -------------------------------------------------------------------------------

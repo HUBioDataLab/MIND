@@ -1431,19 +1431,87 @@ def test_probe_refuses_a_pair_embedding_whose_snapshot_card_is_missing(embedded)
         probe.main(_probe_args(config, outputs))
 
 
-def test_model_identity_reads_snapshot_and_random_init_seed():
+def test_model_identity_follows_the_explicit_init_mode():
     from downstream.tasks.rnalig import embedding_check as ec
 
-    assert ec.model_identity("snap") == ("snap", False, 0)
-    assert ec.model_identity("snap.random_init") == ("snap", True, 0)
-    assert ec.model_identity("snap.random_init_s7") == ("snap", True, 7)
-    with pytest.raises(ec.EmbeddingCheckError, match="random-init seed"):
-        ec.model_identity("snap.random_initx")
+    assert ec.model_identity("snap", random_init=False) == "snap"
+    assert ec.model_identity("snap.random_init", random_init=False) == "snap.random_init"
+    assert ec.model_identity("snap.random_init", random_init=True) == "snap"
+    assert ec.model_identity("snap.random_init_s7", random_init=True, init_seed=7) == "snap"
+    assert ec.model_identity("x.random_init.random_init", random_init=True) == "x.random_init"
+    for model_id, seed in (("snap.random_initx", 0), ("snap.random_init", 7), (".random_init", 0), ("snap", 0)):
+        with pytest.raises(ec.EmbeddingCheckError, match="not a random-init id"):
+            ec.model_identity(model_id, random_init=True, init_seed=seed)
+    with pytest.raises(ec.EmbeddingCheckError, match="needs the random-init mode"):
+        ec.model_identity("snap", random_init=False, init_seed=3)
     record = {"snapshot": "snap", "sha256": "a" * 64, "random_init": True, "init_seed": 7, "init_fingerprint": "f"}
-    assert ec.checkpoint_problem(record, model_id="snap.random_init_s7", sha256="a" * 64) is None
-    assert "seed" in ec.checkpoint_problem({**record, "init_seed": 8}, model_id="snap.random_init_s7", sha256="a" * 64)
-    assert "fingerprint" in ec.checkpoint_problem({k: v for k, v in record.items() if k != "init_fingerprint"},
-                                                  model_id="snap.random_init_s7", sha256="a" * 64)
+    request = dict(model_id="snap.random_init_s7", sha256="a" * 64, random_init=True, init_seed=7)
+    assert ec.checkpoint_problem(record, **request) is None
+    assert "seed" in ec.checkpoint_problem({**record, "init_seed": 8}, **request)
+    assert "fingerprint" in ec.checkpoint_problem({k: v for k, v in record.items() if k != "init_fingerprint"}, **request)
+    control = {**record, "init_seed": 0}
+    assert "explicit random-init mode" in ec.checkpoint_problem(control, model_id="snap.random_init", sha256="a" * 64,
+                                                                random_init=False)
+
+
+def _as_random_control(outputs, model_id, snapshot):
+    for tag in ("random", "rna", "mol", "both"):
+        for split in ("train", "valid", "test"):
+            from downstream.common.registry import embeddings_path
+
+            sidecar = embeddings_path("rnalig_robin", model_id, f"{tag}.{split}", root=outputs).with_suffix(".json")
+            _rewrite_json(sidecar, snapshot=snapshot, random_init=True, init_seed=0, init_fingerprint="f" * 16)
+
+
+def test_probe_resolves_a_pretrained_snapshot_named_like_a_control_by_the_explicit_mode(processed, tmp_path, monkeypatch):
+    from downstream import probe
+    from ledger_helpers import SHA_A, card
+
+    outputs = tmp_path / "outputs"
+    name = "literal.random_init"
+    write_pair_embeddings(processed, outputs, monkeypatch, model_id=name)
+    args = [*_probe_args(processed, outputs)]
+    args[args.index("--model-id") + 1] = name
+    assert probe.main(args) == 0
+    control = name + ".random_init"
+    write_pair_embeddings(processed, outputs, monkeypatch, model_id=control)
+    _as_random_control(outputs, control, name)
+    card(outputs, name, SHA_A)
+    control_args = [*_probe_args(processed, outputs)]
+    control_args[control_args.index("--model-id") + 1] = control
+    with pytest.raises(ValueError, match="explicit random-init mode"):
+        probe.main(control_args)
+    assert probe.main([*control_args, "--random-init"]) == 0
+    saved = json.loads(next((outputs / "downstream/rnalig_robin" / control).glob("linear_probe*/seed0/config.json"))
+                       .read_text())
+    assert saved["args"]["random_init"] is True and saved["embeddings"]["train"]["snapshot"] == name
+    with pytest.raises(FileNotFoundError, match="'literal'"):  # the control of a snapshot 'literal' that does not exist
+        probe.main([*args, "--random-init"])
+    with pytest.raises(SystemExit):
+        probe.main([*args, "--init-seed", "3"])
+
+
+def test_probe_audits_the_sidecar_generation_whose_bytes_it_verified(embedded, monkeypatch):
+    """A sidecar replaced after the bytes were verified must not reach the audit or the saved run config."""
+    from downstream import probe
+    from downstream.tasks.rnalig import embedding_check
+
+    config, outputs = embedded
+    npz, sidecar = _embedding_files(outputs, "rna", "train")
+    verified_digest = json.loads(sidecar.read_text())["embedding_sha256"]
+    original = embedding_check.load_verified
+
+    def verify_then_replace(path, record):
+        arrays = original(path, record)
+        if Path(path) == npz:
+            _rewrite_json(sidecar, embedding_sha256="f" * 64)
+        return arrays
+
+    monkeypatch.setattr(embedding_check, "load_verified", verify_then_replace)
+    assert probe.main(_probe_args(config, outputs)) == 0
+    saved = json.loads(next((outputs / "downstream/rnalig_robin/snap").glob("linear_probe*/seed0/config.json")).read_text())
+    assert saved["embeddings"]["train"]["embedding_sha256"] == verified_digest
+    assert saved["pair_embedding_check"]["splits"]["train"]["embedding_sha256"] == verified_digest
 
 
 def test_embed_records_the_feature_digest_and_the_probe_accepts_the_published_set(processed, tmp_path, monkeypatch):
@@ -1493,6 +1561,36 @@ def test_planner_counts_an_embedding_as_done_only_for_the_requested_checkpoint_a
     _truncate(_embedding_files(outputs, "rna", "train")[0], seal=False)
     truncated = _planner_state(config, outputs)
     assert not truncated["embed_done"] and "differs from the digest" in truncated["failed"][0][1]
+
+
+def test_planner_refuses_a_cached_pair_embedding_with_other_entity_files(embedded):
+    config, outputs = embedded
+    _rewrite_json(_embedding_files(outputs, "rna", "train")[1], entities_sha256={"rna": "1" * 64, "ligand": "2" * 64})
+    plan = _planner_state(config, outputs)
+    assert not plan["embed_done"] and "built against entity files" in plan["failed"][0][1]
+
+
+def test_planner_takes_the_init_mode_from_the_model_plan_not_the_name(embedded, monkeypatch):
+    from downstream import run_all
+    from downstream.run_all import ModelPlan, Unit
+
+    config, outputs = embedded
+    name = "literal.random_init"
+    write_pair_embeddings(config, outputs, monkeypatch, model_id=name)
+    unit = Unit("rnalig_robin", "rna", tagged=True)
+    splits = ["train", "valid", "test"]
+    info = {"modality": "rna_small_molecule", "kind": "pair_classification", "splits": splits, "replicated": False,
+            "pooling": "mean_atoms", "processed": {s: common.processed_dir(config, "rna") / f"{s}.pt" for s in splits}}
+
+    def plan(model):
+        return run_all.plan_units([unit], True, model, heads=["linear"], seeds=[0], outputs_root=outputs,
+                                  describe=lambda u: info)
+
+    pretrained = ModelPlan(name, name, "a" * 64, ["rna", "unimol"], "snapshot exists")
+    assert plan(pretrained)["embed_done"] == [unit]
+    control_of_literal = ModelPlan("literal", name, "a" * 64, ["rna", "unimol"], "snapshot exists", random_init=True)
+    refused = plan(control_of_literal)
+    assert not refused["embed_done"] and "random_init is False in the sidecar" in refused["failed"][0][1]
 
 
 def test_embedding_check_disjointness_and_overlap_checks_are_enforced_before_fitting(processed):
@@ -1605,6 +1703,41 @@ def test_ledger_accepts_the_audited_pair_result_and_refuses_one_without_its_reco
 def test_ledger_refuses_pair_results_whose_records_disagree_with_the_audit(pair_results, name, edit, message):
     with pytest.raises(ValueError, match=message):
         _flatten_with(pair_results, edit)
+
+
+def _set_audit_field(config, field, value, splits=("test",)):
+    for split in splits:
+        config["pair_embedding_check"]["splits"][split][field] = value
+
+
+@pytest.mark.parametrize("name,edit,message", [
+    ("audit feature digests set to null with records lacking theirs",
+     lambda c: [(_set_audit_field(c, "embedding_sha256", None, PAIR_SPLIT_NAMES), c["embeddings"][s].pop("embedding_sha256"))
+                for s in PAIR_SPLIT_NAMES], "embedding_sha256 None is not a SHA-256"),
+    ("record feature digest missing", lambda c: c["embeddings"]["test"].pop("embedding_sha256"), "feature digest"),
+    ("processed digest not hexadecimal",
+     lambda c: (_set_audit_field(c, "processed_sha256", "x" * 64), c["embeddings"]["test"].update(processed_sha256="x" * 64)),
+     "processed_sha256 'x+' is not a SHA-256"),
+    ("processed digests null in audit and record",
+     lambda c: (_set_audit_field(c, "processed_sha256", None), c["embeddings"]["test"].update(processed_sha256=None)),
+     "processed_sha256 None is not a SHA-256"),
+    ("zero pairs", lambda c: (_set_audit_field(c, "pairs", 0), c["embeddings"]["test"].update(chains=0)),
+     "pair count 0 is not a positive integer"),
+    ("boolean pair count", lambda c: (_set_audit_field(c, "pairs", True), c["embeddings"]["test"].update(chains=True)),
+     "pair count True is not a positive integer"),
+    ("one split of the legacy shape", lambda c: [c["pair_embedding_check"]["splits"]["test"].pop(f)
+                                                 for f in ("embedding_sha256", "processed_file")], "split entries have fields"),
+    ("audit without the processed file name only",
+     lambda c: [c["pair_embedding_check"]["splits"][s].pop("processed_file") for s in PAIR_SPLIT_NAMES],
+     "split entries have fields"),
+    ("audit with an unknown field", lambda c: _set_audit_field(c, "note", "x", PAIR_SPLIT_NAMES), "split entries have fields"),
+])
+def test_ledger_refuses_a_current_pair_audit_without_real_digests_and_counts(pair_results, name, edit, message):
+    with pytest.raises(ValueError, match=message):
+        _flatten_with(pair_results, edit)
+
+
+PAIR_SPLIT_NAMES = ("train", "valid", "test")
 
 
 def test_ledger_lists_a_pair_audit_without_feature_digests_as_missing_provenance(pair_results):

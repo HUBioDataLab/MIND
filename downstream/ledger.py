@@ -516,10 +516,23 @@ def _probe_provenance(config: dict, metrics: dict, where: str, missing: list) ->
         if len(init_weights) != 1:
             raise ValueError(f"{where}: embedding splits come from different random-init weights "
                              f"{sorted(map(str, init_weights))}")
+        snapshots = {record.get("snapshot") for record in records.values()}
+        if len(snapshots) != 1 or not isinstance(first.get("snapshot"), str) or not first["snapshot"]:
+            raise ValueError(f"{where}: embedding splits name snapshots {sorted(map(str, snapshots))}; one is required")
         random_init = random_init.pop()
+        init_seed = None
+        if random_init:
+            init_seeds = {record.get("init_seed") for record in records.values()}
+            init_seed = next(iter(init_seeds))
+            if len(init_seeds) != 1 or isinstance(init_seed, bool) or not isinstance(init_seed, int) or init_seed < 0:
+                raise ValueError(f"{where}: random-init embedding splits record init seeds {sorted(map(str, init_seeds))}; "
+                                 "one non-negative integer is required")
+            expected = first["snapshot"] + RANDOM_INIT_ID_SUFFIX + (f"_s{init_seed}" if init_seed else "")
+            if metrics["model_id"] != expected:
+                raise ValueError(f"{where}: a random-init control of snapshot {first['snapshot']!r} with init seed "
+                                 f"{init_seed} has model id {expected!r}, the result names {metrics['model_id']!r}")
         fields.update(model_kind="mind_random_init" if random_init else "mind", model_sha256=first.get("sha256"),
-                      hf_revision=None, hf_model=None, snapshot=first.get("snapshot"),
-                      init_seed=first.get("init_seed") if random_init else None,
+                      hf_revision=None, hf_model=None, snapshot=first["snapshot"], init_seed=init_seed,
                       init_fingerprint=init_weights.pop() if random_init else None)
     return fields
 
@@ -548,6 +561,14 @@ def _finetune_provenance(config: dict, metrics: dict, where: str, missing: list)
 
 
 PAIR_SPLITS = ("train", "valid", "test")
+RANDOM_INIT_ID_SUFFIX = ".random_init"  # downstream.common.registry.RANDOM_INIT_SUFFIX (that module imports torch)
+# Split entries of the pair audit: written before the feature digest was recorded, and current.
+PAIR_AUDIT_LEGACY_FIELDS = frozenset({"pairs", "processed_sha256"})
+PAIR_AUDIT_FIELDS = frozenset({"pairs", "processed_file", "processed_sha256", "embedding_sha256"})
+
+
+def _is_sha256(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
 def _check_pair_embedding_audit(config: dict, metrics: dict, where: str, missing: list) -> None:
@@ -555,7 +576,9 @@ def _check_pair_embedding_audit(config: dict, metrics: dict, where: str, missing
 
     Checks the audit's task, tag, model and checkpoint against the result, the exact split keys, each record's split and
     processed-file basename, the processed and embedding digests, and that no two splits share a processed file or an
-    embedding file. An audit written before the feature digest was recorded is listed as missing provenance.
+    embedding file. Digests must be SHA-256 hex strings and pair counts positive integers. An audit whose split entries
+    all have the shape written before the feature digest was recorded is listed as missing provenance; any other shape
+    than that one and the current one is refused.
     """
     audit = config.get("pair_embedding_check")
     if not isinstance(audit, dict) or not isinstance(audit.get("splits"), dict):
@@ -571,8 +594,28 @@ def _check_pair_embedding_audit(config: dict, metrics: dict, where: str, missing
                          f"both be exactly {sorted(PAIR_SPLITS)}")
     if {record.get("sha256") for record in records.values()} != {audit.get("checkpoint_sha256")}:
         raise ValueError(f"{where}: the audit's checkpoint sha256 differs from the embedding records'")
+    if not _is_sha256(audit.get("checkpoint_sha256")):
+        raise ValueError(f"{where}: the audit's checkpoint sha256 {audit.get('checkpoint_sha256')!r} is not a SHA-256 digest")
+    shapes = {frozenset(entry) if isinstance(entry, dict) else None for entry in audit["splits"].values()}
+    if shapes == {PAIR_AUDIT_LEGACY_FIELDS}:
+        legacy = True
+    elif shapes == {PAIR_AUDIT_FIELDS}:
+        legacy = False
+    else:
+        raise ValueError(f"{where}: pair_embedding_check split entries have fields "
+                         f"{sorted(sorted(shape) if shape else [] for shape in shapes)}; expected "
+                         f"{sorted(PAIR_AUDIT_FIELDS)} (or {sorted(PAIR_AUDIT_LEGACY_FIELDS)} written before the "
+                         "feature digest was recorded) in every split")
+    if legacy:
+        missing.append("pair_embedding_digest")
     for split in PAIR_SPLITS:
         record, entry = records[split], audit["splits"][split]
+        pairs = entry["pairs"]
+        if isinstance(pairs, bool) or not isinstance(pairs, int) or pairs < 1:
+            raise ValueError(f"{where}: the audit's {split!r} pair count {pairs!r} is not a positive integer")
+        for field in ("processed_sha256",) if legacy else ("processed_sha256", "embedding_sha256"):
+            if not _is_sha256(entry[field]):
+                raise ValueError(f"{where}: the audit's {split!r} {field} {entry[field]!r} is not a SHA-256 digest")
         name = Path(str(record.get("processed"))).name
         if record.get("split") != split or name != f"{split}.pt":
             raise ValueError(f"{where}: the {split!r} embedding record is for split {record.get('split')!r} built from "
@@ -580,12 +623,12 @@ def _check_pair_embedding_audit(config: dict, metrics: dict, where: str, missing
         if entry.get("processed_sha256") != record.get("processed_sha256") or entry.get("pairs") != record.get("chains"):
             raise ValueError(f"{where}: the {split!r} embedding record disagrees with the audit on the processed file "
                              "hash or the pair count")
-        if "processed_file" in entry and entry["processed_file"] != name:
+        if legacy:
+            continue
+        if entry["processed_file"] != name:
             raise ValueError(f"{where}: the audit names processed file {entry['processed_file']!r} for {split!r}, the "
                              f"embedding record {name!r}")
-        if "embedding_sha256" not in entry:
-            missing.append("pair_embedding_digest")
-        elif entry["embedding_sha256"] != record.get("embedding_sha256"):
+        if entry["embedding_sha256"] != record.get("embedding_sha256"):
             raise ValueError(f"{where}: the {split!r} embedding record's feature digest differs from the audit's")
     for field in ("processed_sha256", "embedding_sha256"):
         digests = [records[split].get(field) for split in PAIR_SPLITS if records[split].get(field)]
