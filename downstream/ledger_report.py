@@ -162,27 +162,51 @@ def _latest(rows: list) -> tuple[list, dict]:
     return list(newest.values()), older
 
 
-def check_init_weights(rows: list, where) -> None:
-    """Random-init rows averaged together must share one initial encoder per (snapshot, init seed).
+def init_identity_problem(rows: list) -> Optional[str]:
+    """Why the random-init rows of one cell cannot be pooled, or None.
 
-    Only rows of the same init seed are compared: a fine-tune starts each run seed from its own init seed. A row without
-    a recorded ``init_fingerprint`` is unknown provenance (``load_state`` lists it as missing), not a match.
+    Rows are compared per (snapshot, checkpoint sha256, init seed): a fine-tune starts each run seed from its own init
+    seed. Two recorded ``init_fingerprint`` values are two encoders; a recorded value next to rows without one (written
+    before the field existed) is a known encoder mixed with unknown ones. Rows that all lack the field are kept (their
+    missing provenance is listed by ``load_state``).
     """
-    found = defaultdict(set)
+    known, unknown = defaultdict(set), defaultdict(int)
     for row in rows:
-        if row.get("model_kind") == "mind_random_init" and row.get("init_fingerprint"):
-            found[row["template_model_key"], row["model_sha256"], row["init_seed"]].add(row["init_fingerprint"])
-    for (snapshot, sha, init_seed), weights in sorted(found.items(), key=str):
-        if len(weights) > 1:
-            raise ValueError(f"{where}: random-init rows of snapshot {snapshot!r} (sha256 {sha}), init seed "
-                             f"{init_seed}, start from different initial weights (init_fingerprint {sorted(weights)}); "
-                             "they cannot be averaged. Mark the rows of all but one encoder superseded with "
-                             "`ledger annotate` (selector init_fingerprint=<value>)")
+        if row.get("model_kind") != "mind_random_init":
+            continue
+        key = (row["template_model_key"], row["model_sha256"], row["init_seed"])
+        if row.get("init_fingerprint"):
+            known[key].add(row["init_fingerprint"])
+        else:
+            unknown[key] += 1
+    problems = []
+    for key in sorted(known, key=str):
+        snapshot, sha, init_seed = key
+        where = f"random-init rows of snapshot {snapshot!r} (sha256 {sha}), init seed {init_seed}"
+        if len(known[key]) > 1:
+            problems.append(f"{where} start from different initial weights (init_fingerprint {sorted(known[key])})")
+        elif unknown[key]:
+            problems.append(f"{where} mix init_fingerprint {next(iter(known[key]))} with {unknown[key]} row(s) that "
+                            "record none")
+    if not problems:
+        return None
+    return ("; ".join(problems) + "; they are not averaged. Mark the rows of all but one encoder superseded with "
+            "`ledger annotate` (selector init_fingerprint=<value>, or source_metrics_path=<file> for rows without one)")
+
+
+def rows_init_problem(rows: list) -> Optional[str]:
+    """``init_identity_problem`` of the rows, or the one ``sections`` attached to their model in this setting."""
+    return init_identity_problem(rows) or next((r["init_problem"] for r in rows if r.get("init_problem")), None)
 
 
 def cell_stats(rows: list) -> dict:
-    """Mean/std over seeds of one (setting, model, cell); undefined seeds are counted with their reasons."""
-    values = [r["value"] for r in rows if r["value"] is not None]
+    """Mean/std over seeds of one (setting, model, cell); undefined seeds are counted with their reasons.
+
+    A cell whose random-init rows, or the rows of its model in the setting, come from more than one initial encoder
+    (``init_identity_problem``) has no mean or std; ``unavailable`` holds the reason.
+    """
+    unavailable = rows_init_problem(rows)
+    values = [r["value"] for r in rows if r["value"] is not None] if unavailable is None else []
     reasons = sorted({r["undefined_reason"] for r in rows if r["value"] is None})
     expected = rows[0]["expected_seeds"] or []
     samples = sorted({r["n_samples"] for r in rows if r["n_samples"] is not None})
@@ -191,10 +215,12 @@ def cell_stats(rows: list) -> dict:
             "std": float(np.std(values, ddof=STD_DDOF)) if len(values) > STD_DDOF else None, "reasons": reasons,
             "n_samples": samples, "seeds": sorted(r["run_seed"] for r in rows),
             "missing_provenance": sorted({m for r in rows for m in r["missing_provenance"]}),
-            "caveats": sorted({c for r in rows for c in r["caveats"]})}
+            "caveats": sorted({c for r in rows for c in r["caveats"]}), "unavailable": unavailable}
 
 
 def format_cell(stats: dict) -> str:
+    if stats.get("unavailable"):
+        return f"UNAVAILABLE:mixed-init-weights ({stats['n_rows']} rows) †"
     if stats["mean"] is None:
         return "UNDEFINED:" + "; ".join(stats["reasons"])
     samples = stats["n_samples"]
@@ -221,9 +247,17 @@ def sections(state: dict, task: str, *, statuses=("valid",)) -> list:
     out = []
     for key, rows in groups.items():
         latest, older = _latest(rows)
-        check_init_weights(latest, key[:3])
+        # one initial encoder per model and setting: a model whose cells disagree loses its values, the others stay
+        by_model = defaultdict(list)
+        for row in latest:
+            by_model[row["model_key"]].append(row)
+        unavailable = {model: problem for model, model_rows in by_model.items()
+                       if (problem := init_identity_problem(model_rows))}
+        if unavailable:
+            latest = [dict(r, init_problem=unavailable[r["model_key"]]) if r["model_key"] in unavailable else r
+                      for r in latest]
         entry = dict(zip(_SECTION_FIELDS + ("data_fingerprint",), key))
-        entry.update(models=sorted({r["model_key"] for r in latest}), rows=latest, older=older)
+        entry.update(models=sorted({r["model_key"] for r in latest}), rows=latest, older=older, unavailable=unavailable)
         out.append(entry)
     return sorted(out, key=lambda s: (_FAMILY_ORDER.get(s["protocol_family"], 9), s["protocol_id"], str(s["pooling"]),
                                       str(s["data_revision"]), s["data_fingerprint"]))
@@ -336,6 +370,8 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                                                      for v, t in previous))
                     if stats["missing_provenance"]:
                         footnotes.append(f"† {model} {'/'.join(cell)}: missing provenance {stats['missing_provenance']}")
+                    if stats["unavailable"]:
+                        footnotes.append(f"† {model} {'/'.join(cell)}: not averaged: {stats['unavailable']}")
                     if stats["caveats"]:
                         footnotes.append(f"‡ {model} {'/'.join(cell)}: {'; '.join(stats['caveats'])}")
                 texts.append(text)
@@ -345,7 +381,8 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                                  "unit": info["unit"], "direction": info["direction"],
                                  "mean": stats["mean"] if stats else None, "std": stats["std"] if stats else None,
                                  "n_seeds": stats["n_seeds"] if stats else 0,
-                                 "expected_seeds": stats["expected"] if stats else None, "cell": text})
+                                 "expected_seeds": stats["expected"] if stats else None, "cell": text,
+                                 "unavailable": stats["unavailable"] if stats else None})
             label = "not in catalog" if not info["is_catalog_metric"] else info["direction"]
             label += " ¶" if cell in notes else ""
             lines.append(f"| {cell[0]} | {cell[1]} | {cell[2]} | {label} | {info['unit'] or '-'} | "
@@ -363,18 +400,20 @@ def timeline_report(state: dict, task: str) -> tuple[str, list]:
         if row["task"] == task:
             groups[tuple(row[f] for f in _SECTION_FIELDS) + (row["data_fingerprint"], row["model_key"], row["status"],
                                                              row["eval_split"], row["subset"], row["metric"])].append(row)
+    problems = {(tuple(s[f] for f in _SECTION_FIELDS) + (s["data_fingerprint"],), model): problem
+                for s in sections(state, task) for model, problem in s["unavailable"].items()}
     out_rows = []
     for key, rows in groups.items():
         latest, _ = _latest(rows)
-        if key[10] == "valid":
-            check_init_weights(latest, key[:3])
-        stats = cell_stats(latest)
+        problem = problems.get((key[:9], key[9])) if key[10] == "valid" else None
+        stats = cell_stats([dict(r, init_problem=problem) for r in latest] if problem else latest)
         out_rows.append({"model_key": key[9], "model_created_utc": model_dates.get(key[9]),
                          "train_epoch": latest[0]["train_epoch"], "first_ingested_utc": min(r["ingested_utc"] for r in rows),
                          "status": key[10], "status_reason": latest[0]["status_reason"], "protocol_family": key[1],
                          "protocol_id": key[2], "pooling": key[3], "data_revision": key[4],
                          "eval_split": key[11], "subset": key[12], "metric": key[13], "is_primary": latest[0]["is_primary"],
-                         "mean": stats["mean"], "std": stats["std"], "n_seeds": stats["n_seeds"], "cell": format_cell(stats)})
+                         "mean": stats["mean"], "std": stats["std"], "n_seeds": stats["n_seeds"], "cell": format_cell(stats),
+                         "unavailable": stats["unavailable"]})
     out_rows.sort(key=lambda r: (str(r["model_created_utc"]), r["first_ingested_utc"], r["model_key"], r["protocol_id"],
                                  r["eval_split"], r["subset"], r["metric"]))
     lines = header_lines(state, f"Timeline: {task}")
@@ -415,6 +454,9 @@ def _hint(task: str, model: str, protocol: str, category: str, baseline_command:
                 "finished seeds are skipped)")
     if category == "NO-CODE":
         return "no metric code: add it to downstream/common/metrics.py (separate task)"
+    if category.startswith("UNAVAILABLE:mixed-init-weights"):
+        return (f"random-init rows from more than one initial encoder (named in tasks/{task}.md): mark all but one "
+                "encoder superseded with make ds-ledger-annotate")
     if baseline_command and category.startswith(("MISSING:not-run", "MISSING:model-not-in-ledger",
                                                  "MISSING:embedding-only", "MISSING:seeds")):
         return baseline_command.format(task=task)
@@ -448,7 +490,9 @@ def lookup(state: dict, task: str, model: str, protocol: str, cell: dict) -> dic
     if found:
         best = max(found, key=lambda s: (s["n_seeds"], s["n_rows"]))
         category = None
-        if best["mean"] is None:
+        if best["unavailable"]:
+            category = "UNAVAILABLE:mixed-init-weights"
+        elif best["mean"] is None:
             category = "UNDEFINED:" + "; ".join(best["reasons"])
         elif best["expected"] and best["n_rows"] < best["expected"]:
             category = f"MISSING:seeds {best['n_rows']}/{best['expected']}"

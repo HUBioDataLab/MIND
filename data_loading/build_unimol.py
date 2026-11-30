@@ -29,14 +29,23 @@ Books. ``raw rows = rejected + failed + built`` must hold exactly, the number of
 directories must equal the plan, and the built plus failed rows of every chunk must be exactly its
 planned rows. ``--verify-only`` re-runs that check from the files.
 
-Provenance. The manifest records the command, git revision, library versions, the parameters,
-per shard the entry count, byte size and a content digest of every key/value pair (plus the file
-SHA-256 with ``--hash-files``), the tokenizer vocabulary hash, the plan hash and the counts.
+Provenance. The manifest records the command, git revision, the parameters, per shard the entry
+count, byte size and a content digest of every key/value pair (plus the file SHA-256 with
+``--hash-files``), the tokenizer vocabulary hash, a hash of the conversion source files
+(``CONVERSION_SOURCES``), the library versions, the plan hash and the counts. Every chunk sidecar
+records the same identity, the git revision that wrote it and the SHA-256 of its ``.pt`` payload.
 
 Layout. Chunks are written as ``<dest>_<split>_chunk_NNN/processed/`` in the stored-edge layout
-shared with the COCONUT builder, with its metadata sidecar. Writes are atomic (``.partial`` then
-rename), existing chunks are never rewritten, and a restart resumes only when the recorded plan
-and parameters are identical.
+shared with the COCONUT builder, with its metadata sidecar. Writes are atomic (a staging directory
+of the writer, then rename) and existing chunks are never rewritten. One build per destination
+prefix holds ``<dest>_build.lock``. A restart resumes only when the recorded identity (inputs,
+parameters, plan, tokenizer, conversion sources and library versions) is identical and every
+chunk already present records that identity. A complete prefix is never rebuilt or resumed:
+``--verify-only`` checks it.
+
+Verification (``--verify-only`` and the end of every build) checks the plan against its recorded
+hash, that plan and rejected ids cover every raw row exactly once, plan positions, the books of
+every chunk, the payload digest of every chunk and the build identity recorded in every chunk.
 
 Example (detached, survives logout):
     setsid nohup python -u -m data_loading.build_unimol --input <train.lmdb> [<valid.lmdb>] \\
@@ -91,6 +100,15 @@ DEFAULT_MIN_HEAVY_ATOMS = 1
 DEFAULT_CHUNK_SIZE = 95000  # about 200 chunks for the full ligand set
 DEFAULT_RANGE_ROWS = 200000
 ROW_ID_FORMAT = "unimol_{row}"
+# Source files whose code decides the content of a chunk (relative to the repository root).
+CONVERSION_SOURCES = (
+    "data_loading/build_unimol.py", "data_loading/build_coconut.py", "data_loading/build_edge_free_chunks.py",
+    "data_loading/unimol_lmdb.py", "data_loading/cache_to_pyg.py", "data_loading/atom_position_vocab.py",
+    "data_loading/data_types.py", "data_loading/create_chunk_metadata.py", "data_loading/ps_tokenizer/*.py",
+)
+# Fields of a chunk's build record that must equal the current build to reuse or certify the chunk.
+CHUNK_IDENTITY_FIELDS = ("builder", "filter_version", "split_salt", "molecule_key", "shard_content_sha256",
+                         "plan_sha256", "code_sha256", "versions")
 
 KEPT = shared.KEPT
 REASON_NAMES = {1: "no_conformer", 2: "too_few_heavy_atoms", 3: "degenerate_coordinates"}
@@ -413,14 +431,51 @@ def chunk_tasks(plan: pd.DataFrame, scan: ScanResult, dest_prefix: Path, *,
     return tasks
 
 
+def existing_chunk_problems(plan: pd.DataFrame, dest_prefix: Path, source: dict) -> list[str]:
+    """Chunks already present whose recorded build identity differs from ``source``."""
+    problems = []
+    for split, chunk in plan.groupby(["split", "chunk"], sort=True).groups:
+        chunk_dir = chunk_directory(dest_prefix, split, int(chunk))
+        if not chunk_dir.exists():
+            continue
+        sidecars = list((chunk_dir / "processed").glob("*_metadata.json"))
+        if len(sidecars) != 1:
+            problems.append(f"{chunk_dir.name}: expected one metadata sidecar, found {len(sidecars)}")
+            continue
+        recorded = json.loads(sidecars[0].read_text()).get("unimol_build") or {}
+        wrong = sorted(key for key in CHUNK_IDENTITY_FIELDS if recorded.get(key) != source[key])
+        if wrong:
+            problems.append(f"{chunk_dir.name}: written with different {wrong}")
+    return problems
+
+
 # ---------------------------------------------------------------------------
 # Completeness check
 # ---------------------------------------------------------------------------
 
+def expected_chunk_source(manifest: dict) -> dict:
+    """The chunk build identity the manifest of a build implies (``CHUNK_IDENTITY_FIELDS``)."""
+    try:
+        return {
+            "builder": manifest["builder"], "filter_version": manifest["filter_version"],
+            "split_salt": manifest["parameters"]["split_salt"], "molecule_key": manifest["parameters"]["molecule_key"],
+            "shard_content_sha256": [shard["content_sha256"] for shard in manifest["inputs"]["shards"]],
+            "plan_sha256": manifest["plan_sha256"], "code_sha256": manifest["code"]["sha256"],
+            "versions": manifest["versions"],
+        }
+    except (KeyError, TypeError) as exc:
+        raise BuildVerificationError(f"the build manifest lacks the build identity field {exc}") from None
+
+
 def verify_build(dest_prefix: Path, *, max_failure_fraction: Optional[float] = None) -> dict:
-    """Check the finished build against its plan and row books; raise on any gap."""
+    """Check the finished build against its plan, row books, chunk payloads and identity; raise on any gap."""
+    manifest_path = Path(f"{dest_prefix}_build_manifest.json")
+    if not manifest_path.exists():
+        raise BuildVerificationError(f"{manifest_path} not found")
     return shared.verify_build(
         dest_prefix, max_failure_fraction=max_failure_fraction, reason_names=REASON_NAMES, label="UniMol",
+        require_payload_digest=True, source_key="unimol_build",
+        expected_source=expected_chunk_source(json.loads(manifest_path.read_text())),
     )
 
 
@@ -439,6 +494,28 @@ def _parameters(args: argparse.Namespace) -> dict:
     }
 
 
+def code_identity() -> dict:
+    """SHA-256 over the conversion source files (``CONVERSION_SOURCES``), path and content of each."""
+    root = Path(__file__).resolve().parents[1]
+    files = sorted({path for pattern in CONVERSION_SOURCES for path in root.glob(pattern)})
+    missing = [pattern for pattern in CONVERSION_SOURCES if not list(root.glob(pattern))]
+    if missing:
+        raise FileNotFoundError(f"conversion sources not found under {root}: {missing}")
+    digest = hashlib.sha256()
+    for path in files:
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(4, "big") + relative + len(content).to_bytes(8, "big") + content)
+    return {"sha256": digest.hexdigest(), "files": [path.relative_to(root).as_posix() for path in files]}
+
+
+def library_versions() -> dict:
+    import lmdb
+    import torch_cluster
+
+    return dict(shared._versions(), lmdb=lmdb.__version__, torch_cluster=torch_cluster.__version__)
+
+
 def _input_records(shards: Sequence[Path], scan: ScanResult, hash_files: bool) -> list[dict]:
     records = []
     for index, path in enumerate(shards[:len(scan.shard_entries)]):
@@ -451,20 +528,24 @@ def _input_records(shards: Sequence[Path], scan: ScanResult, hash_files: bool) -
 
 
 def run_build(args: argparse.Namespace) -> int:
-    dest_prefix: Path = args.dest_prefix
-    manifest_path = Path(f"{dest_prefix}_build_manifest.json")
-    if manifest_path.exists() and json.loads(manifest_path.read_text()).get("status") == "complete":
-        recorded, requested = json.loads(manifest_path.read_text())["parameters"], _parameters(args)
-        differing = sorted(key for key in requested if recorded.get(key) != requested[key])
-        if differing:
+    """Build under the exclusive lock of the destination prefix (one writer per prefix)."""
+    manifest_path = Path(f"{args.dest_prefix}_build_manifest.json")
+    lock = shared.lock_prefix(args.dest_prefix)
+    try:
+        if manifest_path.exists() and json.loads(manifest_path.read_text()).get("status") == "complete":
             raise ValueError(
-                f"{manifest_path} records a complete build with different {differing}; "
-                "choose a new --dest-prefix instead of rebuilding in place"
+                f"{manifest_path} records a complete build; check it with --verify-only, or choose a new "
+                "--dest-prefix to build again"
             )
-        report = verify_build(dest_prefix)
-        print(f"Build already complete; verification passed: {report['built']:,} rows built.", flush=True)
-        return 0
+        for path in shared.remove_stale_staging(args.dest_prefix):
+            print(f"Removed the staging directory of an interrupted writer: {path}", flush=True)
+        return _run_build_locked(args, manifest_path)
+    finally:
+        lock.close()
 
+
+def _run_build_locked(args: argparse.Namespace, manifest_path: Path) -> int:
+    dest_prefix: Path = args.dest_prefix
     started_utc = datetime.now(timezone.utc).isoformat()
     print(f"UniMol build started {started_utc}", flush=True)
     print(f"  command: {' '.join(sys.argv)}", flush=True)
@@ -489,32 +570,43 @@ def run_build(args: argparse.Namespace) -> int:
     shared.write_once_or_match(Path(f"{dest_prefix}_rejected.csv"), rejected_csv_bytes(scan))
 
     parameters = _parameters(args)
+    code = code_identity()
+    versions = library_versions()
+    plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
     identity = {
         "builder": BUILDER, "filter_version": FILTER_VERSION, "layout": LAYOUT,
         "inputs": {"shards": _input_records(args.input, scan, args.hash_files)},
         "parameters": parameters,
         "tokenizer": {"name": TOKENIZER_NAME, "vocab_sha256": shared._tokenizer_sha256()},
-        "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+        "code": code, "versions": versions,
+        "plan_sha256": plan_sha256,
         "counts": {
             "raw_records": scan.num_records, "rejected_by_reason": reasons,
             "rejected_records": scan.num_records - kept, "kept_records": kept,
         },
     }
+    source = {
+        "filter_version": FILTER_VERSION, "split_salt": args.split_salt, "molecule_key": args.molecule_key,
+        "shard_content_sha256": scan.shard_digests, "builder": BUILDER, "git_sha": _git_sha(),
+        "plan_sha256": plan_sha256, "code_sha256": code["sha256"], "versions": versions,
+    }
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text())
-        if {key: previous.get(key) for key in identity} != identity:
-            raise ValueError(f"{manifest_path} was written by a different build; refusing to mix builds")
+        differing = sorted(key for key in identity if previous.get(key) != identity[key])
+        if differing:
+            raise ValueError(f"{manifest_path} was written by a different build (differs in {differing}); "
+                             "refusing to mix builds")
+        problems = existing_chunk_problems(plan, dest_prefix, source)
+        if problems:
+            raise ValueError(f"chunks of {dest_prefix} were written by a different build; refusing to resume:\n  "
+                             + "\n  ".join(problems[:20]))
         print("  resuming a started build with an identical plan", flush=True)
     else:
         shared._atomic_json(manifest_path, dict(
             identity, status="started", started_utc=started_utc, git_sha=_git_sha(),
-            command=" ".join(sys.argv), versions=shared._versions(),
+            command=" ".join(sys.argv),
         ))
 
-    source = {
-        "filter_version": FILTER_VERSION, "split_salt": args.split_salt, "molecule_key": args.molecule_key,
-        "shard_content_sha256": scan.shard_digests, "builder": BUILDER, "git_sha": _git_sha(),
-    }
     tasks = chunk_tasks(plan, scan, dest_prefix, max_failure_fraction=args.max_failure_fraction, source=source)
     total_chunks = plan.groupby(["split", "chunk"]).ngroups
     print(
@@ -590,7 +682,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         help="rows per scan task; part of the recorded content digest")
     parser.add_argument("--hash-files", action="store_true", help="also record the SHA-256 of each LMDB file")
     parser.add_argument("--verify-only", action="store_true",
-                        help="re-run the completeness check of an existing build")
+                        help="re-run the completeness check of an existing build (the only use of a complete prefix)")
     args = parser.parse_args(argv)
     if abs(sum(args.split_fractions) - 1.0) > 1e-9 or min(args.split_fractions) < 0:
         parser.error(f"--split-fractions must be non-negative and sum to 1: {args.split_fractions}")
@@ -614,7 +706,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     if args.verify_only:
-        report = verify_build(args.dest_prefix)
+        lock = shared.lock_prefix(args.dest_prefix, shared=True)
+        try:
+            report = verify_build(args.dest_prefix)
+        finally:
+            if lock is not None:
+                lock.close()
         print(f"Verification passed: raw {report['raw_records']:,} = rejected {report['rejected']:,} + "
               f"failed {report['failed']:,} + built {report['built']:,}; {report['chunks_built']} chunks.")
         return 0

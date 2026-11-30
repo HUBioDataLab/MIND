@@ -281,3 +281,18 @@ def test_distinct_levels_keep_distinct_report_keys_and_colliding_levels_are_refu
     assert sl.level_key(0.8) == "0.80"
     with pytest.raises(sl.SequenceLeakageError, match="collide"):
         sl.screen(queries, reference, levels=[0.8, 0.80])
+
+
+@pytest.mark.parametrize("level, key", [(1e-5, "1e-05"), (1.5e-5, "1.5e-05"), (0.0001, "0.0001"), (0.8, "0.80"),
+                                        (0.95, "0.95"), (1.0, "1.00"), (0.801, "0.801")])
+def test_level_keys_keep_exponent_forms_and_parse_back(level, key):
+    assert sl.level_key(level) == key
+    assert float(key) == level
+
+
+def test_tiny_positive_level_screens_and_reports_under_its_exponent_key():
+    reference = sl.reference_from_records([("c1", "ACGUACGUAC" * 3, "train")], kmer=4)
+    summary, rows = sl.screen({"q": "ACGUACGUACGUACGU"}, reference, levels=[1e-5, 0.8])
+    assert summary["levels"] == ["1e-05", "0.80"]
+    assert rows[0]["splits_by_level"] == {"1e-05": ["train"], "0.80": ["train"]}
+    assert summary["counts_by_level"]["1e-05"]["seen_train"] == 1

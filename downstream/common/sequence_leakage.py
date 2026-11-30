@@ -255,8 +255,13 @@ def best_local_alignment(aligner, query: str, reference: str) -> Optional[dict]:
 
 
 def level_key(level: float) -> str:
-    """Report key of an identity level: the shortest decimal text (at least two places) that parses back to the level."""
+    """Report key of an identity level: the shortest decimal text (at least two places) that parses back to the level.
+
+    Levels whose shortest text is in exponent form (``1e-05``, ``1.5e-05``) keep that form.
+    """
     text = repr(float(level))
+    if "e" in text or "E" in text:
+        return text
     return text if len(text.split(".")[1]) >= 2 else f"{level:.2f}"
 
 

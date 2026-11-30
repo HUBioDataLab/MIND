@@ -12,12 +12,15 @@ reports, for the interpreter that runs it:
 * ``python``: the interpreter minor version differs from the ``# python: X.Y`` header;
 * ``scan``: a repository file could not be parsed.
 
-Third-party imports are discovered by parsing every ``.py`` file of the repository
+Third-party imports are discovered by parsing the ``.py`` files of the repository
 (imports inside functions, classes and ``try`` blocks that catch ``ImportError`` are
-optional and not reported).
+optional and not reported). When the scan root is the top level of a Git work tree, the
+files tracked by Git are scanned, so untracked local scripts do not count. Otherwise (for
+example a tree exported with ``git archive``) every ``.py`` file below the root is scanned,
+except hidden directories and the local directories in ``SKIPPED_DIRS``.
 
 Exit codes: 0 no findings (or ``--warn``), 1 findings in strict mode (default),
-2 unreadable lock or invalid arguments.
+2 unreadable lock, missing scan root or invalid arguments.
 """
 
 from __future__ import annotations
@@ -27,7 +30,9 @@ import ast
 import importlib
 import importlib.metadata as metadata
 import importlib.util
+import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,7 +76,7 @@ def parse_lock(path: Path) -> tuple[dict[str, str], tuple[int, int] | None]:
     """Return ``{normalized name: version}`` and the optional ``(major, minor)`` of Python."""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         raise LockError(f"cannot read lock file {path}: {error}") from error
     pins: dict[str, str] = {}
     python_version: tuple[int, int] | None = None
@@ -161,8 +166,33 @@ def _sibling_names(directory: Path) -> set[str]:
     return names
 
 
+def git_tracked_files(root: Path) -> list[Path] | None:
+    """Tracked ``.py`` files when ``root`` is the top level of a Git work tree, else ``None``."""
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, env=environment, check=False)
+    except OSError:
+        return None
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root.resolve():
+        return None
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--", "*.py"],
+        capture_output=True, env=environment, check=False)
+    if listing.returncode != 0:
+        raise RuntimeError(
+            f"git ls-files failed in {root}: {listing.stderr.decode(errors='replace').strip()}")
+    names = [name for name in listing.stdout.decode("utf-8").split("\0") if name]
+    return [root / name for name in names]
+
+
 def _python_files(root: Path):
-    for path in sorted(root.rglob("*.py")):
+    tracked = git_tracked_files(root)
+    candidates = sorted(root.rglob("*.py")) if tracked is None else sorted(set(tracked))
+    for path in candidates:
+        if not path.is_file():
+            continue  # tracked file deleted in the working tree
         relative = path.relative_to(root).parts[:-1]
         if any(part in SKIPPED_DIRS or part.startswith(".") for part in relative):
             continue
@@ -177,6 +207,8 @@ def scan_imports(root: Path) -> tuple[dict[str, list[str]], list[Finding]]:
     ``sys.path``).
     """
     root = Path(root)
+    if not root.is_dir():
+        raise NotADirectoryError(f"scan root {root} is not a directory")
     standard = set(sys.stdlib_module_names)
     modules: dict[str, list[str]] = {}
     errors: list[Finding] = []
@@ -280,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
         pins, python_version = parse_lock(args.lock)
     except LockError as error:
         print(f"env_check: {error}", file=sys.stderr)
+        return 2
+    if not args.root.is_dir():
+        print(f"env_check: scan root {args.root} is not a directory", file=sys.stderr)
         return 2
     imports, scan_errors = scan_imports(args.root)
     findings = check_environment(

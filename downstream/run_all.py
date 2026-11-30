@@ -11,7 +11,9 @@ names; ``.random_init`` = RANDOM_INIT=1) go through steps 2-5 the same way (what
 1. A checkpoint path is snapshotted as NAME (``downstream.common.registry.snapshot_model``). NAME already naming
    another checkpoint (sha256 differs from the snapshot card or from the results ledger) stops everything.
 2. Embeddings (``downstream.embed``), one job per task (LBA: one per required split tag), on the GPUs given,
-   at most ``--per-gpu`` jobs per GPU. Splits that already have an embedding (.npz and .json) are not redone.
+   at most ``--per-gpu`` jobs per GPU. Splits that already have an embedding (.npz and .json) are not redone; a pair
+   task's split counts only when its sidecar matches the task, tag, model, init mode, processed-file hash, entity-file
+   hashes and feature digest (the probe still checks pair ids, labels and indices row by row).
    Without a probe head no embedding is computed.
 3. When every embedding job has ended: probes (``downstream.probe``, CPU) per task x head, seeds missing only.
    Then, with ``finetune`` in ``--heads``: one fine-tune job per task (seeds missing only, a seed counts as done when
@@ -329,7 +331,10 @@ def plan_units(units: list, explicit: bool, model: ModelPlan, *, heads: list, se
 
                     problem = (embedding_check.sidecar_problem(record, task=unit.task, tag=unit.split_tag, split=split,
                                                        model_id=model.model_id, processed_file=info["processed"][split])
-                               or embedding_check.checkpoint_problem(record, model_id=model.model_id, sha256=model.sha256)
+                               or embedding_check.checkpoint_problem(record, model_id=model.model_id, sha256=model.sha256,
+                                                                     random_init=model.random_init)
+                               or embedding_check.entity_problem(record, entities_sha256=embedding_check
+                                                                 .processed_entities_sha256(info["processed"][split]))
                                or embedding_check.file_problem(record, npz))
                     if problem:
                         stale.append(f"{npz.name}: {problem}")
@@ -606,7 +611,8 @@ def build_jobs(plan: dict, model: ModelPlan, *, commands: dict, outputs_root: Pa
 
         def argv(slot, unit=unit, head=head, seeds=seeds):
             return (commands["probe"] + common + ["--task", unit.task, "--model-id", model.model_id, "--head", head,
-                                                  "--seeds", *map(str, seeds)] + unit.cli())
+                                                  "--seeds", *map(str, seeds)]
+                    + (["--random-init"] if random_init else []) + unit.cli())
 
         def check(unit=unit, head=head, seeds=seeds, pooling=pooling):
             absent = [s for s in seeds if not (registry.results_dir(unit.task, model.model_id, unit.protocol(head), s,

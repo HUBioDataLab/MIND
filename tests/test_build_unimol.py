@@ -371,10 +371,12 @@ def test_chunks_load_through_the_training_config_path(built, tmp_path, monkeypat
     assert sample.pos.shape == (sample.z.numel(), 3) and int(sample.z.max()) < 120
 
 
-def test_second_run_verifies_and_refuses_changed_parameters(built, shard):
-    assert bu.run_build(_args(built, [shard])) == 0
-    with pytest.raises(ValueError, match="different"):
-        bu.run_build(_args(built, [shard], chunk_size=9))
+def test_a_complete_prefix_is_only_verified_never_rebuilt(built, shard, tmp_path):
+    other = tmp_path / "different.lmdb"
+    _write_lmdb(other, RECORDS[:2])
+    for args in (_args(built, [shard]), _args(built, [shard], chunk_size=9), _args(built, [other])):
+        with pytest.raises(ValueError, match="complete build; check it with --verify-only"):
+            bu.run_build(args)
     assert bu.main(["--verify-only", "--dest-prefix", str(built / "uni")]) == 0
 
 
@@ -452,6 +454,136 @@ def test_resume_refuses_a_different_plan_and_changed_input(built, shard, tmp_pat
     _write_lmdb(other, changed)
     with pytest.raises(ValueError, match="different build"):
         bu.run_build(_args(target, [other]))
+
+
+def _restart(target, victim=("test", 0)):
+    """Mark a copied build as interrupted and remove one chunk."""
+    path = target / "uni_build_manifest.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), status="started")))
+    shutil.rmtree(chunk_directory(target / "uni", *victim))
+
+
+def test_resume_records_every_writing_revision_and_refuses_other_conversion_code(built, shard, tmp_path, monkeypatch):
+    target = _copy_build(built, tmp_path)
+    _restart(target)
+    monkeypatch.setattr(bu, "_git_sha", lambda: "b" * 40)
+    assert bu.run_build(_args(target, [shard])) == 0
+    manifest = json.loads((target / "uni_build_manifest.json").read_text())
+    assert "b" * 40 in manifest["build"]["chunk_git_shas"] and len(manifest["build"]["chunk_git_shas"]) == 2
+    assert manifest["code"]["files"] and "data_loading/build_unimol.py" in manifest["code"]["files"]
+    assert {"lmdb", "torch_cluster", "rdkit"} <= set(manifest["versions"])
+    _restart(target)
+    real = bu.code_identity()
+    monkeypatch.setattr(bu, "code_identity", lambda: dict(real, sha256="0" * 64))
+    with pytest.raises(ValueError, match=r"different build \(differs in \['code'\]\)"):
+        bu.run_build(_args(target, [shard]))
+
+
+def test_resume_refuses_a_chunk_written_by_another_build(built, shard, tmp_path):
+    target = _copy_build(built, tmp_path)
+    _restart(target)
+    sidecar = next((chunk_directory(target / "uni", "train", 0) / "processed").glob("*_metadata.json"))
+    metadata = json.loads(sidecar.read_text())
+    metadata["unimol_build"]["code_sha256"] = "0" * 64
+    sidecar.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match=r"uni_train_chunk_000: written with different \['code_sha256'\]"):
+        bu.run_build(_args(target, [shard]))
+    assert not chunk_directory(target / "uni", "test", 0).exists()
+
+
+def _verify_fails(target, message):
+    with pytest.raises(bu.BuildVerificationError, match=message):
+        bu.verify_build(target / "uni")
+
+
+def test_verification_checks_every_chunk_payload_and_identity(built, tmp_path):
+    target = _copy_build(built, tmp_path)
+    processed = chunk_directory(target / "uni", "val", 0) / "processed"
+    pt = next(processed.glob("*.pt"))
+    original = pt.read_bytes()
+    pt.write_bytes(b"\x00" * 16 + original[16:])
+    _verify_fails(target, "content differs from the digest")
+    pt.write_bytes(original)
+    sidecar = next(processed.glob("*_metadata.json"))
+    metadata = json.loads(sidecar.read_text())
+    sidecar.write_text(json.dumps({**metadata, "pt_sha256": None}))
+    _verify_fails(target, "records no payload digest")
+    changed = json.loads(json.dumps(metadata))
+    changed["unimol_build"]["plan_sha256"] = "0" * 64
+    sidecar.write_text(json.dumps(changed))
+    _verify_fails(target, r"build provenance differs from the manifest on \['plan_sha256'\]")
+    changed = json.loads(json.dumps(metadata))
+    changed["failures"] = changed["failures"] + changed["failures"][:1] if changed["failures"] else changed["failures"]
+    changed["samples"] = changed["samples"] + changed["samples"][:1]
+    changed["num_samples"] = len(changed["samples"])
+    sidecar.write_text(json.dumps(changed))
+    _verify_fails(target, "listed twice")
+    sidecar.write_text(json.dumps(metadata))
+    assert bu.verify_build(target / "uni")["built"] == COUNTS["built"]
+
+
+def test_verification_checks_the_plan_hash_positions_and_exact_row_coverage(built, tmp_path):
+    target = _copy_build(built, tmp_path)
+    plan_path, manifest_path = target / "uni_plan.csv.gz", target / "uni_build_manifest.json"
+    plan = pd.read_csv(plan_path, dtype={"molecule": str})
+    plan.assign(position=0).to_csv(plan_path, index=False, compression="gzip")
+    _verify_fails(target, "plan file hash differs")
+    manifest = json.loads(manifest_path.read_text())
+    manifest_path.write_text(json.dumps({**manifest, "plan_sha256": bu._sha256(plan_path)}))
+    _verify_fails(target, "plan positions are not 0..n-1")
+    rejected_path = target / "uni_rejected.csv"
+    rejected = pd.read_csv(rejected_path)
+    for edit, message in ((lambda r: r.assign(record=r["record"].where(r.index != 0, 10 ** 9)), "1 outside that range"),
+                          (lambda r: r.assign(record=[r["record"].iloc[0]] * len(r)), "listed more than once")):
+        edit(rejected).to_csv(rejected_path, index=False)
+        with pytest.raises(bu.BuildVerificationError, match=message):
+            bu.verify_build(target / "uni")
+
+
+def _built_sample(built):
+    from torch_geometric.data import InMemoryDataset
+
+    dataset = InMemoryDataset()
+    dataset.data, dataset.slices = torch.load(
+        next((chunk_directory(built / "uni", "train", 0) / "processed").glob("*.pt")), weights_only=False)
+    return dataset[0]
+
+
+def test_one_writer_per_prefix(built, shard, tmp_path):
+    target = _copy_build(built, tmp_path)
+    holder = bu.shared.lock_prefix(target / "uni")
+    try:
+        with pytest.raises(bu.shared.PrefixLockedError, match="one writer per destination prefix"):
+            bu.run_build(_args(target, [shard]))
+        with pytest.raises(bu.shared.PrefixLockedError):
+            bu.main(["--verify-only", "--dest-prefix", str(target / "uni")])
+    finally:
+        holder.close()
+    stale = chunk_directory(target / "uni", "train", 0).with_name("uni_train_chunk_000.partial-interrupted")
+    (stale / "processed").mkdir(parents=True)
+    _restart(target)
+    assert bu.run_build(_args(target, [shard])) == 0  # under the lock, an interrupted writer's staging is removed
+    assert not stale.exists()
+
+
+def test_a_writer_never_touches_the_staging_of_another(built, tmp_path):
+    chunk_dir = chunk_directory(tmp_path / "uni", "train", 0)
+    active = chunk_dir.with_name(chunk_dir.name + ".partial-active")
+    (active / "processed").mkdir(parents=True)
+    (active / "processed" / "marker").write_text("in use")
+    bu.shared.write_stored_edge_chunk([_built_sample(built)], chunk_dir, record_ids=[0], extra_metadata={})
+    assert (active / "processed" / "marker").read_text() == "in use"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["uni_train_chunk_000", "uni_train_chunk_000.partial-active"]
+    metadata = json.loads(next((chunk_dir / "processed").glob("*_metadata.json")).read_text())
+    assert metadata["pt_sha256"] == bu._sha256(next((chunk_dir / "processed").glob("*.pt")))
+
+
+def test_verification_without_a_lock_file_writes_nothing(built, tmp_path):
+    target = _copy_build(built, tmp_path)
+    for lock in target.glob("*.lock"):
+        lock.unlink()
+    assert bu.main(["--verify-only", "--dest-prefix", str(target / "uni")]) == 0
+    assert not list(target.glob("*.lock"))
 
 
 def test_existing_chunk_is_never_overwritten(built):

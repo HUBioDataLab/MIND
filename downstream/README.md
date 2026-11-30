@@ -49,7 +49,7 @@ make ds-status                               # state of this month's ds_* logs
 | ESM-2 | `python -m downstream.embed --task ec --model esm2_t12_35M_UR50D --hf-cache-dir DIR` | GPU inference |
 | Foldseek 3Di | `python -m downstream.baselines.foldseek_3di --task ec --foldseek BIN --threads 16` | data processing, CPU |
 | SaProt | `python -m downstream.embed --task ec --model saprot_650m_pdb --hf-cache-dir DIR` | GPU inference |
-| probe | `python -m downstream.probe --task <task> --model-id <id> --head linear\|mlp [--pooling P]` | CPU training |
+| probe | `python -m downstream.probe --task <task> --model-id <id> --head linear\|mlp [--pooling P] [--random-init]` (`--random-init` for a `<snapshot>.random_init` id; pair tasks take the init mode from this flag only) | CPU training |
 | fine-tune | `python -m downstream.finetune --task <task> --model <snapshot> [--random-init]` | GPU training, one GPU |
 | report | `python -m downstream.report --task <task>` | CPU |
 | ledger | `python -m downstream.ledger add --outputs-root DIR`, `downstream.ledger_report report`, `downstream.ledger_compare --a A --b B` | CPU, writes only under `$MIND_RESULTS_ROOT` |
@@ -281,10 +281,15 @@ Each of its embedding records holds `init_fingerprint`, the sha256 of the initia
 (`downstream.common.encoder.init_fingerprint`). `embed` refuses to add a split next to records with another (or no)
 fingerprint, `run_all` reports such a cache as an error, and the probe and the ledger refuse splits that disagree.
 A fine-tune records the fingerprint of its starting weights in `config.json`. Each ledger row stores it as
-`init_fingerprint` (null for pretrained, baseline and evaluation rows). The reports refuse to average random-init rows
-of one setting whose fingerprints differ for the same snapshot and init seed (each fine-tune seed has its own init
-seed); a random-init row without the field lists `init_fingerprint` under missing provenance (†). Mark the rows of
-all but one encoder superseded with `ledger annotate` (selector `init_fingerprint=<value>`). Saved configs that contain
+`init_fingerprint` (null for pretrained, baseline and evaluation rows). The ledger refuses a frozen-probe control
+whose embedding splits disagree on snapshot or init seed, or whose model id is not `<snapshot>.random_init[_s<seed>]`
+for them. The reports do not average the random-init rows of one model in one setting when, for the same snapshot,
+checkpoint and init seed (each fine-tune seed has its own init seed), two fingerprints occur or a fingerprint occurs
+next to rows that record none: each cell of that model shows `UNAVAILABLE:mixed-init-weights` with the reason in a
+footnote, and the summary, missing-cell list and `ledger_compare` mark that cell only. A random-init row without the
+field lists `init_fingerprint` under missing provenance (†); cells whose rows all lack it keep their mean. Mark the
+rows of all but one encoder superseded with `ledger annotate` (selector `init_fingerprint=<value>`, or
+`source_metrics_path=<file>` for rows without one). Saved configs that contain
 the graph readout layer 'P' keep the initial weights earlier code built for the same seed (see
 `Docs/architecture/MODEL_OVERVIEW.md`), so their existing complete caches remain valid.
 

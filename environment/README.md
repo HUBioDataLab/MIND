@@ -71,11 +71,14 @@ make test-unit
 ```
 
 `tools/env_check.py` exit codes: `0` no findings (or `--warn`), `1` findings in strict mode
-(the default), `2` unreadable lock or invalid arguments. It reports locked packages that are
+(the default), `2` unreadable lock, missing scan root or invalid arguments. It reports locked packages that are
 missing or installed at another version, third-party modules imported at module level by the
 repository that are missing or belong to a distribution absent from the lock, and a Python
 minor version that differs from the lock header. Imports inside functions and optional
 `try`/`except ImportError` imports are not reported; the lock still contains their packages.
+In a Git work tree only the tracked files are scanned, so untracked local scripts are ignored;
+in an exported tree without Git metadata (`git archive`) every `.py` file is scanned except
+hidden and local output directories.
 
 `bitsandbytes` prints a notice that it was compiled without GPU support when no GPU is
 visible; this is expected on a CPU-only machine and is not a mismatch.

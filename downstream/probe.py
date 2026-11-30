@@ -445,6 +445,10 @@ def main(argv=None) -> int:
                         help="LBA: identity30 (default) | identity60; NPASS: optional, must equal seed<k> of every seed; "
                              "RNA-ligand: random | rna | mol | both (required)")
     parser.add_argument("--representation", default=None, help="LBA only: joint (default) | separate")
+    parser.add_argument("--random-init", action="store_true",
+                        help="the embeddings are of a random-init control (--model-id <snapshot>.random_init[_s<seed>]); "
+                             "the init mode is never read from the model id")
+    parser.add_argument("--init-seed", type=int, default=0, help="init seed of the random-init control (with --random-init)")
     parser.add_argument("--threads", type=int, default=8, help="CPU threads for torch; the machine is shared with training runs")
     parser.add_argument("--feature-scaling", default="standardize", choices=FEATURE_SCALINGS,
                         help="standardize: train mean/std per feature (every encoder embedding); none: raw features "
@@ -452,6 +456,11 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    if args.init_seed and not args.random_init:
+        parser.error("--init-seed needs --random-init")
+    if args.random_init and not args.model_id.endswith(embedding_check.random_init_suffix(args.init_seed)):
+        parser.error(f"--random-init with --init-seed {args.init_seed} needs --model-id "
+                     f"<snapshot>{embedding_check.random_init_suffix(args.init_seed)}")
     run = run_record()
     torch.set_num_threads(args.threads)
     task = load_task(args.task)
@@ -504,7 +513,9 @@ def main(argv=None) -> int:
         data = {name: load_embeddings(args.task, args.model_id, embedding_prefix(tag) + name, pooling,
                                       args.outputs_root, kind=kind, arrays=verified.get(name))
                 for name in names}
-        provenance = {s: json.loads(Path(p).with_suffix(".json").read_text()) for s, (_, _, _, p) in data.items()}
+        # a pair run keeps the sidecar read that verified its bytes; a second read could be another generation
+        provenance = (sidecars if kind == "pair_classification" else
+                      {s: json.loads(Path(p).with_suffix(".json").read_text()) for s, (_, _, _, p) in data.items()})
         fingerprint = {"fingerprint" in record for record in provenance.values()}
         if len(fingerprint) != 1:
             parser.error("the embedding splits disagree on being a fingerprint")
@@ -528,11 +539,13 @@ def main(argv=None) -> int:
         pair_index = {}
         if kind == "pair_classification":
             # the files are found by name; before anything is fitted they are tied to the processed splits they claim
-            snapshot = embedding_check.model_identity(args.model_id)[0]
+            snapshot = embedding_check.model_identity(args.model_id, random_init=args.random_init,
+                                                      init_seed=args.init_seed)
             card_sha256 = resolve_model(snapshot, root=args.outputs_root, verify=False).card["sha256"]
             audit = embedding_check.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
-                                                sha256=card_sha256, paths={name: data[name][3] for name in data},
-                                                records=provenance, arrays=verified)
+                                                sha256=card_sha256, random_init=args.random_init,
+                                                init_seed=args.init_seed, paths=files, records=provenance,
+                                                arrays=verified)
             pair_index = {axis: {name: verified[name][f"pair_{axis}_index"] for name in data}
                           for axis in ("rna", "ligand")}
             embedding_check_audits[tag] = audit
