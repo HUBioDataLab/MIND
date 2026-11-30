@@ -131,3 +131,19 @@ def test_train_extra_arguments_and_step_benchmark_target():
     assert '--report "/r/report.json"' in bench and 'CUDA_VISIBLE_DEVICES=1' in bench
     help_text = _make("help")
     assert "bench-steps" in help_text and "TRAIN_ARGS" in help_text
+
+
+def test_pilot_summary_and_scale_eta_targets():
+    text = _make("-n", "pilot-summary", "RUNS=/o/run_a /o/run_b")
+    assert "core.scale_pilot_summary" in text and '--run "/o/run_a" --run "/o/run_b"' in text
+    assert 'CUDA_VISIBLE_DEVICES=""' in text
+    eta = _make("-n", "scale-eta", "REPORT=/r/report.json", "EPOCHS=50", "GPUS=3")
+    assert "core.scale_eta" in eta and '--report "/r/report.json"' in eta
+    assert "--epochs 50" in eta and "--gpus 3" in eta
+    default = _make("-n", "scale-eta", "REPORT=/r/report.json")
+    assert "--epochs 100" in default and "--gpus 2" in default
+    help_text = _make("help")
+    assert "pilot-summary" in help_text and "scale-eta" in help_text
+    for args in (["pilot-summary"], ["scale-eta"]):
+        result = subprocess.run(["make", "--no-print-directory", *args], cwd=REPO, capture_output=True, text=True)
+        assert result.returncode != 0 and "ERROR: set" in result.stdout + result.stderr

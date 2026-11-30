@@ -7,15 +7,15 @@ import pytest
 import torch
 
 from downstream.common import registry
+from tiny_model_helpers import tiny_hparams
 
 
-def _fake_checkpoint(run_dir):
+def _fake_checkpoint(run_dir, hparams=None):
     run_dir.mkdir(parents=True)
     path = run_dir / "best.ckpt"
     torch.save({
         "epoch": 3, "global_step": 120, "pytorch-lightning_version": "2.5.2", "state_dict": {},
-        "hyper_parameters": {"config": {"multi_domain": {"datasets": {
-            "pdb": {"enabled": True}, "rna": {"enabled": True}, "unimol": {"enabled": False}}}}},
+        "hyper_parameters": {"config": hparams if hparams is not None else tiny_hparams()},
         "callbacks": {"ModelCheckpoint{'monitor': 'val_total_loss'}": {
             "monitor": "val_total_loss", "best_model_score": torch.tensor(0.75),
             "current_score": torch.tensor(0.8), "best_model_path": str(path)}},
@@ -92,3 +92,29 @@ def test_registry_cli(tmp_path, capsys):
     assert registry.main(["--outputs-root", root, "alias", "current_best", "snap_cli"]) == 0
     assert registry.resolve_model("current_best", root=tmp_path / "out").model_id == "snap_cli"
     assert '"sha256"' in capsys.readouterr().out
+
+
+def test_card_records_parameter_counts_and_architecture(tmp_path):
+    dest = registry.snapshot_model(_fake_checkpoint(tmp_path / "run"), "snap", root=tmp_path / "out")
+    card = json.loads((dest / "card.json").read_text())
+    from core.pretraining_config import create_pretraining_config
+    from core.pretraining_model import PretrainingESAModel
+
+    with torch.device("meta"):
+        model = PretrainingESAModel(create_pretraining_config(**tiny_hparams()))
+    expected = model.parameter_counts()
+    counts = card["param_counts"]
+    assert {key: counts[key] for key in expected} == expected
+    assert 0 < counts["esa_blocks"] < counts["downstream_encoder"]
+    assert card["arch"] == {"graph_dim": 32, "hidden_dims": [32, 32], "num_heads": [4, 4],
+                            "layer_types": ["M", "S"], "mlp_hidden_size": 64, "num_mlp_layers": 3,
+                            "tag": "W32-L2"}
+
+
+def test_snapshot_fails_loud_when_the_hparams_cannot_build_a_model(tmp_path):
+    broken = tiny_hparams()
+    broken["hidden_dims"] = [32]  # one width for two layers
+    src = _fake_checkpoint(tmp_path / "run", hparams=broken)
+    with pytest.raises(RuntimeError, match="cannot build the model"):
+        registry.snapshot_model(src, "snap", root=tmp_path / "out")
+    assert not (tmp_path / "out" / "models" / "snap").exists()

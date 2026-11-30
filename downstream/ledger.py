@@ -418,7 +418,15 @@ def _model_record(card_path: Path, card: dict) -> dict:
         "train_config_sha256": card.get("config_sha256"), "domains": card.get("domains"),
         "created_utc": card.get("created_utc"), "snapshot_repo_commit": card.get("snapshot_repo_commit"),
         "selection_rule": selection_rule(card), "card_path": str(card_path), "card_sha256": sha256_path(card_path),
+        "param_counts": card.get("param_counts"), "arch": card.get("arch"),
     }
+
+
+def _size_fields(card: Optional[dict]) -> dict:
+    """Parameter counts and architecture tag from the snapshot card (null for old cards and models without one)."""
+    counts, arch = (card or {}).get("param_counts") or {}, (card or {}).get("arch") or {}
+    return {"model_params_downstream_encoder": counts.get("downstream_encoder"),
+            "model_params_total": counts.get("total"), "model_arch_tag": arch.get("tag")}
 
 
 def _load_card(outputs_root: Optional[Path], snapshot: str, sha: str) -> tuple[Optional[dict], Optional[Path]]:
@@ -678,7 +686,7 @@ def flatten_run(metrics_path: Path, catalog: dict, outputs_root: Optional[Path])
         "schema_version": SCHEMA_VERSION, "model_key": metrics["model_id"], "model_kind": prov["model_kind"],
         "model_sha256": prov["model_sha256"], "hf_revision": prov["hf_revision"], "hf_model": prov["hf_model"],
         "template_model_key": prov["snapshot"] if random_init else None, "init_seed": prov["init_seed"],
-        "init_fingerprint": prov["init_fingerprint"], **train,
+        "init_fingerprint": prov["init_fingerprint"], **train, **_size_fields(card),
         "input_feature": prov.get("input_feature"), "task": task, "task_family": spec["family"], "kind": kind,
         "data_revision": revisions.pop() if revisions else None, "split_tag": split_tag,
         "representation": representation, "protocol_family": prov["protocol_family"], "head": prov["head"],
@@ -745,7 +753,8 @@ def flatten_eval(eval_dir: Path, catalog: dict, outputs_root: Optional[Path]) ->
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": card["name"] if card else f"ckpt_sha256:{sha[:12]}",
         "model_kind": "mind", "model_sha256": sha, "hf_revision": None, "hf_model": None,
-        "template_model_key": None, "init_seed": None, "init_fingerprint": None, **train, "task": task,
+        "template_model_key": None, "init_seed": None, "init_fingerprint": None, **train, **_size_fields(card),
+        "task": task,
         "task_family": spec["family"],
         "kind": spec["kind"], "data_revision": prov.get("data_source"), "split_tag": None, "representation": None,
         "protocol_family": "evaluation", "head": None,
