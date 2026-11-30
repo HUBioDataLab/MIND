@@ -24,7 +24,7 @@ Docs/
 | Topic | Documents |
 |---|---|
 | Architecture | [Overview](architecture/MODEL_OVERVIEW.md), [virtual slots](architecture/VIRTUAL_SLOTS.md), [hybrid edges](architecture/HYBRID_EDGES.md) |
-| Data | [Pipeline](data/DATA_PIPELINE.md), [UniMol build](data/UNIMOL_BUILD.md), [data representation](data/DATA_REPRESENTATION.md) (protein and RNA slots, atom ids, position codes) |
+| Data | [Pipeline](data/DATA_PIPELINE.md), [UniMol build](data/UNIMOL_BUILD.md), [data verification](data/VERIFY_DATA.md), [data representation](data/DATA_REPRESENTATION.md) (protein and RNA slots, atom ids, position codes) |
 | Training | [Guide](training/TRAINING_GUIDE.md), [bounded encoder reproduction](training/reproduce_encoder_findings.py) |
 | Downstream | [Downstream evaluation](../downstream/README.md) (tasks, protocols, results ledger) |
 | References | [External-model references](reference/EXTERNAL_MODELS.md) |

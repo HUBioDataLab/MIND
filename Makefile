@@ -47,6 +47,9 @@ PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
 ifneq ($(strip $(EPOCHS)),)
   TRAIN_EPOCH_ARGS := --max-epochs $(EPOCHS)
 endif
+ifneq ($(strip $(EPOCHS)),)
+  VERIFY_EPOCH_ARGS := --epochs $(EPOCHS)
+endif
 ifneq ($(strip $(SEED)),)
   TRAIN_SEED_ARGS := --seed $(SEED)
 endif
@@ -131,7 +134,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan eval-pretrain eval-counterfactual
+.PHONY: train test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual
 
 PLAN_EPOCHS ?= 5
 
@@ -155,6 +158,23 @@ check-epoch-plan:
 	grep -E '^PLAN_SUMMARY: ' $$plan_log; \
 	if [ $$rc -ne 0 ]; then tail -n 20 $$plan_log >&2; fi; \
 	echo "log: $$plan_log"; \
+	exit $$rc
+
+# Check the config's training data against an expected inventory (CPU, metadata only, read-only):
+# EXPECTED=<yaml>, or WRITE_EXPECTED=<new yaml> to record this machine's inventory; REPORT=<new json>;
+# VERIFY_ARGS="--hash --check-payload --workers N" (hashing reads every chunk file: run it detached).
+verify-data:
+	@test -n "$(EXPECTED)" -o -n "$(WRITE_EXPECTED)" || { echo "ERROR: set EXPECTED=<yaml> (or WRITE_EXPECTED=<new yaml>)"; exit 1; }
+	@mkdir -p $(LOG_MONTH_DIR); \
+	verify_log=$(LOG_MONTH_DIR)/verify_data_$(CONFIG_TAG)_$(_LOG_DATETIME).log; \
+	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 19 python -m data_loading.verify_data \
+		--config-yaml-path $(CONFIG_FILE) $(if $(EXPECTED),--expected "$(EXPECTED)") \
+		$(if $(WRITE_EXPECTED),--write-expected "$(WRITE_EXPECTED)") $(if $(REPORT),--report "$(REPORT)") \
+		$(TRAIN_SEED_ARGS) $(VERIFY_EPOCH_ARGS) $(VERIFY_ARGS) > $$verify_log 2>&1; \
+	rc=$$?; \
+	grep -E '^(FINDING|VERIFY_SUMMARY)' $$verify_log; \
+	if [ $$rc -ne 0 ]; then grep -E '^FAIL' $$verify_log >&2; fi; \
+	echo "log: $$verify_log"; \
 	exit $$rc
 
 train:
@@ -648,6 +668,7 @@ help:
 	@echo "    make train CONFIG=m MAX_ATOMS=18000      Override dynamic atom budget"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
+	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"
 	@echo "    make test-unit                       Run the complete unit-test suite"
 	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"
 	@echo "    make eval-pretrain CKPT=<ckpt> SPLIT=test GPU=<id> OUT=<new dir>  Offline checkpoint eval (GPU)"
