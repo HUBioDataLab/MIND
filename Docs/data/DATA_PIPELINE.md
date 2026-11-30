@@ -303,6 +303,9 @@ or pipeline change, the focused checks are:
 pytest -v tests/test_adapters.py tests/test_build_edge_free_chunks.py tests/test_build_coconut.py tests/test_rna_baseline_subset.py
 ```
 
+To prove that a whole config's data is complete and equals a recorded inventory, run
+`make verify-data` ([data verification](VERIFY_DATA.md)).
+
 Then inspect one generated graph with `torch.load` and confirm `pos` has shape
 `[N, 3]`, all node-aligned fields have length `N`, and a protein residue still
 has 14 slots.
