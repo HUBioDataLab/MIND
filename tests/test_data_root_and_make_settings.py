@@ -163,6 +163,17 @@ def test_scaling_targets():
                     "EVAL_TASKS=molnet", "OUTPUTS_ROOT=/o", "MIND_GPU_LOCK_DIR=/locks")
     assert "--heads linear " in default and '--eval-tasks "molnet"' in default and "--plan" not in default
     assert '--outputs-root "/o"' in default and '--lock-dir "/locks"' in default
+    assert "--ckpt" not in default and "--force" not in default and "--keep-free" not in default
+    resumed = _make("-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=150", "TRAIN_GPU=3",
+                    "STAGES=train,snapshot", "CKPT=/c/epoch-100.ckpt", "FORCE=1", "RESUME=no", "RESUME_EVERY=10",
+                    "RESUME_KEEP=3", "KEEP_FREE=0")
+    assert '--ckpt "/c/epoch-100.ckpt" --force --resume no --resume-every 10 --resume-keep 3' in resumed
+    assert "--keep-free 0" in resumed and "--stages train,snapshot" in resumed and "--eval-gpus" not in resumed
+    assert "--ri-finetune-tasks" not in resumed
+    subset = _make("-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=100", "RI_FINETUNE_TASKS=all")
+    assert '--ri-finetune-tasks "all"' in subset
+    pilot_free = _make("-n", "scale-pilot", "SIZE=30m", "LRS=0.00025", "GPUS=1", "EPOCHS=10", "SEED=42", "KEEP_FREE=0")
+    assert "--keep-free 0" in pilot_free
     status = _make("-n", "scale-status", "RUN=custom_id", "BENCH=/r/bench.json")
     assert 'core.scaling status --run "custom_id" --bench "/r/bench.json"' in status
     assert 'core.scaling stop --run "custom_id"' in _make("-n", "scale-stop", "RUN=custom_id")

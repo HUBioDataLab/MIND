@@ -15,6 +15,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from core import evaluate_pretrain as ev
+from core import scaling
 from core.milestone_checkpoint import MilestoneCheckpoint, epoch_milestone_name
 from core import pretraining_model
 from core.pretraining_config import create_pretraining_config, load_config_yaml
@@ -117,3 +118,16 @@ def test_w640_checkpoint_to_embedding_and_offline_evaluation(cpu_flash, tmp_path
     assert metrics["provenance"]["checkpoint"]["sha256"] == digest
     assert set(metrics["domain_mlm"]) == {"protein", "rna", "unimol", "coconut"}
     assert hashlib.sha256(ckpt.read_bytes()).hexdigest() == digest
+
+    # resume preflight of the pipeline against the real size configs: the architecture matches 30m, not 6m; a
+    # one-batch epoch is not an epoch boundary of the 6400-batch plan
+    def inspect(size):
+        params = scaling.make_params(size=size, seed=config.seed, lr=config.lr, epochs=100)
+        info = scaling.ConfigInfo(path="", sha256="", resolved_sha256="", parameter_counts={},
+                                  batches_per_epoch=6400, checkpoint_every_n_epochs=10)
+        return scaling.inspect_checkpoint(ckpt, params, info)
+    source = inspect("30m")
+    assert source.sha256 == digest and source.global_step == 1 and source.completed_epochs == 1
+    assert not any("architecture" in p or "state dict" in p or "optimizer" in p for p in source.hard), source.hard
+    assert any("1 of 6400 batches" in p for p in source.hard) and any("global_step 1" in p for p in source.hard)
+    assert any("architecture differs" in p for p in inspect("6m").hard)
