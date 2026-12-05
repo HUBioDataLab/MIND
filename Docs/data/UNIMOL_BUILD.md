@@ -14,6 +14,21 @@ python -m data_loading.build_unimol --verify-only --dest-prefix <prefix>
 run resumes only when its recorded plan, parameters and input digests are identical. The LMDB reader is
 [`data_loading/unimol_lmdb.py`](../../data_loading/unimol_lmdb.py).
 
+## Source archive
+
+The shards come from the Uni-Mol molecular pretraining archive
+`https://bioos-hermite-beijing.tos-cn-beijing.volces.com/unimol_data/pretrain/ligands.tar.gz`:
+
+| Property | Value |
+|---|---|
+| Size | 123,222,420,920 bytes |
+| MD5 (published by the server as object metadata) | `9a67cc90ebf5bddb30b295eabef0b707` |
+| SHA-256 (measured) | `b5fa7dc6de7e585f4cdae4f9b3ab66a6a8e148a967ba08bfc2e81085b613a0c7` |
+| Members, in order | `ligands/Readme.txt`, `ligands/valid.lmdb` (98,844 rows), `ligands/clean_smi.csv.gz`, `ligands/train.lmdb` (18,837,320 rows, about 160 GB) |
+
+Every record checked holds 10 conformers (the archive's Readme says 11). The `smi` value is a
+`numpy.str_`.
+
 ## Rows and identifiers
 
 - Rows are numbered through the shards in the order of `--input`, and inside a shard in LMDB key order
@@ -104,6 +119,29 @@ An empty `bond_edge_index` that only the rebuild carries is reported as a note, 
 
 Row numbers are valid only when `--input` lists the same shards in the same order as the build that produced
 the chunks.
+
+### The `universal_unimol` chunks
+
+The 200 `universal_unimol_chunk_<k>` chunks (18,653,203 graphs) were produced before this builder by a
+conversion whose code is not kept. A comparison of every row of chunks 0, 1, 100 and 199 with the rows of
+`train.lmdb` converted by the builder established:
+
+- Only `train.lmdb` was used. Chunk `k` holds the rows `k * 94,187` up to `(k + 1) * 94,187` in row order,
+  except chunk 0, which stops at row 15,828. There is no split and no shuffle.
+- The rows missing from a chunk are exactly the rows that fail tokenization in the builder (about 0.57%,
+  mostly the `g1 node, g2 node` assertion of the bond assignment); no row is rejected by the filters.
+- Identifiers, the first conformer, the removal of hydrogens and the atom and edge counts agree for every
+  compared molecule. In chunks 0 and 199 an atom-order-independent check also found the elements and
+  coordinates of the atoms, `pos_code`, `entity_idx` and the radius graph (as atom pairs with their
+  distances) equal for every molecule.
+- The fragmentation does not agree for about 82% of the molecules: `block_symbols`, `block_idx` and,
+  through them, the atom order and the edge indices differ. The chunks were tokenized with a fragment
+  vocabulary that is not the vendored PS_300 (one chunk uses 263 multi-atom fragment SMILES, 56 of which
+  are absent from PS_300, while the builder only produces PS_300 fragments). That vocabulary is not
+  available, so the builder reproduces the molecules and their geometry but not those blocks.
+
+`compare-unimol` therefore reports `block_idx`, `block_symbols`, `pos`, `z`, `edge_index` and `edge_attr`
+as different for these chunks.
 
 ## Tests
 
