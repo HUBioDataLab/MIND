@@ -1588,3 +1588,52 @@ def test_pilot_pick_refuses_runs_that_are_not_one_grid(env):
     messages = []
     assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
     assert "not one grid" in messages[-1]
+
+
+# -- resume recovery ---------------------------------------------------------------------------------------------
+
+
+def test_set_aside_never_overwrites_an_archived_file_of_the_same_attempt(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    (train / "last.ckpt").write_text("first")
+    first = scaling.set_aside(train, 1, 1)
+    (train / "last.ckpt").write_text("second")
+    second = scaling.set_aside(train, 1, 1)               # the same attempt number again
+    assert first != second and len(set(first + second)) == 2
+    assert sorted(Path(path).read_text() for path in first + second) == ["first", "second"]
+
+
+def test_a_run_cut_after_the_terminal_checkpoint_is_completed_without_a_trainer(env):
+    request = env.request(epochs=2, stages="train,snapshot")
+    assert env.drive(request)[0] == 0
+    marker = request.files.marker_path("train")
+    marker.unlink()                                       # cut after the last checkpoint, before the done marker
+    check = env.preflight(env.request(epochs=2, stages="train,snapshot"))
+    assert check.ok, check.text()
+    assert check.resume["kind"] == "complete" and "without starting a trainer" in check.text()
+    original = env.commands.train
+    env.commands.train = [sys.executable, "-c", "raise SystemExit(7)"]       # any trainer start would fail the stage
+    code, messages = env.drive(env.request(epochs=2, stages="train,snapshot"))
+    env.commands.train = original
+    assert code == 0, messages
+    assert request.files.marker("train")["completed_from_disk"].endswith("epoch-002.ckpt")
+
+
+def test_an_unfinished_csv_is_not_completed_from_disk(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()
+    metrics = next((request.files.train_dir / "csv_logs").glob("version_*/metrics.csv"))
+    metrics.write_text("\n".join(metrics.read_text().splitlines()[:-1]) + "\n")   # the final validation is missing
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"
+
+
+def test_an_earlier_milestone_of_another_content_blocks_the_resume(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch, epochs=5, crash_after=3, milestones="1,2,3,5", resume_every=2)
+    assert not _failed(env.preflight(env.request(epochs=5, milestones="1,2,3,5", stages="train")), "resume")
+    ckpt = request.files.train_dir / scaling.checkpoint_name(1)
+    ckpt.write_text(json.dumps({**json.loads(ckpt.read_text()), "global_step": 99}))
+    check = env.preflight(env.request(epochs=5, milestones="1,2,3,5", stages="train"))
+    assert "epoch-001.ckpt before the resume point holds" in _failed(check, "resume")[0].detail

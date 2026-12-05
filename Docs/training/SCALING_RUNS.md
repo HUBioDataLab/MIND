@@ -231,6 +231,11 @@ make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=150 TRAIN_GPU=3 EVAL_GPUS=5 RU
 `PLAN=1` prints the source checkpoint, its sha256, completed epochs and step, the epochs left, the trainer command
 with `--ckpt-path` and, with `BENCH=`, the `core.scale_eta` estimate of the epochs left.
 
+**Cut after the last checkpoint.** When a run stopped after `epoch-<EPOCHS>.ckpt` was written and before the train
+stage was marked done, a repeat of the command checks that checkpoint and the CSV log (milestone epoch and step, final
+validation of the run) and completes the stage without starting a trainer; if a check fails it falls back to the resume
+rules below. Older milestones before a resume point are read, not only looked up: a wrong epoch or step blocks the resume.
+
 **Resume points.** The train stage writes `resume-epoch-NNN.ckpt` after every `RESUME_EVERY` completed epochs (not
 after the final epoch), to a temporary name and renamed, then `resume-epoch-NNN.ready.json` with its size and
 sha256; it keeps the newest `RESUME_KEEP`. Milestone checkpoints `epoch-NNN.ckpt` are written at the same point of
@@ -267,8 +272,8 @@ is part of the parameter set; `run.json` records its sha256.
 | schedule family | hard | `lr_schedule_interval` differs, or the scheduler position differs from `global_step` |
 | peak LR | hard | the scheduler's saved peak LR differs from `LR` (the restored scheduler would keep its own) |
 | epoch boundary | hard | written inside an epoch, or `global_step` is not completed epochs x `epoch_num_batches` |
-| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order and random draws of the new seed |
-| `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`, and the next LR jumps (the preflight prints both values) |
+| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order of the new seed; the restored random state, when the checkpoint holds one, continues the old stream for masking, dropout and random edges |
+| `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`; the first update after the resume still uses the LR stored in the checkpoint and the new schedule applies from the second update (the preflight prints both values) |
 | `config` | soft | other non-architecture config fields differ (data, masking, losses); the fields are listed |
 
 `FORCE=1` accepts the soft checks only and records them in `run.json` and the manifest. A checkpoint without the

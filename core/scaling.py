@@ -1214,6 +1214,15 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
     if files.run_json.is_file() and train_interrupted(files):
         if request.resume == "no":
             return None, []
+        terminal = files.train_dir / checkpoint_name(params.epochs)
+        if terminal.is_file():
+            # cut after the terminal checkpoint and before the stage was marked done: nothing is left to train
+            problems, _ = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
+                                            returncode=None, commands=commands)
+            if not problems:
+                return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": params.epochs,
+                        "global_step": params.epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
+                        "notes": [], "rng_state": False}, []
         candidates = boundary_candidates(files.train_dir) if files.train_dir.is_dir() else []
         if candidates:
             newest = candidates[0]
@@ -1224,11 +1233,25 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
             if source.completed_epochs is not None and source.completed_epochs != newest["completed_epochs"]:
                 problems.append(f"it holds {source.completed_epochs} completed epochs, its name says "
                                 f"{newest['completed_epochs']}")
-            missing = [k for k in params.milestones if source.completed_epochs is not None
-                       and k <= source.completed_epochs and not (files.train_dir / checkpoint_name(k)).is_file()]
+            earlier = [k for k in params.milestones
+                       if source.completed_epochs is not None and k <= source.completed_epochs]
+            missing = [k for k in earlier if not (files.train_dir / checkpoint_name(k)).is_file()]
             if missing:
                 problems.append(f"milestone checkpoint(s) {', '.join(checkpoint_name(k) for k in missing)} before "
                                 "the resume point are missing")
+            for k in earlier:
+                if k in missing:
+                    continue
+                try:
+                    saved_epoch, step = commands.checkpoint_progress(files.train_dir / checkpoint_name(k))
+                except Exception as exc:  # noqa: BLE001 - an unreadable milestone is a problem of the resume
+                    problems.append(f"{checkpoint_name(k)} before the resume point is unreadable: "
+                                    f"{type(exc).__name__}: {exc}")
+                    continue
+                if (saved_epoch, step) != (k - 1, k * config.batches_per_epoch):
+                    problems.append(f"{checkpoint_name(k)} before the resume point holds zero-based epoch "
+                                    f"{saved_epoch} and global_step {step}, expected {k - 1} and "
+                                    f"{k * config.batches_per_epoch}")
             if problems:
                 return None, [f"the newest epoch-boundary checkpoint {newest['path']} cannot continue run "
                               f"{params.run}: " + "; ".join(problems) + "; an older checkpoint is not used in its "
@@ -1361,6 +1384,9 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
 def resume_detail(plan: Optional[dict], params: Params) -> str:
     if plan is None:
         return "trains from scratch (no checkpoint)"
+    if plan["kind"] == "complete":
+        return (f"the terminal checkpoint {plan['path']} ({plan['completed_epochs']} epochs) and the CSV log pass every "
+                "check: the train stage is completed without starting a trainer")
     text = (f"continues from {plan['path']} ({'own run' if plan['kind'] == 'auto' else 'CKPT'}; sha256 "
             f"{plan['sha256'][:16]}..., {plan['completed_epochs']} completed epochs, step {plan['global_step']}); "
             f"trains epochs {plan['completed_epochs'] + 1}..{params.epochs}; random state "
@@ -1407,7 +1433,9 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
         if files.done(stage):
             lines.append(f"Stage {stage}: SKIP (done: {files.marker_path(stage)})")
             continue
-        if stage == "train":
+        if stage == "train" and check.resume and check.resume["kind"] == "complete":
+            lines.append(f"Stage train: no trainer is started; {resume_detail(check.resume, params)}")
+        elif stage == "train":
             gpu = request.train_gpu[0] if request.train_gpu else "?"
             uuid = check.gpus.get(gpu).uuid if gpu in check.gpus else "?"
             source = check.resume
@@ -1751,6 +1779,11 @@ class Driver:
             return [f"{files.train_dir} exists before the train stage started"], {}
         if source is not None and sha256_file(Path(source["path"])) != source["sha256"]:
             return [f"{source['path']} changed after the preflight (sha256 differs); nothing was started"], {}
+        if source is not None and source["kind"] == "complete":
+            problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
+                                                   returncode=None, commands=self.commands)
+            self.say(f"the terminal checkpoint {source['path']} exists: completing the train stage without a trainer")
+            return problems, {"returncode": None, "completed_from_disk": source["path"], "warnings": warnings}
         try:
             gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
         except ScalingError as exc:
@@ -1910,6 +1943,9 @@ class Driver:
 def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
     """Move what an interrupted attempt wrote after the resume point to ``superseded/attempt-<n>/``; nothing is deleted.
 
+    A name that already exists in the archive (the same attempt number again) gets a ``.dup<k>`` suffix; no archived
+    file is overwritten.
+
     Moved: ``last.ckpt``, best checkpoints of epochs at or after the resume point, incomplete ``.partial`` files and
     resume checkpoints without their ready marker (or markers without their checkpoint). Milestones, ready resume
     checkpoints, the CSV logs and earlier best checkpoints stay.
@@ -1934,8 +1970,13 @@ def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
                      or (best is not None and int(best.group(1)) >= completed_epochs))
         if stale:
             target.mkdir(parents=True, exist_ok=True)
-            os.replace(path, target / name)
-            moved.append(str(target / name))
+            destination = target / name
+            copy = 1
+            while destination.exists():     # the same attempt number again (an interrupted earlier move): keep both
+                destination = target / f"{name}.dup{copy}"
+                copy += 1
+            os.replace(path, destination)
+            moved.append(str(destination))
     return moved
 
 

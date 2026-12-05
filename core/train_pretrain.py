@@ -1233,7 +1233,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-atoms-per-batch", type=int, default=None, help="Override the dynamic atom budget per batch")
     parser.add_argument("--devices", type=str, default=None, help="Number of GPUs or device IDs (e.g. 2, '0,1,2', or 'auto')")
     parser.add_argument("--strategy", type=str, default=None, help="Multi-GPU strategy (e.g. 'ddp', 'ddp_spawn', 'auto')")
-    parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state")
+    parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state (low-level path: nothing is validated against the run; use core.scaling for the checks)")
     parser.add_argument("--output-dir", type=str, default="./outputs/universal_pretrain", help="Output directory")
     parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
     parser.add_argument("--checkpoint-every-n-epochs", type=_non_negative_int, default=None,

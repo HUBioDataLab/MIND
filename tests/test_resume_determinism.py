@@ -238,7 +238,7 @@ def test_inspection_separates_soft_checks(runs):
     assert seed.hard == [] and set(seed.soft) == {"seed"}
     longer = _inspect(runs, boundary, epochs=EPOCHS + 2)
     assert longer.hard == [] and set(longer.soft) == {"schedule_length"}
-    assert "next LR changes" in longer.soft["schedule_length"]
+    assert "second update" in longer.soft["schedule_length"]
     values = {**runs["values"], "mlm_mask_ratio": 0.3}
     changed = _inspect(runs, boundary, expected_values=values)
     assert changed.hard == [] and set(changed.soft) == {"config"} and "mlm_mask_ratio" in changed.soft["config"]
@@ -281,3 +281,16 @@ def test_trainer_flags_and_callback_arguments():
     for kwargs in ({"every_n_epochs": -1}, {"keep": 0}, {"every_n_epochs": 1.5}):
         with pytest.raises(ValueError):
             rc.ResumeCheckpoint("/unused", **kwargs)
+
+
+def test_prune_keeps_the_newest_intact_pairs_when_the_newest_file_is_damaged(tmp_path):
+    for epoch in (1, 2):
+        path = tmp_path / rc.resume_name(epoch)
+        path.write_bytes(b"x" * (10 + epoch))
+        rc._write_json_atomic(tmp_path / rc.ready_name(epoch), {
+            "checkpoint": rc.resume_name(epoch), "completed_epochs": epoch, "global_step": epoch,
+            "bytes": path.stat().st_size, "sha256": rc.sha256_file(path)})
+    (tmp_path / rc.resume_name(2)).write_bytes(b"damaged")           # the marked newest file changed afterwards
+    rc.ResumeCheckpoint(tmp_path, every_n_epochs=1, keep=1)._prune()
+    assert (tmp_path / rc.resume_name(1)).is_file() and (tmp_path / rc.ready_name(1)).is_file()
+    assert (tmp_path / rc.resume_name(2)).is_file()                  # the damaged file stays for inspection
