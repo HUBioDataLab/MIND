@@ -3,6 +3,7 @@
     python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100 --train-gpu 3 --eval-gpus 4
         [--milestones 25,50,75] [--eval-tasks all] [--heads linear,mlp,finetune] [--run ID]
         [--stages train,snapshot,eval] [--expected INVENTORY.yaml] [--bench REPORT.json] [--plan] [--allow-dirty]
+        [--allow-code-change]
         [--ckpt CHECKPOINT] [--resume auto|no] [--force] [--resume-every 5] [--resume-keep 2] [--keep-free 1]
         [--eval-snapshots final|all|<epochs>] [--eval-seeds 0,1,2]
         [--eval-ri-finetune-tasks none|<tasks>|all]
@@ -41,6 +42,7 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
         manifest.json            run manifest of the training process
         active.json              identity of the process the driver waits for (training or evaluation)
         stages/<stage>.json      completion markers (done or failed, with the reason)
+        stages/<stage>.pin.json  commit a snapshot or eval stage first started on (see ``--allow-code-change``)
         train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt,
                                  resume-epoch-NNN.ckpt + .ready.json, superseded/attempt-<n>/)
     scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
@@ -161,6 +163,9 @@ def sha256_file(path: Path) -> str:
 
 def sha256_json(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+PINNED_STAGES = ("snapshot", "eval")    # stages that import code at several moments and so keep one commit
 
 
 def git_state(repo: Path = REPO_ROOT) -> tuple[str, bool]:
@@ -1022,6 +1027,12 @@ class RunFiles:
     def done(self, stage: str) -> bool:
         return (self.marker(stage) or {}).get("status") == "done"
 
+    def pin_path(self, stage: str) -> Path:
+        return self.dir / "stages" / f"{stage}.pin.json"
+
+    def pin(self, stage: str) -> Optional[dict]:
+        return read_json(self.pin_path(stage))
+
     def mark(self, stage: str, status: str, reason: str = "", **details) -> None:
         write_json_atomic(self.marker_path(stage), {"stage": stage, "status": status, "reason": reason,
                                                     "finished_utc": utc_now(), **details})
@@ -1094,6 +1105,19 @@ class Check:
     detail: str
 
 
+def pin_problems(files: RunFiles, stages: list, commit: str, allow_change: bool) -> Optional[list]:
+    """Commit-pin problems of the requested snapshot/eval stages; ``None`` when no pending stage holds a pin."""
+    pins = {stage: files.pin(stage) for stage in stages if stage in PINNED_STAGES and not files.done(stage)}
+    pins = {stage: pin for stage, pin in pins.items() if pin is not None}
+    if not pins:
+        return None
+    if allow_change:
+        return []
+    return [f"stage {stage} started on commit {pin['git_commit']}, the checkout is {commit}; continue from the "
+            "pinned commit, or pass ALLOW_CODE_CHANGE=1 (--allow-code-change) to re-pin the stage deliberately"
+            for stage, pin in pins.items() if pin["git_commit"] != commit]
+
+
 @dataclass
 class Request:
     params: Params
@@ -1104,6 +1128,7 @@ class Request:
     expected: Optional[Path] = None
     bench: Optional[Path] = None
     allow_dirty: bool = False
+    allow_code_change: bool = False         # continue a pinned snapshot/eval stage on another commit (re-pins it)
     nvidia_smi: str = "nvidia-smi"
     resume: str = "auto"
     force: bool = False
@@ -1267,6 +1292,11 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                    f"{result.commit}{' (dirty)' if result.dirty else ''}")
     except ScalingError as exc:
         result.add("git", str(exc), "")
+    else:
+        pinned = pin_problems(files, request.stages, result.commit, request.allow_code_change)
+        if pinned is not None:
+            result.add("code", pinned, f"checkout {result.commit} matches the commit pinned by the earlier "
+                                       "snapshot/eval stage start")
     problems = resume_problems(files, params, config, request.stages, request.resume)
     if "train" in request.stages and not files.done("train"):
         others = processes_with_argument(str(files.train_dir))
@@ -1527,6 +1557,7 @@ class Driver:
         self.child: Optional[subprocess.Popen] = None
         self.record = read_json(self.files.run_json)
         self.warned = False     # the keep-free warning is printed once, not at every wait poll
+        self.pinned: dict = {}  # stage -> commit pinned for the running stage
 
     def say(self, message: str) -> None:
         self.out(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}")
@@ -1544,6 +1575,42 @@ class Driver:
         self.owner = process_record(os.getpid())
         write_json_atomic(self.files.driver_json, self.owner)
 
+    def _pin_stage(self, stage: str) -> None:
+        """Pin a snapshot/eval stage to the commit it first started on; a later start must run the same commit.
+
+        The stages import code in new processes (every eval job, every snapshot), so a merge or checkout in the
+        source directory between two moments would mix commits under one result. The commit of the checkout is
+        compared at the stage start and before every child process and snapshot. Uncommitted edits are not seen.
+        """
+        self.pinned = {}
+        if stage not in PINNED_STAGES:
+            return
+        commit, dirty = self.commands.git_state()
+        pin = self.files.pin(stage)
+        if pin is not None and pin["git_commit"] != commit:
+            if not self.request.allow_code_change:
+                raise ScalingError(f"stage {stage} started on commit {pin['git_commit']} and the checkout is now "
+                                   f"{commit}; refusing to mix commits (ALLOW_CODE_CHANGE=1 re-pins the stage)")
+            self.say(f"WARNING: stage {stage} re-pinned from commit {pin['git_commit']} to {commit} "
+                     "(ALLOW_CODE_CHANGE=1)")
+            pin = {**pin, "git_commit": commit, "git_dirty": dirty,
+                   "repinned": [*pin.get("repinned", []), {"from": pin["git_commit"], "to": commit,
+                                                           "utc": utc_now()}]}
+            write_json_atomic(self.files.pin_path(stage), pin)
+        elif pin is None:
+            pin = {"stage": stage, "git_commit": commit, "git_dirty": dirty, "pinned_utc": utc_now()}
+            write_json_atomic(self.files.pin_path(stage), pin)
+            self.say(f"stage {stage}: pinned to commit {commit}{' (dirty)' if dirty else ''}")
+        self.pinned = {stage: pin["git_commit"]}
+
+    def _check_pin(self) -> None:
+        """Before a child process or snapshot: the checkout still has the commit of the running stage."""
+        for stage, pinned in self.pinned.items():
+            commit, _ = self.commands.git_state()
+            if commit != pinned:
+                raise ScalingError(f"stage {stage} is pinned to commit {pinned} but the checkout is now {commit}; "
+                                   "nothing more was started (finish from the pinned commit or ALLOW_CODE_CHANGE=1)")
+
     def run(self) -> int:
         if self.record is None or recorded_params(self.record) != self.params.fingerprint:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
@@ -1560,6 +1627,7 @@ class Driver:
                     continue
                 current = stage
                 self.say(f"stage {stage}: start")
+                self._pin_stage(stage)
                 problems, details = getattr(self, f"stage_{stage}")()
                 if problems:
                     reason = "; ".join(problems)
@@ -1631,6 +1699,7 @@ class Driver:
 
     def _start(self, argv: list, env: dict, log: Path, label: str, gpus: list,
                model: Optional[str] = None) -> subprocess.Popen:
+        self._check_pin()
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "x") as handle:
             self.child = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -1751,6 +1820,7 @@ class Driver:
                 problems.append(f"{models / name} exists without card.json; inspect it by hand")
                 break
             else:
+                self._check_pin()
                 destination = self.commands.snapshot(ckpt, name, root=self.request.layout.outputs_root,
                                                      config_path=REPO_ROOT / config.path,
                                                      notes=f"scaling run {params.run}, epoch {epoch}")
@@ -1891,6 +1961,7 @@ def driver_argv(commands: Commands, request: Request) -> list:
              if request.eval_ri_finetune_tasks is not None else [])
     argv += ["--ckpt", params.ckpt] if params.ckpt else []
     argv += ["--force"] if request.force else []
+    argv += ["--allow-code-change"] if request.allow_code_change else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
     return argv + (["--pilot"] if params.pilot else [])
 
@@ -2271,6 +2342,10 @@ def _positive(text: str) -> int:
     return value
 
 
+ALLOW_CODE_CHANGE_HELP = ("continue a snapshot or eval stage on a commit other than the one it first started on "
+                          "(the stage is re-pinned and the change is recorded)")
+
+
 def _add_keep_free(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-free", type=int, choices=(0, 1), default=KEEP_FREE_GPUS,
                         help="idle GPUs the repository rule asks to leave free (advisory: a request that leaves "
@@ -2288,10 +2363,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--bench", type=Path, default=None, help="bench-steps report for the ETA")
     run.add_argument("--plan", action="store_true", help="print the stages and commands; start and write nothing")
     run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--allow-code-change", action="store_true", help=ALLOW_CODE_CHANGE_HELP)
     run.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
     drive = commands.add_parser("drive", help="the driver itself (started by run)")
     _add_run_args(drive)
     _add_common(drive)
+    drive.add_argument("--allow-code-change", action="store_true", help=argparse.SUPPRESS)
     drive.add_argument("--resume-source", type=json.loads, default=None, help=argparse.SUPPRESS)
     status = commands.add_parser("status")
     status.add_argument("--run", required=True)
@@ -2358,7 +2435,8 @@ def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
                    train_gpu=parse_gpus(args.train_gpu, "TRAIN_GPU", single=True),
                    eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
                    expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
-                   allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi,
+                   allow_dirty=getattr(args, "allow_dirty", False),
+                   allow_code_change=getattr(args, "allow_code_change", False), nvidia_smi=args.nvidia_smi,
                    resume=args.resume, force=args.force, resume_every=args.resume_every,
                    resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
                    eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None

@@ -58,6 +58,7 @@ another one.
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
+| `ALLOW_CODE_CHANGE` | `1` lets a snapshot or eval stage continue on a commit other than the one it first started on (the stage is re-pinned and the change is recorded in `stages/<stage>.pin.json`) | refused |
 | `CKPT` | full Lightning checkpoint to continue training from (a new run; `EPOCHS` is the total target) | from scratch |
 | `FORCE` | `1` accepts the soft checks of `CKPT` (`seed`, `schedule_length`, `config`), never a hard one | refused |
 | `RESUME` | `auto`: an interrupted train stage of the same run continues from its newest epoch-boundary checkpoint; `no`: refuse it | `auto` |
@@ -76,6 +77,7 @@ another one.
 - `tools/env_check.py` passes (the environment matches `environment/lock.txt`);
 - with `EXPECTED=<yaml>`, `data_loading.verify_data` passes for the config, seed and epochs;
 - the Git tree is clean (or `ALLOW_DIRTY=1`);
+- a snapshot or eval stage that started earlier runs on the same commit (below);
 - the run directory is new, or it is the same run with the same parameter set and config (a resume; parameters left
   out are taken from its record, an explicit one that differs is refused), and no other process writes its training
   directory;
@@ -85,6 +87,14 @@ another one.
   GPUs leave no other GPU idle and unreserved, the checks print a warning (advisory) and still pass;
 - `MIND_RESULTS_ROOT` is set (the Makefile sets it) when the eval stage is requested;
 - free disk space covers the checkpoints plus a 20 GiB margin.
+
+**Commit pin.** The snapshot and eval stages import code in new processes (every snapshot, every evaluation job). The
+first start of such a stage writes the checkout commit to `stages/<stage>.pin.json`. A later start of the stage, and every
+child process or snapshot inside it, compares the checkout commit with the pin and refuses on a difference, so a merge or
+checkout in the source directory cannot mix commits inside one stage. The training stage is not pinned, and an
+evaluation may run on a newer commit than the training: the pin is per stage. Only the commit is compared, not uncommitted
+edits. `ALLOW_CODE_CHANGE=1` re-pins deliberately and records the change. For evaluations that run for days, start them
+from a separate clean worktree of one commit.
 
 **Driver.** `make scale-run` then starts a driver process in its own session (closing the terminal does not stop
 it) and returns when the driver reports its first stage. The driver log is

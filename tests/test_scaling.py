@@ -1459,3 +1459,66 @@ def test_the_final_snapshot_fine_tune_count_depends_on_the_seeds_through_the_npa
     assert "as 33 run_all job(s)" in one and "as 49 run_all job(s)" in three
     assert "no finetune head" in scaling.snapshot_finetune_text(
         scaling.make_params(size="30m", seed=42, lr=0.00025, epochs=100, heads="linear,mlp"))
+
+
+# -- commit pin of the snapshot and eval stages -------------------------------------------------------------------
+
+
+def test_snapshot_and_eval_pin_the_commit_they_start_on_and_train_does_not(env):
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 0
+    for stage in ("snapshot", "eval"):
+        pin = request.files.pin(stage)
+        assert pin["git_commit"] == "c0ffee" and pin["git_dirty"] is False
+    assert request.files.pin("train") is None
+
+
+def test_a_failed_eval_refuses_to_continue_on_another_commit_unless_allowed(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 1
+    monkeypatch.setenv("FAKE_EVAL_CODE", "0")
+    env.commands.git_state = lambda: ("deadbeef", False)
+    # the preflight refuses a stage that was pinned on another commit
+    check = env.preflight(env.request(epochs=1))
+    assert "c0ffee" in _failed(check, "code")[0].detail and "deadbeef" in _failed(check, "code")[0].detail
+    # the driver refuses it as well and starts no new evaluation
+    calls = len(env.eval_calls())
+    driver = scaling.Driver(env.request(epochs=1), env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
+                            out=lambda m: None)
+    assert driver.run() == 1 and len(env.eval_calls()) == calls
+    assert request.files.marker("eval")["status"] == "failed" and "ALLOW_CODE_CHANGE" in request.files.marker(
+        "eval")["reason"]
+    assert request.files.pin("eval")["git_commit"] == "c0ffee"
+    # a deliberate change re-pins the stage and records it
+    allowed = env.request(epochs=1, allow_code_change=True)
+    assert not _failed(env.preflight(allowed), "code")
+    driver = scaling.Driver(allowed, env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
+                            out=lambda m: None)
+    assert driver.run() == 0
+    pin = request.files.pin("eval")
+    assert pin["git_commit"] == "deadbeef" and pin["repinned"][0]["from"] == "c0ffee"
+
+
+def test_a_commit_change_inside_the_eval_stage_stops_before_the_next_job(env):
+    request = env.request(epochs=1)
+    request = scaling.Request(**{**request.__dict__, "params": scaling.make_params(
+        size=SIZE, seed=42, lr=0.00025, epochs=1, eval_tasks="ec,fold,mn_bbbp", heads="linear,finetune")})
+    env.commands.git_state = lambda: ("deadbeef" if env.eval_calls() else "c0ffee", False)
+    code, messages = env.drive(request)
+    assert code == 1 and len(env.eval_calls()) == 1
+    assert "pinned to commit c0ffee" in request.files.marker("eval")["reason"]
+
+
+def test_the_same_commit_continues_a_pinned_stage(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 1
+    monkeypatch.setenv("FAKE_EVAL_CODE", "0")
+    assert env.drive(env.request(epochs=1))[0] == 0
+
+
+def test_the_code_change_flag_reaches_the_driver_command(env):
+    request = env.request(epochs=1, allow_code_change=True)
+    assert "--allow-code-change" in scaling.driver_argv(env.commands, request)
+    assert "--allow-code-change" not in scaling.driver_argv(env.commands, env.request(epochs=1))
