@@ -10,6 +10,7 @@ for MIND encoders.
 | `fold` | multi-class, 1,195 SCOPe 1.75 folds | GearNet Fold3D (Zenodo 7593591, fold3d.zip, CC BY 4.0), 12,312 / 736 / 718 / 1,272 / 1,254 (train / valid / test_fold / test_family / test_superfamily) | accuracy, one per test split |
 | `reaction` | multi-class, 384 EC numbers | IEConv ProtFunct (github.com/phermosilla/IEConv_proteins, Google Drive archive), 29,215 / 2,562 / 5,651 | accuracy |
 | `ss_q3` / `ss_q8` | per-residue multi-class, 3 (helix / strand / coil) / 8 (DSSP) classes | TAPE / PEER release of the NetSurfP-2.0 data (S3 `secondary_structure.tar.gz`), train 8,678 / valid 2,170, test CB513 513 / TS115 115 / CASP12 21 chains, mapped to RCSB structures | per-residue accuracy (Q3 / Q8) on CB513, macro-F1, coverage |
+| `thermostability` | regression, melting temperature Tm in degrees Celsius | FLIP Human-cell split of the Meltome Atlas (HepG2; github.com/J-SNACKKB/FLIP, `splits/meltome`): 5,149 / 643 / 1,366 rows (train / valid / test), 7,115 distinct UniProt accessions, structures from AlphaFold DB (v6) | Spearman rho (higher); Pearson r, RMSE and MAE in degrees Celsius |
 | `lba` | regression, pK | ATOM3D LBA (PDBbind 2019 refined, 4,463 complexes), 30 % split 3507/466/490, 60 % split 3563/448/452 | RMSE (lower) |
 | `rsr` | ranking regression, RMSD of 3D RNA models | ATOM3D RNA Structure Ranking (Zenodo 4961085, candidates split by time): FARFAR2-Puzzles models of 21 RNA-Puzzles, 12,479 / 4,000 / 4,000 models (train / val / test; 13 / 4 / 4 puzzles) | mean per-puzzle Spearman (higher) |
 | `mn_bbbp` ... `mn_qm9` (15 MoleculeNet tasks) | `multilabel_masked` (BBBP, BACE, ClinTox, Tox21, ToxCast, SIDER, HIV, PCBA, MUV) or `multitarget_regression` (ESOL, FreeSolv, Lipo, QM7, QM8, QM9) | Uni-Mol LMDB release, scaffold split as shipped; first conformer, hydrogens dropped, no cropping | ROC-AUC + PRC-AUC (classification); RMSE + MAE (regression; primary: RMSE for ESOL/FreeSolv/Lipo, MAE for QM7/QM8/QM9; QM9 has three targets, HOMO, LUMO and gap, in Hartree) |
@@ -214,6 +215,41 @@ undefined for these tasks (the test molecules differ between seeds); the report 
 list and the split of its Table 2 are not stated anywhere (the paper says only "three random seeds"); errors are therefore
 in the unit of that column. The paper's seed list is unknown (here 0, 1, 2), so the draws can differ from the paper's, and literature numbers
 are comparable in protocol shape only (our probe or fine-tune recipe, conformer graphs).
+
+### Thermostability (`thermostability`)
+
+Melting temperature of a human protein (Tm, degrees Celsius), the thermostability benchmark of SaProt. `make ds-download
+TASK=thermostability` fetches two pinned FLIP files (commit, size and sha256 in `downstream/tasks/thermostability/task.yaml`;
+a difference stops the run) into `<source_root>/raw/flip`, reads `splits/human_cell.csv` (columns `sequence`, `target`, `set`,
+`validation`; the rows flagged `validation` are the valid split) and gives every row its UniProt accession from the Meltome FASTA
+(header `<accession>_<run name> MELTING_POINT=<Tm>`), matched by sequence and Tm; a row with no or two accessions raises. It
+writes `splits/<split>.tsv` and then fetches `AF-<accession>-F1-model_v6.pdb` of every accession from AlphaFold DB under
+`raw/afdb`: resumable, at most 3 requests per second over all workers (every worker pauses after an HTTP 429), one line per
+accession in `fetch_manifest.jsonl` (url, sha256, size, `Last-Modified`, `ETag`, one-letter model sequence, mean pLDDT).
+An accession with HTTP 404 (no AFDB model) is a counted drop; other failures above `qc.max_download_failure_fraction`
+exit 1 and are retried on the next run. The file server refuses the default HTTP client agent, so the fetcher sends its own.
+`make ds-validate TASK=thermostability` re-checks pins, split tables, manifest and file hashes without writing.
+
+`make ds-process TASK=thermostability` builds `<data_root>/processed/<revision>/{train,valid,test}.pt` with the EC code path
+(14-slot protein graph, missing-atom policy of `task.yaml`). Rows keep FLIP's counts; an accession in several rows gets the
+sample ids `<accession>__1`, `<accession>__2`. Nothing is dropped silently: a protein with no AFDB model, one whose model
+sequence differs from the Meltome sequence (selenocysteine, an updated UniProt sequence, a fragment model of a protein over
+2,700 residues) and every processing failure get a status and reason in `qc_<split>.tsv` / `.json`, and a split above
+`qc.max_failed_chain_fraction` (or without any kept protein) is not written. A protein longer than 1,024 residues (the
+pretraining cap) is cut into contiguous equal windows of at most 1,024 residues (`length_policy: crop_windows`); its
+embedding is the residue-weighted mean of the window embeddings and fine-tuning gives every window the protein's label.
+About 14 % of the FLIP rows are longer than 1,024 residues; `skip` would drop exactly those proteins, so it is not used.
+
+The head and fine-tuning fit Tm standardized with the train mean and std (`standardize_targets: true`, opt-in; LBA keeps its raw pK
+targets); predictions, RMSE and MAE are in degrees Celsius, the epoch is chosen by the validation RMSE and the headline is
+the test Spearman rho. `make ds-leakage LEAK_TASK=thermostability REFERENCE=protein_1m NAMESPACE=uniprot ...` compares the
+accessions with the AFDB pretraining plan (the ids are UniProt accessions, so no map is needed); the pretraining set holds one
+representative per sequence cluster, so a homologous or identical sequence under another accession is not found by id. The
+checked-in sequence screen (`downstream/common/sequence_leakage.py`) is RNA-only.
+
+Which split the literature uses: the rows above are the FLIP split. SaProt's released benchmark copy (6,722 of these proteins with
+an AlphaFold model) is a different, re-drawn split (5,310 / 706 / 706, 70 % structure similarity), so its numbers are not on the
+same test proteins; the literature rows in `downstream/report.py` say so.
 
 SaProt (`saprot_650m_pdb`, `saprot_650m_af2`, `saprot_35m_af2`) sees the residues
 MIND kept, one `<AA><3Di>` token each; the 3Di state comes from Foldseek on the

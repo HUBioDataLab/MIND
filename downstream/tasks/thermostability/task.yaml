@@ -1,0 +1,137 @@
+# Protein thermostability: regression of the melting temperature Tm (degrees Celsius) of a human protein.
+# Source: FLIP "Human-cell" split of the Meltome Atlas (HepG2 cell line; Jarzab et al. 2020, Dallago et al. 2021),
+# the thermostability benchmark of SaProt. Structures: AlphaFold DB predictions (AFDB v6) of the UniProt accession
+# of each protein; a protein without an AFDB model is dropped (counted).
+#
+# FLIP rows: train 5,149 / valid 643 (the FLIP rows flagged validation=True) / test 1,366 = 7,158 rows, 7,115 distinct
+# accessions. Primary metric: Spearman rho on the test split (higher is better); Pearson r, RMSE and MAE (degrees C)
+# are reported too.
+
+task: thermostability
+modality: protein
+processed_revision: v1
+data_root: ${MIND_DATA_ROOT}/downstream/thermostability/protein   # raw/, splits/, processed/, provenance.json
+# Disk (GiB): extracted = the raw tree (FLIP archives + AFDB models), processed = one processed directory.
+# `make ds-prepare` uses them for its disk estimate only; archive sizes come from the pins.
+# Estimates (the proteome archive is 4.8 GiB); measure with du after a completed build.
+disk_estimate_gib: {extracted: 5.6, processed: 0.5}
+kind: regression
+target_unit: degrees_celsius
+# Regression head and fine-tuning fit Tm standardized with the train mean / std; predictions and every metric are
+# in degrees Celsius. (The LBA task keeps its raw pK targets, so this is opt-in.)
+standardize_targets: true
+
+source: flip_human_cell
+sources:
+  flip_human_cell:
+    repository: https://github.com/J-SNACKKB/FLIP
+    commit: 214d364f4fe0ad927c799471d7faa25a44d3eca8   # last commit that touched splits/meltome
+    base_url: https://raw.githubusercontent.com/J-SNACKKB/FLIP/{commit}/splits/meltome
+    license: "AFL-3.0 (FLIP repository); data of Jarzab et al. 2020, Nat. Methods 17, 495-503"
+    # sha256 / bytes of the pinned files (computed on download; any difference stops the run).
+    files:
+      splits:
+        name: splits.zip
+        bytes: 28611335
+        sha256: 6da88cb6f699f814054a998e7b2a5c6796a6907de391f50aa156a5b4c1ed7152
+      sequences:
+        name: full_dataset_sequences.fasta.zip
+        bytes: 15743096
+        sha256: 45b4a9735040add8685e12338d485fada0616f569ef3f3fd2d088b79e23758b0
+    # splits.zip/splits/human_cell.csv: columns sequence, target (Tm, degrees C), set (train|test), validation (True|False).
+    # It carries no identifier; the accession of a row is found in the Meltome FASTA, whose header is
+    # `<UniProt accession>_<run name> MELTING_POINT=<Tm>`: the run name is HepG2 and the row's sequence and Tm equal it.
+    human_cell_member: splits/human_cell.csv
+    fasta_member: full_dataset_sequences.fasta
+    run_name: HepG2
+  afdb:
+    url: https://alphafold.ebi.ac.uk/files/AF-{accession}-F1-model_v{version}.pdb
+    version: 6                  # the version of the pretraining corpus manifests
+    license: CC BY 4.0
+    # Bulk route: every model of the human reference proteome in one tar (members AF-<accession>-F1-model_v6.pdb.gz). The
+    # file server throttles single-file requests (HTTP 429 after a few hundred), so the wanted models are taken from this
+    # archive first and only the accessions it lacks are fetched one by one.
+    proteome_archive:
+      url: https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/UP000005640_9606_HUMAN_v6.tar
+      bytes: 5177506304         # size equals Content-Length of the server; sha256 computed on the first complete download
+      sha256: 1de6f3d7df0373be7d49e61cb4a9eb501b0a2216aeec262471812fac9faeeaa6
+      part_mib: 128             # fixed-size parts; a finished part is kept when a download is interrupted
+      connections: 6
+    rate_per_second: 3.0        # requests per second over all workers; the server answers HTTP 429 above about 3 per second sustained, and every worker then pauses
+    workers: 4
+
+splits: [train, valid, test]
+# FLIP human_cell.csv before any structure filter (README of the SaProt release: 5,149 / 643 / 1,366 are these counts).
+expected_row_counts: {train: 5149, valid: 643, test: 1366}
+expected_distinct_accessions: 7115
+tm_range_celsius: [40.0, 67.0]       # observed minimum / maximum of human_cell.csv (rounded); a value outside raises
+
+metric: spearman_rho
+metric_direction: max
+
+structure:
+  mse_to_met: true      # no effect on AFDB models (no selenomethionine); kept for the shared reader
+
+# Same policy as EC: a residue with a missing backbone atom is dropped, an incomplete sidechain is masked.
+missing_atoms:
+  policy: drop_residue_missing_backbone
+  incomplete_sidechain: mask
+
+# A protein longer than 1,024 residues (the pretraining cap, 14,336 atoms = 1,024 x 14) is split into contiguous equal
+# windows of at most 1,024 residues and its embedding is the residue-weighted mean of its window embeddings; no
+# protein is truncated and, with this policy, none is dropped for its length. 13.8 % of the FLIP rows are longer
+# than 1,024 residues. `skip` would drop them (recorded).
+max_residues: 1024
+length_policy: crop_windows     # skip (recorded) | crop_windows
+min_residues: 2
+
+qc:
+  max_failed_chain_fraction: 0.15     # per split: not-found, mismatching or unprocessable proteins; above it the split is not written, exit 1
+  max_download_failure_fraction: 0.02 # per fetch: errors other than HTTP 404 (404 = no AFDB model, a counted drop)
+
+graph:
+  sequence_neighbors_k: 3             # stored in the schema; must equal the model config at load time
+
+embedding:
+  seed: 0                             # fixes the per-chain random long-range edges
+  poolings: [mean_atoms, ca, mean_residues]
+  max_atoms_per_batch: 30000
+
+probe:
+  pooling: mean_atoms
+  seeds: [0, 1, 2]
+  epochs: 300
+  patience: 30
+  batch_size: 256
+  lr: 0.001
+  weight_decay: 0.0001
+  mlp_hidden: 512
+  mlp_dropout: 0.2
+  loss: mse               # mse | huber; the epoch is chosen by the validation RMSE (degrees C)
+  huber_delta: 1.0        # in standardized units
+
+# Fine-tuning (downstream.finetune, user-run on one GPU): AdamW with an encoder LR below the head LR; a
+# random-init encoder trains from scratch with lr_encoder_random_init. patience: null runs every epoch; the
+# epoch with the best validation score (valid split only) is evaluated on the test split.
+finetune:
+  pooling: mean_atoms
+  head: mlp
+  seeds: [0, 1, 2]
+  epochs: 50
+  patience: null
+  max_atoms_per_batch: 15000
+  max_samples_per_batch: null
+  lr_encoder: 0.00001
+  lr_encoder_random_init: 0.0003
+  lr_head: 0.001
+  weight_decay: 0.0001
+  grad_clip_norm: 0.5                # global gradient norm, as in pretraining
+  mlp_hidden: 512
+  mlp_dropout: 0.2
+  loss: mse
+  huber_delta: 1.0
+
+# Estimated seconds per fine-tune epoch (train + validation) of one job alone on a GPU; ds-run uses it only to
+# start the longest fine-tune jobs first. Estimate, not measured: the EC figure (900 s for 15,550 chains) scaled to
+# about 5,100 training proteins.
+finetune_seconds_per_epoch: 300

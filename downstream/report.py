@@ -37,6 +37,20 @@ LITERATURE = {
         ("ATOM3D GNN", 1.601),
         ("ProNet", 1.463),
     ],
+    # Thermostability, FLIP Human-cell, test Spearman rho (higher is better). The rows without a comment are checked
+    # against the SaProt repository README; the others are transcribed by hand from the SaProt paper table and not checked
+    # against the paper (check before citing).
+    "thermostability": [
+        ("ESM-2 650M", 0.680),
+        ("ESM-1b", 0.708),  # unchecked
+        ("MIF-ST", 0.694),  # unchecked
+        ("GearNet", 0.571),  # unchecked
+        ("SaProt 650M", 0.724),
+        ("ESM-GearNet", 0.651),  # unchecked
+        ("SaProt-GearNet", 0.660),  # unchecked
+        ("ESM-2 35M", 0.669),
+        ("SaProt 35M", 0.692),
+    ],
 }
 # Single-label accuracy tasks: {task: [(model, {test split: accuracy %})]}; GearNet paper Table 2 (transcribed by
 # hand; check against the paper before citing), fine-tuned end-to-end, not comparable to frozen probes.
@@ -59,7 +73,15 @@ LBA_LITERATURE_NOTE = (
     "GET and EPT report the current state of the art on this task. Not comparable "
     "to a frozen-encoder probe."
 )
-REGRESSION_TASKS = ("lba",)
+THERMOSTABILITY_LITERATURE_NOTE = (
+    "FLIP Human-cell thermostability (melting temperature in degrees Celsius), test Spearman rho from the SaProt paper and "
+    "README: fine-tuned models on AlphaFold DB structures. SaProt trained on its own re-split of these proteins (70 % "
+    "structure similarity, 6,722 proteins with an AF2 structure), not on the FLIP split MIND uses, and the fine-tuning "
+    "protocol differs from a frozen-encoder probe, so the rows are not directly comparable.")
+# task -> (column of the literature value in the regression table, key of it in results.json, note under the table)
+REGRESSION_LITERATURE = {"lba": ("test RMSE", "test_rmse", LBA_LITERATURE_NOTE),
+                         "thermostability": ("Spearman rho", "test_spearman_rho", THERMOSTABILITY_LITERATURE_NOTE)}
+REGRESSION_TASKS = tuple(REGRESSION_LITERATURE)
 # ATOM3D RSR, test split, Table 8 of arXiv 2012.04035v4 (transcribed by hand from the PDF; check before citing):
 # (model, Spearman mean per puzzle, Spearman global, Pearson mean per puzzle, Pearson global). 3DCNN and GNN are trained
 # from scratch on RSR; Rosetta is a scoring function. Top-1 loss is not reported by ATOM3D.
@@ -331,14 +353,17 @@ def regression_markdown(task: str, rows: list) -> str:
             row["model_id"], row["protocol"], _fmt(row.get("val_rmse")), _fmt(row.get("test_rmse")),
             _fmt(row.get("test_pearson_r")), _fmt(row.get("test_spearman_rho")), _fmt(row.get("test_mae")),
         ]) + " |")
+    column, _, task_note = REGRESSION_LITERATURE[task]
     for name, value in LITERATURE.get(task, []):
-        lines.append("| " + " | ".join([name, "literature", "-", f"{value:.3f}"] + ["-"] * 3) + " |")
+        cells = ["-"] * 5
+        cells[header.index(column) - 2] = f"{value:.3f}"
+        lines.append("| " + " | ".join([name, "literature", *cells]) + " |")
     notes = []
     for row in rows:
         for reason, count in sorted(row.get("test_correlation_undefined", {}).items()):
             notes.append(f"Correlation undefined ({reason}) in {count} of {len(row['seeds'])} seeds for "
                          f"{row['model_id']} / {row['protocol']}; RMSE and MAE are still reported.")
-    return "\n".join(lines) + "\n\n" + LBA_LITERATURE_NOTE + "\n" + "".join(f"\n{note}\n" for note in notes)
+    return "\n".join(lines) + "\n\n" + task_note + "\n" + "".join(f"\n{note}\n" for note in notes)
 
 
 def multiclass_markdown(task: str, rows: list) -> str:
@@ -416,8 +441,8 @@ def main(argv=None) -> int:
     (base / "results.json").write_text(json.dumps({
         "rows": rows,
         "literature": [
-            {"model": n, ("test_rmse" if args.task in REGRESSION_TASKS else "test_fmax"): v,
-             "note": LBA_LITERATURE_NOTE if args.task in REGRESSION_TASKS else LITERATURE_NOTE}
+            {"model": n, (REGRESSION_LITERATURE[args.task][1] if args.task in REGRESSION_TASKS else "test_fmax"): v,
+             "note": REGRESSION_LITERATURE[args.task][2] if args.task in REGRESSION_TASKS else LITERATURE_NOTE}
             for n, v in LITERATURE.get(args.task, [])
         ] + [{"model": n, "test_accuracy_percent": v, "note": LITERATURE_NOTE}
              for n, v in MULTICLASS_LITERATURE.get(args.task, [])]

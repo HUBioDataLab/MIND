@@ -4,7 +4,7 @@ Every task module exposes the same surface used by the ``downstream.*`` CLIs:
 
 ``TASK_YAML``      path of the checked-in task config
 ``KIND``           ``multilabel`` (EC, GO-MF/BP/CC), ``multiclass`` (Fold, Reaction; secondary structure ss_q3 / ss_q8, one row
-                   per residue), ``regression`` (LBA), ``multilabel_masked`` (MoleculeNet classification),
+                   per residue), ``regression`` (LBA, thermostability; a task may opt in to train-standardized targets with ``standardize_targets``), ``multilabel_masked`` (MoleculeNet classification),
                    ``multitarget_regression`` (MoleculeNet regression, NPASS), ``ranking_regression`` (RSR: one RMSD per
                    model, scored by per-puzzle correlations; the module also exposes ``group_labels(chains)``) or
                    ``pair_classification`` (RNA-ligand binding: one 0/1 label per (RNA, ligand) pair, two graphs per sample;
@@ -29,7 +29,7 @@ NPASS_TASKS = (
 RNALIG_TASKS = ("rnalig_robin", "rnalig_biosensor")
 # Tasks whose input is a SMILES string with a generated conformer (the fingerprint baselines cover exactly these).
 SMILES_TASKS = MOLNET_TASKS + NPASS_TASKS
-TASKS = ("ec", "lba", "go_mf", "go_bp", "go_cc", "fold", "reaction") + SMILES_TASKS + ("rsr", "ss_q3", "ss_q8") + RNALIG_TASKS
+TASKS = ("ec", "lba", "go_mf", "go_bp", "go_cc", "fold", "reaction") + SMILES_TASKS + ("thermostability", "rsr", "ss_q3", "ss_q8") + RNALIG_TASKS
 # Tasks whose module is not ``downstream.tasks.<name>.dataset``: the three GO branches and the two secondary-structure
 # label sets share a family.
 TASK_MODULES = {

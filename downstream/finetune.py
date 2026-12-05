@@ -77,7 +77,7 @@ from downstream.finetune_settings import LR_SCHEDULES, OVERRIDES, resolve_settin
 from downstream.lr_schedule import build_schedule, count_batches, current_lrs
 from downstream.probe import (
     MASKED_KINDS, SCALED_KINDS, SINGLE_VALUE_KINDS, build_loss, evaluate_task, output_dim, output_scores,
-    save_predictions, target_scale, validation_label, validation_score,
+    save_predictions, target_scale, uses_target_scale, validation_label, validation_score,
 )
 from downstream.tasks import TASKS, load_task
 from downstream.tasks.multiclass import split_roles
@@ -108,7 +108,7 @@ def training_targets(labels: np.ndarray, kind: str, scale=None) -> torch.Tensor:
     if kind == "multiclass":
         return torch.from_numpy(labels.astype(np.int64))
     values = labels.astype(np.float32)
-    if kind in SCALED_KINDS:
+    if kind in SCALED_KINDS or (kind == "regression" and scale is not None):
         if scale is None:
             raise ValueError(f"{kind} fine-tuning needs scale=(mean, std) of the train targets")
         values = (values - scale[0]) / scale[1]  # NaN stays NaN (missing)
@@ -475,7 +475,7 @@ def run(args: argparse.Namespace) -> list:
         train_labels = np.asarray(splits[train_split].labels)
         subsets = (task.test_subsets(config, splits[test_splits[0]].chains, *([tag] if tag else []))
                    if kind in ("multilabel", *MASKED_KINDS) else {})
-        scale = target_scale(train_labels) if kind in SCALED_KINDS else None
+        scale = target_scale(train_labels) if uses_target_scale(kind, config) else None
         groups = ({name: task.group_labels(splits[name].chains) for name in (val_split, *test_splits)}
                   if kind == "ranking_regression" else {})
         return splits, processed, train_labels, subsets, scale, groups, output_dim(kind, config.get("label_count"),

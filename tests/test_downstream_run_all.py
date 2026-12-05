@@ -267,9 +267,9 @@ def test_pretrained_snapshot_named_like_a_random_init_control_follows_the_explic
 
 def test_real_task_configs_describe_every_unit_of_all():
     units, explicit = run_all.expand_tasks("all", ledger.load_catalog(), [0, 1, 2])
-    # ec, 3 GO, fold, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits, 2 RNA-ligand
+    # ec, 3 GO, fold, thermostability, 2 LBA split tags, rsr, ss_q3, ss_q8, 15 MoleculeNet, 8 NPASS tasks x 3 seed splits, 2 RNA-ligand
     # tasks x 4 fixed split tags
-    assert not explicit and len(units) == 10 + 15 + 8 * 3 + 2 * 4
+    assert not explicit and len(units) == 11 + 15 + 8 * 3 + 2 * 4
     assert [u.key for u in units if u.task == "lba"] == ["lba.identity30.joint", "lba.identity60.joint"]
     for unit in units:
         info = run_all.describe_task(unit)
