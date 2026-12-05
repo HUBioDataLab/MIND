@@ -239,7 +239,7 @@ scale-eta:
 #        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>]
 #        [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
 #        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
-#        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
+#        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1 (advisory: warns, never refuses)] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
 #   make scale-status RUN=<id> [BENCH=<json>] [INTERVAL=<s>]   make scale-stop RUN=<id>
 #   make scale-pilot SIZE=30m LRS="<lr> <lr> <lr>" GPUS="<id> <id> <id>" EPOCHS=10 SEED=42 [PLAN=1]
 #   make scale-pilot-pick SIZE=30m [SEED=42]
