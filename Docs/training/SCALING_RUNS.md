@@ -161,10 +161,13 @@ random-init control uses the existing `RANDOM_INIT` mechanism and has no separat
 
 ```text
 <outputs root>/scaling/runs/<run>/     (pilot runs: <outputs root>/scaling/pilot/<run>/)
-    run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit
+    run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit,
+                          sha256 of the EXPECTED data inventory (a later launch with another inventory is refused)
+    driver.lock           held (flock) by the one live driver of the run; a second driver exits at once
     state.json            driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
     driver.json           driver identity (pid, pgid, session, start time, boot id, PID namespace, host, uid, argv)
-    manifest.json         run manifest: run id, command, config sha256, git commit, seed, lr, epochs, milestones,
+    manifest.json         run manifest: run id, command, config sha256, git commit of this attempt (run_git_commit:
+                          of the creation), seed, lr, epochs, milestones,
                           expected steps, first step of this attempt, GPU index and UUID, worker identity, output
                           directory, log path, start time, source_checkpoint (CKPT) and resumes (one entry per resume:
                           kind, path, sha256, completed epochs, step, random state, forced checks, superseded files,

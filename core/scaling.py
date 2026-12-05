@@ -1017,6 +1017,7 @@ class RunFiles:
     manifest_json = property(lambda self: self.dir / "manifest.json")
     active_json = property(lambda self: self.dir / "active.json")
     train_dir = property(lambda self: self.dir / "train")
+    lock_path = property(lambda self: self.dir / "driver.lock")
 
     def marker_path(self, stage: str) -> Path:
         return self.dir / "stages" / f"{stage}.json"
@@ -1043,13 +1044,25 @@ class RunFiles:
 
 
 def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool,
-               source: Optional[dict] = None) -> dict:
+               source: Optional[dict] = None, data_sha256: Optional[str] = None) -> dict:
     record = {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
               "random_init_matrix": random_init_matrix(params), "created_utc": utc_now()}
+    if data_sha256 is not None:
+        record["data_inventory_sha256"] = data_sha256
     if source is not None:
         record["source_checkpoint"] = {key: source[key] for key in ("path", "sha256", "completed_epochs",
                                                                      "global_step", "forced")}
     return record
+
+
+def train_dir_busy(files: RunFiles) -> list:
+    """Why the training directory may have a live writer (empty: none seen)."""
+    problems = [f"process {info.pid} already writes {files.train_dir}"
+                for info in processes_with_argument(str(files.train_dir))]
+    active = read_json(files.active_json)
+    if active and active.get("label") == "train" and check_process(active).kind in ("alive", "mismatch", "no_view"):
+        problems.append(f"the recorded trainer (pid {active.get('pid')}) may still be running")
+    return problems
 
 
 def train_interrupted(files: RunFiles) -> bool:
@@ -1079,6 +1092,12 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
     driver = check_process(None if (previous or {}).get("ended_utc") else previous)
     if driver.kind in ("alive", "mismatch", "no_view"):
         problems.append(f"a driver of run {params.run} may still be running ({driver.kind}: {driver.detail})")
+    if files.lock_path.is_file():
+        with open(files.lock_path, "a+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                problems.append(f"a driver of run {params.run} holds {files.lock_path}")
     train = files.marker("train") or {}
     if "train" in stages and train_interrupted(files):
         if resume == "no":
@@ -1163,6 +1182,7 @@ class Preflight:
     dirty: bool = False
     gpus: dict = field(default_factory=dict)
     resume: Optional[dict] = None      # where the train stage continues from (None: from scratch)
+    data_sha256: Optional[str] = None  # sha256 of the EXPECTED data inventory file, bound to the run
 
     @property
     def ok(self) -> bool:
@@ -1265,6 +1285,11 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
         return None, []
     source = commands.inspect_checkpoint(Path(params.ckpt), params, config)
     problems, forced = list(source.hard), {}
+    registered = (read_json(files.run_json) or {}).get("source_checkpoint")
+    if registered and registered.get("sha256") != source.sha256:
+        problems.append(f"{params.ckpt} has sha256 {source.sha256[:16]}..., the checkpoint registered for run "
+                        f"{params.run} had {str(registered.get('sha256'))[:16]}...; one RUN continues one source "
+                        "checkpoint, choose another RUN")
     for name, text in source.soft.items():
         if request.force:
             forced[name] = text
@@ -1308,6 +1333,8 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                                                         str(request.expected), "--seed", str(params.seed),
                                                         "--epochs", str(params.epochs)], {"CUDA_VISIBLE_DEVICES": ""})
         result.add("data", [] if code == 0 else f"verify_data exited {code}: {tail}", f"matches {request.expected}")
+        if code == 0:
+            result.data_sha256 = sha256_file(Path(request.expected))
     try:
         result.commit, result.dirty = commands.git_state()
         result.add("git", f"uncommitted changes in {REPO_ROOT} (ALLOW_DIRTY=1 records them as dirty)"
@@ -1321,13 +1348,12 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
             result.add("code", pinned, f"checkout {result.commit} matches the commit pinned by the earlier "
                                        "snapshot/eval stage start")
     problems = resume_problems(files, params, config, request.stages, request.resume)
+    recorded_data = (read_json(files.run_json) or {}).get("data_inventory_sha256")
+    if recorded_data and result.data_sha256 and recorded_data != result.data_sha256:
+        problems.append(f"run {params.run} is bound to the data inventory {recorded_data[:16]}..., EXPECTED is "
+                        f"{result.data_sha256[:16]}...; choose another RUN")
     if "train" in request.stages and not files.done("train"):
-        others = processes_with_argument(str(files.train_dir))
-        problems += [f"process {info.pid} already writes {files.train_dir}" for info in others]
-        active = read_json(files.active_json)
-        if active and active.get("label") == "train" and check_process(active).kind in ("alive", "mismatch",
-                                                                                         "no_view"):
-            problems.append(f"the recorded trainer (pid {active.get('pid')}) may still be running")
+        problems += train_dir_busy(files)
     result.add("run directory", problems, f"{files.dir} ({'existing' if files.run_json.is_file() else 'new'})")
     if "train" in request.stages and not files.done("train") and not problems:
         try:
@@ -1594,6 +1620,7 @@ class Driver:
         self.record = read_json(self.files.run_json)
         self.warned = False     # the keep-free warning is printed once, not at every wait poll
         self.pinned: dict = {}  # stage -> commit pinned for the running stage
+        self._lock_handle = None
 
     def say(self, message: str) -> None:
         self.out(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}")
@@ -1603,9 +1630,21 @@ class Driver:
         return ConfigInfo(**self.record["config"])
 
     def _claim_driver(self) -> None:
+        """Take the per-run driver lock (``flock`` on ``driver.lock``, held until this process ends), then record the
+        owner. The kernel grants the lock to one process only, so two drivers can never both pass this point."""
+        self.files.dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self.files.lock_path, "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise ScalingError(f"another driver of run {self.params.run} holds {self.files.lock_path}; refusing to "
+                               "start a second one") from exc
+        self._lock_handle = handle
         previous = read_json(self.files.driver_json)
         verdict = check_process(None if (previous or {}).get("ended_utc") else previous)
         if verdict.kind not in ("gone", "reused", "exited"):
+            self._unlock()
             raise ScalingError(f"another driver of run {self.params.run} is recorded ({verdict.kind}: "
                                f"{verdict.detail}); refusing to start a second one")
         self.owner = process_record(os.getpid())
@@ -1647,11 +1686,25 @@ class Driver:
                 raise ScalingError(f"stage {stage} is pinned to commit {pinned} but the checkout is now {commit}; "
                                    "nothing more was started (finish from the pinned commit or ALLOW_CODE_CHANGE=1)")
 
+    def _unlock(self) -> None:
+        if self._lock_handle is not None:
+            self._lock_handle.close()
+            self._lock_handle = None
+
     def run(self) -> int:
         if self.record is None or recorded_params(self.record) != self.params.fingerprint:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
             return 2
-        self._claim_driver()
+        try:
+            self._claim_driver()
+        except ScalingError as exc:
+            self.say(f"ERROR: {exc}")
+            return 2
+        self.record = read_json(self.files.run_json)        # re-read under the lock
+        if self.record is None or recorded_params(self.record) != self.params.fingerprint:
+            self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
+            self._unlock()
+            return 2
         self.files.set_state("starting")
         previous = {signal.SIGTERM: signal.signal(signal.SIGTERM, _raise_terminated),
                     signal.SIGHUP: signal.signal(signal.SIGHUP, signal.SIG_IGN)}
@@ -1699,6 +1752,7 @@ class Driver:
         finally:
             self._release()
             write_json_atomic(self.files.driver_json, {**self.owner, "ended_utc": utc_now()})
+            self._unlock()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
@@ -1779,6 +1833,13 @@ class Driver:
             return [f"{files.train_dir} exists before the train stage started"], {}
         if source is not None and sha256_file(Path(source["path"])) != source["sha256"]:
             return [f"{source['path']} changed after the preflight (sha256 differs); nothing was started"], {}
+        busy = train_dir_busy(files)
+        if busy:
+            return busy + ["nothing was started"], {}
+        commit, dirty = self.commands.git_state()           # the commit of this attempt, not only of the creation
+        if commit != self.record["git_commit"]:
+            self.say(f"WARNING: this attempt runs commit {commit}; the run was created on "
+                     f"{self.record['git_commit']}")
         if source is not None and source["kind"] == "complete":
             problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
                                                    returncode=None, commands=self.commands)
@@ -1804,14 +1865,16 @@ class Driver:
             resumes.append({**{key: source[key] for key in ("kind", "path", "sha256", "completed_epochs",
                                                             "global_step", "rng_state", "forced")},
                             "superseded": superseded, "previous_log": previous.get("log_path"),
+                            "git_commit": commit, "git_dirty": dirty,
                             "previous_worker": previous.get("worker"), "resumed_utc": utc_now()})
             self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
                      f"{source['global_step']})")
         files.mark("train", "running", resumed_from=source["path"] if source else None)
         process = self._start(argv, env, log, "train", [gpu])
         manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
-                    "config": config.__dict__, "git_commit": self.record["git_commit"],
-                    "git_dirty": self.record["git_dirty"], "seed": params.seed, "lr": lr_text(params.lr),
+                    "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
+                    "run_git_commit": self.record["git_commit"], "run_git_dirty": self.record["git_dirty"],
+                    "seed": params.seed, "lr": lr_text(params.lr),
                     "epochs": params.epochs, "milestones": list(params.milestones),
                     "expected_steps": params.epochs * config.batches_per_epoch,
                     "start_step": source["global_step"] if source else 0,
@@ -1990,7 +2053,8 @@ def create_run(request: Request, check: Preflight) -> None:
         return
     files.dir.mkdir(parents=True, exist_ok=False)
     source = check.resume if check.resume and check.resume["kind"] == "checkpoint" else None
-    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty, source))
+    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty, source,
+                                                  check.data_sha256))
 
 
 def driver_argv(commands: Commands, request: Request) -> list:

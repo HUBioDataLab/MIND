@@ -1637,3 +1637,68 @@ def test_an_earlier_milestone_of_another_content_blocks_the_resume(env, monkeypa
     ckpt.write_text(json.dumps({**json.loads(ckpt.read_text()), "global_step": 99}))
     check = env.preflight(env.request(epochs=5, milestones="1,2,3,5", stages="train"))
     assert "epoch-001.ckpt before the resume point holds" in _failed(check, "resume")[0].detail
+
+
+# -- one driver per run, source and data identity -------------------------------------------------------------
+
+
+def test_a_held_run_lock_refuses_a_second_driver_and_the_preflight(env):
+    import fcntl
+
+    request = env.request(epochs=1, stages="train")
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    with open(request.files.lock_path, "a+") as holder:           # a live driver of this run
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        messages = []
+        driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
+        assert driver.run() == 2 and any("holds" in m for m in messages)
+        assert scaling.read_json(request.files.state_json) is None and not request.files.train_dir.exists()
+        assert "holds" in _failed(env.preflight(env.request(epochs=1, stages="train")), "run directory")[0].detail
+    assert env.preflight(env.request(epochs=1, stages="train")).ok       # released with the holder
+
+
+def test_the_data_inventory_is_bound_to_the_run(env):
+    one, two = env.tmp / "one.yaml", env.tmp / "two.yaml"
+    one.write_text("a: 1\n")
+    two.write_text("a: 2\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    assert check.ok, check.text()
+    scaling.create_run(request, check)
+    assert scaling.read_json(request.files.run_json)["data_inventory_sha256"] == scaling.sha256_file(one)
+    assert env.preflight(env.request(epochs=1, stages="train", expected=one)).ok
+    assert "bound to the data inventory" in _failed(
+        env.preflight(env.request(epochs=1, stages="train", expected=two)), "run directory")[0].detail
+
+
+def test_a_retry_with_changed_checkpoint_content_is_refused_for_the_registered_run(env, monkeypatch):
+    source = _source_checkpoint(env, 2)
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "crash")
+    request = env.request(epochs=4, ckpt=str(source), run="continued", stages="train")
+    assert env.drive(request)[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    assert env.preflight(env.request(epochs=4, ckpt=str(source), run="continued", stages="train")).ok
+    source.write_text(json.dumps({**json.loads(source.read_text()), "other": 1}))      # same name, new content
+    detail = _failed(env.preflight(env.request(epochs=4, ckpt=str(source), run="continued", stages="train")),
+                     "resume")[0].detail
+    assert "registered for run continued" in detail
+
+
+def test_every_attempt_records_its_own_commit_in_the_manifest(env, monkeypatch):
+    monkeypatch.setenv("FAKE_CRASH_AFTER", "1")
+    request = env.request(epochs=3, resume_every=1, stages="train")
+    assert env.drive(request)[0] == 1
+    monkeypatch.delenv("FAKE_CRASH_AFTER")
+    env.commands.git_state = lambda: ("deadbeef", True)
+    again = env.request(epochs=3, resume_every=1, stages="train", allow_dirty=True)
+    check = env.preflight(again)
+    assert check.ok, check.text()
+    again.resume_source = check.resume
+    messages = []
+    assert scaling.Driver(again, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 0
+    manifest = json.loads(request.files.manifest_json.read_text())
+    assert manifest["git_commit"] == "deadbeef" and manifest["git_dirty"] is True
+    assert manifest["run_git_commit"] == "c0ffee"
+    assert manifest["resumes"][0]["git_commit"] == "deadbeef"
+    assert any("WARNING: this attempt runs commit deadbeef" in m for m in messages)
