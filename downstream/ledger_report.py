@@ -41,6 +41,7 @@ PRETRAIN_SEED_WARNING = ("pretraining-seed noise was not measured: every model c
                          "seed would be is unknown.")
 _SECTION_FIELDS = ("task", "protocol_family", "protocol_id", "pooling", "data_revision", "split_tag", "representation",
                    "protocol_settings_sha256")
+NOT_RUN_YET = "not run yet"
 _FAMILY_ORDER = {"frozen_probe": 0, "finetune": 1, "evaluation": 2}
 
 
@@ -333,6 +334,11 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
         lines += ["No valid measurement for this task. For the missing cells see missing_cells.md.", ""]
     for index, section in enumerate(task_sections, start=1):
         models = section["models"]
+        not_run = []
+        if section["protocol_family"] == "finetune":  # a random-init control without fine-tune rows: not run yet
+            not_run = [f"{m}{ledger.RANDOM_INIT_ID_SUFFIX}" for m in models if not m.endswith(ledger.RANDOM_INIT_ID_SUFFIX)
+                       and f"{m}{ledger.RANDOM_INIT_ID_SUFFIX}" not in models and _known_model(state, f"{m}{ledger.RANDOM_INIT_ID_SUFFIX}")]
+        models = models + not_run
         features = {r["model_key"]: r for r in section["rows"] if r.get("input_feature")}
         lines += [_section_title(index, section), "",
                   "| eval_split | subset | metric | direction | unit | "
@@ -356,6 +362,8 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                 cell_rows = by_cell.get((cell, model))
                 if cell in code_missing:
                     text, stats = "NO-CODE", None
+                elif model in not_run:
+                    text, stats = NOT_RUN_YET, None
                 elif not cell_rows:
                     text, stats = "MISSING:metric-not-in-file", None
                 else:
@@ -653,6 +661,26 @@ def report_models(root: Path, models: Optional[list], ledger_models: list) -> li
     if not listed:
         raise ValueError(f"{path} has no summary_models list")
     return list(listed)
+
+
+def add_summary_models(root: Optional[Path], models: list) -> list:
+    """Append ``models`` to ``summary_models`` of <root>/comparisons.yaml; the models added.
+
+    Without that file the report already lists every model of the ledger, so nothing is written. The file is
+    rewritten atomically; other keys are kept, comments are not.
+    """
+    path = ledger.results_root(root) / "comparisons.yaml"
+    if not path.exists():
+        return []
+    content = yaml.safe_load(path.read_text()) or {}
+    listed = list(content.get("summary_models") or [])
+    added = [m for m in dict.fromkeys(models) if m not in listed]
+    if added:
+        content["summary_models"] = listed + added
+        partial = path.with_name(path.name + ".partial")
+        partial.write_text(yaml.safe_dump(content, sort_keys=False))
+        partial.replace(path)
+    return added
 
 
 def _csv_text(rows: list) -> str:

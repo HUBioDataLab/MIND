@@ -235,7 +235,9 @@ scale-eta:
 # Scaling runs (core/scaling.py, Docs/training/SCALING_RUNS.md): preflight, then a detached driver that runs
 # train -> snapshot -> eval for one run; one GPU per training run. PLAN=1 prints stages and commands, writes nothing.
 #   make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [MILESTONES="25 50 75"]
-#        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>] [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
+#        [EVAL_SNAPSHOTS=final|all|<epochs>] [EVAL_SEEDS=0,1,2] [EVAL_RI_FINETUNE_TASKS=none|<tasks>|all]
+#        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>]
+#        [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
 #        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
 #        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
 #   make scale-status RUN=<id> [BENCH=<json>] [INTERVAL=<s>]   make scale-stop RUN=<id>
@@ -243,7 +245,8 @@ scale-eta:
 #   make scale-pilot-pick SIZE=30m [SEED=42]
 # GPU reservations live under <outputs root>/scaling/gpu_locks unless MIND_GPU_LOCK_DIR names a shared directory.
 MIND_GPU_LOCK_DIR ?=
-SCALE_HEADS = $(if $(filter file undefined,$(origin HEADS)),linear$(_comma)mlp$(_comma)finetune,$(HEADS))
+# Parameters left out stay unset: a new run uses the defaults, an existing run its recorded values.
+SCALE_HEADS = $(if $(filter file undefined,$(origin HEADS)),,--heads $(HEADS))
 SCALE_COMMON = --log-dir $(LOG_MONTH_DIR) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) \
 	$(if $(strip $(MIND_GPU_LOCK_DIR)),--lock-dir "$(MIND_GPU_LOCK_DIR)",)
 SCALE_LAUNCH_ARGS = $(if $(strip $(EXPECTED)),--expected "$(EXPECTED)",) $(if $(strip $(BENCH)),--bench "$(BENCH)",) \
@@ -259,8 +262,11 @@ scale-run:
 	@test -n "$(SIZE)" -a -n "$(SEED)" -a -n "$(LR)" -a -n "$(EPOCHS)" || { echo "ERROR: set SIZE, SEED, LR and EPOCHS"; exit 1; }
 	$(SCALE_CMD) run --size $(SIZE) --seed $(SEED) --lr $(LR) --epochs $(EPOCHS) \
 		$(if $(strip $(TRAIN_GPU)),--train-gpu $(TRAIN_GPU),) $(if $(strip $(EVAL_GPUS)),--eval-gpus $(EVAL_GPUS),) \
-		$(if $(strip $(MILESTONES)),--milestones "$(MILESTONES)",) --eval-tasks "$(or $(strip $(EVAL_TASKS)),all)" \
-		--heads $(SCALE_HEADS) $(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(STAGES)),--stages $(STAGES),) \
+		$(if $(strip $(MILESTONES)),--milestones "$(MILESTONES)",) $(if $(strip $(EVAL_TASKS)),--eval-tasks "$(EVAL_TASKS)",) \
+		$(SCALE_HEADS) $(if $(strip $(EVAL_SNAPSHOTS)),--eval-snapshots "$(EVAL_SNAPSHOTS)",) \
+		$(if $(strip $(EVAL_SEEDS)),--eval-seeds "$(EVAL_SEEDS)",) \
+		$(if $(strip $(EVAL_RI_FINETUNE_TASKS)),--eval-ri-finetune-tasks "$(EVAL_RI_FINETUNE_TASKS)",) \
+		$(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(STAGES)),--stages $(STAGES),) \
 		$(if $(strip $(RI_FINETUNE_TASKS)),--ri-finetune-tasks "$(RI_FINETUNE_TASKS)",) $(SCALE_RESUME_ARGS) $(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
 
 # Liveness is verified on the host (process identity, GPU PID, log progress over two observations).

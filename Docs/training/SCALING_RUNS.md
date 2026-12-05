@@ -1,7 +1,8 @@
 # Model-size scaling runs
 
-One Make command trains a model of a given size, snapshots its milestone checkpoints and evaluates every
-downstream task on them, with a random-init control. The code is [`core/scaling.py`](../../core/scaling.py); the
+One Make command trains one model of a given size for the full number of epochs, snapshots its checkpoints and
+evaluates every downstream task on the final snapshot, with a random-init control. Milestone snapshots are kept as files
+and are evaluated only when `EVAL_SNAPSHOTS` selects them. The code is [`core/scaling.py`](../../core/scaling.py); the
 configs are `core/pretraining_config_scale_{6m,15m,30m}.yaml` (W256, W448 and W640, six layers M, S, M, S, M, S).
 
 Training and evaluation are GPU workloads: start them yourself through Make, one GPU per training run. Every
@@ -17,7 +18,7 @@ make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5
 ```
 
 Two seeds (2 GPUs for training, the same evaluation GPU for both; 3 GPUs in use at most; the keep-free rule only warns
-when fewer remain):
+when no GPU remains free):
 
 ```bash
 make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 EVAL_GPUS=5
@@ -32,6 +33,9 @@ make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 TRAIN_GPU=3 STAGES=train,s
 make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=100 EVAL_GPUS=5 STAGES=eval
 ```
 
+Parameters left out of a command for an existing run (`MILESTONES`, `EVAL_TASKS`, `HEADS`, `RI_FINETUNE_TASKS`, `CKPT`)
+are taken from its `run.json`, so the commands above need no repetition of the milestones; `PLAN=1` lists what was taken.
+A parameter that is given and differs from the record is refused, with the recorded and the requested value named.
 The second evaluation waits until the first has released GPU 5. `LR` is the peak learning rate chosen by the pilot
 (below). The run id defaults to `scale<size>_s<seed>_lr<lr>` (here `scale30m_s42_lr0.00025`); `RUN=<id>` sets
 another one.
@@ -42,10 +46,13 @@ another one.
 | `SEED`, `LR`, `EPOCHS` | `--seed`, `--lr` and `--max-epochs` of `core.train_pretrain` | required |
 | `TRAIN_GPU` | one GPU index for the train stage | required with `train` |
 | `EVAL_GPUS` | GPU indices for `downstream.run_all` (`--gpus`) | required with `eval` |
-| `MILESTONES` | completed epochs to checkpoint, snapshot and evaluate, e.g. `"25 50 75"`; the final epoch is always one | final only |
-| `EVAL_TASKS` | `all`, or a comma list (`molnet`, `npass`, `rnalig` stand for their groups) | `all` |
-| `HEADS` | `linear`, `mlp`, `finetune` (comma list) | `linear,mlp,finetune` |
-| `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` |
+| `MILESTONES` | completed epochs to checkpoint and snapshot, e.g. `"25 50 75"`; the final epoch is always one | final only (an existing run: its record) |
+| `EVAL_SNAPSHOTS` | milestone snapshots evaluated besides the final one: `final` (none), `all`, or epochs of the run's milestones (`"25 50"`); not part of the run parameter set; it applies to the jobs that have no finished marker yet (see Seeds); milestone snapshots get the probe heads (`linear`, `mlp`) unless `HEADS` is given in the command | `final` |
+| `EVAL_RI_FINETUNE_TASKS` | eval-time scope of the random-init control's fine-tunes: `none` (no fine-tune job, three `run_all` invocations), a comma list, or `all`; default: the `RI_FINETUNE_TASKS` of the record; not part of the run parameter set; its requested and resolved value is printed by `PLAN=1` and the driver and recorded in the eval stage marker | the record |
+| `EVAL_SEEDS` | seeds of `downstream.run_all --seeds` for every eval job, e.g. `0` or `0,1,2`; they are the seeds of the probes and of the fine-tunes (embeddings do not depend on them, except the per-seed splits of the `npass_*` tasks); not part of the run parameter set; recorded in the eval stage marker | `run_all` default (`0 1 2`) |
+| `EVAL_TASKS` | `all`, or a comma list (`molnet`, `npass`, `rnalig` stand for their groups) | `all` (an existing run: its record) |
+| `HEADS` | `linear`, `mlp`, `finetune` (comma list) | `linear,mlp,finetune` (an existing run: its record) |
+| `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`) | no data check |
@@ -56,7 +63,7 @@ another one.
 | `RESUME` | `auto`: an interrupted train stage of the same run continues from its newest epoch-boundary checkpoint; `no`: refuse it | `auto` |
 | `RESUME_EVERY` | completed epochs between resume checkpoints of the train stage (`0` = none) | `5` |
 | `RESUME_KEEP` | resume checkpoints kept, newest first (milestones are never deleted) | `2` |
-| `KEEP_FREE` | idle GPUs the repository GPU rule asks to leave free after a reservation; leaving fewer prints a warning and the launch continues | `1` |
+| `KEEP_FREE` | idle GPUs the repository GPU rule asks to leave free after a reservation; advisory: leaving fewer prints a warning and the launch continues, it never refuses | `1` |
 | `OUTPUTS_ROOT` | outputs root | `$MIND_OUTPUTS_ROOT` or `<repo>/outputs` |
 | `MIND_GPU_LOCK_DIR` | directory of the GPU reservations (machine setting, `local.mk`) | `<outputs root>/scaling/gpu_locks` |
 
@@ -69,12 +76,13 @@ another one.
 - `tools/env_check.py` passes (the environment matches `environment/lock.txt`);
 - with `EXPECTED=<yaml>`, `data_loading.verify_data` passes for the config, seed and epochs;
 - the Git tree is clean (or `ALLOW_DIRTY=1`);
-- the run directory is new, or it is the same run with the same parameter set and config (a resume), and no other
-  process writes its training directory;
+- the run directory is new, or it is the same run with the same parameter set and config (a resume; parameters left
+  out are taken from its record, an explicit one that differs is refused), and no other process writes its training
+  directory;
 - the resume source, when there is one (below), loads on the CPU and passes every check;
 - the training GPU exists, has no compute process, uses less than 1 GiB, is not named in the `CUDA_VISIBLE_DEVICES`
-  of a readable process environment, is not reserved by another run, and at least one other GPU stays idle and
-  unreserved; the evaluation GPUs exist;
+  of a readable process environment, and is not reserved by another run; the evaluation GPUs exist. When the requested
+  GPUs leave no other GPU idle and unreserved, the checks print a warning (advisory) and still pass;
 - `MIND_RESULTS_ROOT` is set (the Makefile sets it) when the eval stage is requested;
 - free disk space covers the checkpoints plus a 20 GiB margin.
 
@@ -86,7 +94,7 @@ it) and returns when the driver reports its first stage. The driver log is
 |---|---|---|
 | `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another `global_step` than completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, or no validation loss, in the CSV log |
 | `snapshot` | `downstream.common.registry.snapshot_model` for every milestone: `models/<run>_epoch<k>/` | a checkpoint missing or with an unplanned step count; a snapshot of that name with another sha256 (changed content is refused; the same sha256 is accepted unchanged) |
-| `eval` | waits until every evaluation GPU is idle and unreserved with one other GPU free, reserves them, then runs the job matrix below: the final snapshot, its random-init control and their comparison, then `downstream.run_all --model <run>_epoch<k>` for every other milestone | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
+| `eval` | waits until every evaluation GPU is idle and unreserved, reserves them, then runs the job matrix below: the final snapshot, its random-init control and their comparison, plus `downstream.run_all --model <run>_epoch<k>` (probe heads) for the milestones `EVAL_SNAPSHOTS` selects; its marker records the evaluated snapshots and the random-init matrix | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
 
 **Evaluation job matrix.** The pretrained snapshots get every head on every evaluated task. The random-init control
 (`<final>.random_init`) is probed on every evaluated task but fine-tuned only on `RI_FINETUNE_TASKS`, through four
@@ -106,6 +114,34 @@ on the fine-tuned subset; without `finetune` in `HEADS`, or with `RI_FINETUNE_TA
 such a run needs `RI_FINETUNE_TASKS=all`. `PLAN=1` prints the matrix and the fine-tune hours the control saves, from
 task.yaml `finetune_seconds_per_epoch` x `finetune.epochs` x the three `run_all` seeds per task (the estimate
 `run_all` orders its jobs by, not a measurement).
+
+**Seeds.** `EVAL_SEEDS` is read once per eval job. A repeat of `make scale-run ... STAGES=eval` skips every job whose
+stage marker (`stages/eval_<label>.json`) is done, so it does not add seeds or milestone snapshots to a finished
+evaluation. Extra seeds, extra milestone snapshots and the later random-init fine-tunes go through `make ds-run`
+(`PLAN=1` of `scale-run` prints the lines): `run_all` skips every embedding that exists and every probe and fine-tune
+seed whose `metrics.json` exists, so `make ds-run MODELS=<final> SEEDS="0 1 2" GPU=<ids>` trains seeds 1 and 2 only.
+What such a repeat still does is cheap and CPU only: it re-reads the plan, adds the outputs to the ledger (idempotent),
+and rewrites the comparison and the report. For the `npass_*` tasks, whose split is redrawn per seed, every new seed
+also needs its own embeddings. The ledger records the seeds each run was asked for, so a cell from seed 0 alone is not
+reported as missing seeds. `PLAN=1` prints the number of fine-tune jobs of the final snapshot and their estimated
+hours: one `run_all` job per task, except that each `npass_*` task has one job per seed (33 jobs at one seed, 49 at
+three, on the full task list).
+
+**Random-init scope.** The requested and resolved scope (tasks probed, tasks fine-tuned, tasks whose random-init
+fine-tune is not run yet) is printed by `PLAN=1` and by the driver, and recorded as `random_init_matrix` in `run.json`
+and in the eval stage marker. The remaining random-init fine-tunes are added later to the same ledger, without a new
+`RUN`, by `make ds-run MODELS=<final>.random_init TASKS=<the tasks listed as not run yet> HEADS=finetune SEEDS="<seeds>"
+GPU=<ids>` (`PLAN=1` prints that command with the task list and the seeds of the eval filled in; the seeds are always
+written out, because `make ds-run` defaults to three). `EVAL_RI_FINETUNE_TASKS=none` leaves every random-init
+fine-tune for that later command; the final snapshot is still fine-tuned and the control still probed on every task. The per-task tables of the ledger report show such a
+random-init fine-tune column as `not run yet` beside its snapshot. The report's expected-cell list covers the probe
+protocols only, so these cells are not listed in `missing_cells.md`.
+
+**Summary report.** When the ledger root has a `comparisons.yaml`, the eval stage appends `<final>` and
+`<final>.random_init` to its `summary_models` (once, other entries and keys kept, comments dropped) before the first job,
+so `summary.md` (primary probe metric per task) and the per-task tables (linear, MLP and fine-tune blocks) show the
+final snapshot of the run next to the other summary models and its control. Without that file the report already lists
+every model of the ledger.
 
 `run_all` itself embeds, probes, fine-tunes, adds every result to the results ledger and writes the ledger report;
 its logs are under `logs/<MonthYear>/ds_run_<model>_*`. Downstream seeds are the `run_all` default (0, 1, 2); the
@@ -167,7 +203,7 @@ epoch-boundary checkpoints a resume would start from (newest first).
 
 Re-running `make scale-run` with the same parameters (or the same `RUN`) resumes: finished stages are skipped, a
 failed `snapshot` or `eval` stage is retried (`run_all` skips finished jobs), and a different parameter set or a
-changed resolved config is refused. A failed or interrupted `train` stage continues from its newest epoch-boundary
+changed resolved config is refused. Parameters left out are taken from the record. A failed or interrupted `train` stage continues from its newest epoch-boundary
 checkpoint (next section). `STAGES=snapshot,eval` runs the later stages of a run whose train stage is done.
 
 ## Resume and continued training
@@ -272,13 +308,14 @@ the smallest or largest of a grid of three or more (extend the grid).
 ## GPU rules
 
 - One GPU per training run; `TRAIN_GPU` takes one index.
-- Every reservation leaves at least one GPU idle and unreserved; a request that would take the last free GPU is
-  refused (training) or waits (evaluation).
+- A request that would take the last idle GPU is not refused: the pipeline warns and continues (see below).
 - Busy means a compute process, at least 1 GiB of used memory, a `CUDA_VISIBLE_DEVICES` assignment in a readable
   process environment, or a reservation of another run. Jobs started outside `core.scaling` hold no reservation;
   they count as busy once visible by one of the other signs.
 - The keep-free rule is advisory in the pipeline: when a launch would leave fewer than `KEEP_FREE` idle GPUs it prints
-  a warning that names the shared-server GPU rule and continues, because the operator chose the GPUs. `KEEP_FREE=0`
+  a warning that names the shared-server GPU rule (in the plan, the preflight line of the GPUs and the evaluation, and
+  once in the driver log) and continues, because the operator chose the GPUs. A preflight line says that a GPU stays free
+  only when that holds. `KEEP_FREE=0`
   documents the one case the rule allows (a single remaining idle GPU while no other run of this user holds a GPU) and
   also warns when this user already holds a GPU. All other checks stay hard: the GPU must be idle, unreserved and free
   of other users' processes. The pipeline never signals a running training on its own; only `scale-stop`, started by

@@ -4,6 +4,8 @@
         [--milestones 25,50,75] [--eval-tasks all] [--heads linear,mlp,finetune] [--run ID]
         [--stages train,snapshot,eval] [--expected INVENTORY.yaml] [--bench REPORT.json] [--plan] [--allow-dirty]
         [--ckpt CHECKPOINT] [--resume auto|no] [--force] [--resume-every 5] [--resume-keep 2] [--keep-free 1]
+        [--eval-snapshots final|all|<epochs>] [--eval-seeds 0,1,2]
+        [--eval-ri-finetune-tasks none|<tasks>|all]
     python -m core.scaling status --run ID [--bench REPORT.json] [--interval 5]
     python -m core.scaling stop --run ID [--timeout 120]
     python -m core.scaling pilot --size 30m --lrs 0.000125 0.00025 0.0005 --gpus 1 2 3 --epochs 10 --seed 42 [--plan]
@@ -23,9 +25,12 @@ the stages in order and stops at the first failure:
 * ``snapshot``: one registry snapshot per milestone checkpoint, named ``<run>_epoch<k>``. An existing snapshot of the
   same name is accepted only when its checkpoint hash matches; changed content is refused.
 * ``eval``: ``downstream.run_all`` (embed, probe, fine-tune, ledger add, report) on the evaluation GPUs for the
-  final snapshot and its random-init control (``<final>.random_init``), compared (``--compare-to``), and once per
-  other milestone snapshot. The control probes every evaluated task but fine-tunes only ``--ri-finetune-tasks``
-  (``all``: every task, as the snapshot). The stage waits until every evaluation GPU is idle and unreserved and one GPU stays free.
+  final snapshot and its random-init control (``<final>.random_init``), compared (``--compare-to``). Other milestone
+  snapshots are evaluated only when ``--eval-snapshots`` selects them (``all`` or a list of epochs), with the probe
+  heads unless ``--heads`` is given. The control probes every evaluated task but fine-tunes only
+  ``--ri-finetune-tasks`` (``all``: every task, as the snapshot); the requested and resolved matrix is recorded and
+  printed. The stage waits until every evaluation GPU is idle and unreserved; a request that leaves no other GPU
+  free only prints a warning (the keep-free rule is advisory).
 
 Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, else ``<repo>/outputs``)::
 
@@ -41,7 +46,8 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
     scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
 
 Every file is written through a temporary sibling and a rename. Re-running ``run`` with the same run id skips the
-stages marked done and refuses a different parameter set. A failed snapshot or eval stage is retried. A failed or
+stages marked done; parameters left out (milestones, tasks, heads, random-init tasks, checkpoint) are taken from
+``run.json``, and an explicit parameter that differs from the record is refused. A failed snapshot or eval stage is retried. A failed or
 interrupted train stage resumes (``--resume auto``) from the newest epoch-boundary checkpoint of its training
 directory once that checkpoint passes every check against the run record; ``--resume no`` refuses it, and without a
 valid checkpoint only a new run id starts afresh. Resumes are listed in the run manifest (``resumes``).
@@ -57,6 +63,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -81,7 +88,7 @@ RESUME_KEEP = 2                 # resume checkpoints kept besides the milestones
 SOFT_CHECK_NAMES = ("seed", "schedule_length", "config")   # core.resume_checkpoint.SOFT_CHECKS
 # Tasks the random-init control fine-tunes by default (its probes cover every evaluated task).
 RI_FINETUNE_DEFAULT = "ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9"
-RUN_ALL_SEEDS = (0, 1, 2)       # downstream.run_all --seeds default; the pipeline passes none
+RUN_ALL_SEEDS = (0, 1, 2)       # downstream.run_all --seeds default; the pipeline passes seeds only with EVAL_SEEDS
 # parameter_counts() of each size's config (tests/test_scale_configs.py holds the same numbers)
 EXPECTED_PARAMETERS = {
     "6m": {"downstream_encoder": 5_056_730, "pretraining_heads": 317_843, "graph_readout": 0, "total": 5_374_573},
@@ -91,7 +98,7 @@ EXPECTED_PARAMETERS = {
 STAGES = ("train", "snapshot", "eval")
 HEAD_CHOICES = ("linear", "mlp", "finetune")
 IDLE_MEMORY_MIB = 1024          # a GPU using more memory than this counts as busy
-KEEP_FREE_GPUS = 1              # GPUs that must stay idle and unreserved after a reservation
+KEEP_FREE_GPUS = 1              # idle GPUs the repository rule asks to leave after a reservation (advisory: warns only)
 CHECKPOINT_BYTES_PER_PARAMETER = 8   # fp32 weights + 8-bit optimizer state, rounded up
 DISK_MARGIN_GIB = 20.0          # logs, embeddings and downstream outputs on top of the checkpoints
 READY_TIMEOUT_SECONDS = 300.0
@@ -428,8 +435,13 @@ class GpuLocks:
 
 
 def gpu_problems(host: GpuHost, locks: GpuLocks, requested: list, *, keep_free: int = KEEP_FREE_GPUS,
-                 idle_memory_mib: int = IDLE_MEMORY_MIB) -> tuple[list, dict]:
-    """Problems with taking ``requested`` GPU indices now, and the GPUs by index."""
+                 idle_memory_mib: int = IDLE_MEMORY_MIB, warn: bool = True,
+                 notes: Optional[list] = None) -> tuple[list, dict]:
+    """Problems with taking ``requested`` GPU indices now, and the GPUs by index.
+
+    The keep-free rule is advisory: leaving fewer than ``keep_free`` idle GPUs is never a problem. The warning is
+    printed when ``warn`` is set and appended to ``notes`` when a list is given.
+    """
     try:
         gpus = {gpu.index: gpu for gpu in host.gpus()}
         apps = host.compute_apps()
@@ -465,8 +477,12 @@ def gpu_problems(host: GpuHost, locks: GpuLocks, requested: list, *, keep_free: 
             problems.append(f"GPU {index} is not idle: {reason}")
     free_after = sum(1 for index, gpu in gpus.items() if index not in requested and why_busy(gpu) is None)
     if free_after < keep_free:
-        print(f"WARNING: taking GPU(s) {','.join(requested)} leaves {free_after} idle GPU(s); the repository GPU rule "
-              f"asks for {keep_free}. The launch continues because the operator chose these GPUs.", flush=True)
+        note = (f"taking GPU(s) {','.join(requested)} leaves {free_after} idle GPU(s); the repository GPU rule "
+                f"asks for {keep_free}. The launch continues because the operator chose these GPUs.")
+        if notes is not None:
+            notes.append(note)
+        if warn:
+            print(f"WARNING: {note}", flush=True)
     if keep_free < KEEP_FREE_GPUS:
         if len(set(requested)) != 1:
             print(f"WARNING: KEEP_FREE=0 is meant for a single GPU, not {len(set(requested))}.", flush=True)
@@ -585,12 +601,13 @@ def expand_tasks(text: str) -> str:
 
 
 def expand_ri_finetune(text: str) -> str:
-    """``all`` or a comma list of fine-tune capable tasks (groups as in ``expand_tasks``); pair tasks are refused."""
+    """``all``, ``none`` or a comma list of fine-tune capable tasks (groups as in ``expand_tasks``); pair tasks are
+    refused."""
     from downstream.tasks import MOLNET_TASKS, NPASS_TASKS, RNALIG_TASKS, TASKS, load_task
 
     names = [item.strip() for item in text.replace(" ", ",").split(",") if item.strip()]
-    if names == ["all"]:
-        return "all"
+    if names in (["all"], ["none"]):
+        return names[0]
     groups = {"molnet": MOLNET_TASKS, "npass": NPASS_TASKS, "rnalig": RNALIG_TASKS}
     expanded = list(dict.fromkeys(task for name in names for task in groups.get(name, (name,))))
     unknown = [task for task in expanded if task not in TASKS]
@@ -782,8 +799,8 @@ def evaluated_tasks(params: Params) -> list:
 
 
 def control_finetune_tasks(params: Params) -> list:
-    """Evaluated tasks the random-init control fine-tunes when RI_FINETUNE_TASKS is a list."""
-    chosen = params.ri_finetune_tasks.split(",")
+    """Evaluated tasks the random-init control fine-tunes when RI_FINETUNE_TASKS is a list (``none``: no task)."""
+    chosen = [] if params.ri_finetune_tasks == "none" else params.ri_finetune_tasks.split(",")
     return [task for task in evaluated_tasks(params) if task in chosen]
 
 
@@ -795,8 +812,78 @@ class EvalJob:
     heads: str
 
 
-def eval_jobs(params: Params) -> list:
-    """The final snapshot, its random-init control and their comparison, then the other milestone snapshots.
+def selected_snapshots(params: Params, text: str = "final") -> tuple:
+    """Milestone epochs besides the final one that ``text`` (``final``, ``all`` or a list of epochs) selects."""
+    text = (text or "final").strip().lower()
+    others = tuple(k for k in params.milestones if k != params.epochs)
+    if text == "final":
+        return ()
+    if text == "all":
+        return others
+    listed = _int_list(text, "EVAL_SNAPSHOTS")
+    outside = [k for k in listed if k not in params.milestones]
+    if not listed or outside or len(set(listed)) != len(listed):
+        raise ScalingError(f"EVAL_SNAPSHOTS={text!r}: 'final', 'all' or epochs among the milestones "
+                           f"({', '.join(map(str, params.milestones))}), each once")
+    return tuple(sorted(k for k in listed if k != params.epochs))
+
+
+def snapshot_heads(params: Params, explicit: Optional[str] = None) -> str:
+    """Heads of the milestone snapshots: the ones asked for explicitly, else the probe heads of the run."""
+    if explicit:
+        return explicit
+    probes = ",".join(head for head in params.heads.split(",") if head != "finetune")
+    if not probes:
+        raise ScalingError(f"EVAL_SNAPSHOTS selects milestone snapshots, which get probe heads only, but "
+                           f"HEADS={params.heads} has none; pass HEADS explicitly")
+    return probes
+
+
+def random_init_matrix(params: Params) -> dict:
+    """Requested and resolved scope of the random-init control: probed tasks, fine-tuned tasks, tasks left out."""
+    from downstream.tasks import load_task
+
+    evaluated = evaluated_tasks(params)
+    capable = [t for t in evaluated if load_task(t).KIND != "pair_classification"]
+    if "finetune" not in params.heads.split(","):
+        finetuned = []
+    elif params.ri_finetune_tasks == "all":
+        finetuned = capable
+    else:
+        finetuned = [t for t in control_finetune_tasks(params) if t in capable]
+    skipped = [t for t in capable if t not in finetuned] if "finetune" in params.heads.split(",") else []
+    return {"requested": params.ri_finetune_tasks, "probe_tasks": evaluated, "finetune_tasks": finetuned,
+            "skipped_out_of_scope": skipped}
+
+
+def random_init_matrix_text(matrix: dict) -> str:
+    return (f"Random-init control scope (RI_FINETUNE_TASKS={matrix['requested']}): probes {len(matrix['probe_tasks'])} "
+            f"evaluated task(s); fine-tunes {len(matrix['finetune_tasks'])}: "
+            f"{', '.join(matrix['finetune_tasks']) or 'none'}; not run yet (fine-tune left for later) "
+            f"{len(matrix['skipped_out_of_scope'])}: {', '.join(matrix['skipped_out_of_scope']) or 'none'}")
+
+
+def later_finetune_command(params: Params, matrix: dict, seeds: Optional[tuple] = None) -> str:
+    """The command that adds the random-init fine-tunes left out now, to the same ledger and without a new RUN.
+
+    The seeds are always written out (those of the eval, else run_all's default): ``make ds-run`` has its own default.
+    """
+    if not matrix["skipped_out_of_scope"]:
+        return ""
+    return (f"make ds-run MODELS={snapshot_name(params.run, params.epochs)}.random_init "
+            f"TASKS={','.join(matrix['skipped_out_of_scope'])} HEADS=finetune "
+            f"SEEDS=\"{' '.join(map(str, seeds or RUN_ALL_SEEDS))}\" GPU=<ids>")
+
+
+def more_seeds_command(params: Params) -> str:
+    """Extra seeds or milestone snapshots after the eval stage is done go through ``make ds-run``."""
+    return (f"make ds-run MODELS={snapshot_name(params.run, params.epochs)} "
+            f"SEEDS=\"{' '.join(map(str, RUN_ALL_SEEDS))}\" GPU=<ids> (finished seeds are skipped); a milestone "
+            f"snapshot: make ds-run MODELS={params.run}_epoch<k> HEADS=linear,mlp GPU=<ids>")
+
+
+def eval_jobs(params: Params, selected: tuple = (), milestone_heads: Optional[str] = None) -> list:
+    """The final snapshot, its random-init control and their comparison, then the ``selected`` milestone snapshots.
 
     With ``ri_finetune_tasks`` ``all`` (or without the ``finetune`` head) one ``run_all --compare-to`` completes the
     control exactly like the snapshot. Otherwise the control runs twice, probes on every evaluated task and
@@ -811,6 +898,9 @@ def eval_jobs(params: Params) -> list:
         jobs = [EvalJob(final, ["--model", final, "--compare-to", control], params.eval_tasks, params.heads)]
     else:
         subset = ",".join(control_finetune_tasks(params))
+        if not subset and not probes:
+            raise ScalingError("no random-init job is left: HEADS has no probe head and the control fine-tunes no "
+                               f"evaluated task (RI_FINETUNE_TASKS={params.ri_finetune_tasks})")
         jobs = [EvalJob(final, ["--model", final], params.eval_tasks, params.heads)]
         if probes:
             jobs.append(EvalJob(f"{control}.probe", ["--model", control], params.eval_tasks, probes))
@@ -818,32 +908,73 @@ def eval_jobs(params: Params) -> list:
             jobs.append(EvalJob(f"{control}.finetune", ["--model", control], subset, "finetune"))
         jobs.append(EvalJob(f"{final}.compare", ["--model", final, "--compare-to", control],
                             params.eval_tasks if probes else subset, probes or "finetune"))
-    jobs += [EvalJob(snapshot_name(params.run, k), ["--model", snapshot_name(params.run, k)], params.eval_tasks,
-                     params.heads) for k in params.milestones if k != params.epochs]
+    if selected:
+        later = snapshot_heads(params, milestone_heads)
+        jobs += [EvalJob(snapshot_name(params.run, k), ["--model", snapshot_name(params.run, k)], params.eval_tasks,
+                         later) for k in selected]
     return jobs
 
 
-def eval_argv(commands: Commands, params: Params, job: EvalJob, gpus: list, layout: Layout) -> list:
-    return commands.run_all + job.extra + ["--tasks", job.tasks, "--heads", job.heads,
+def parse_eval_seeds(text: Optional[str]) -> Optional[tuple]:
+    """Seeds of ``EVAL_SEEDS`` (None or empty: the run_all default); each once."""
+    if text is None or not text.strip():
+        return None
+    seeds = _int_list(text, "EVAL_SEEDS")
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ScalingError(f"EVAL_SEEDS={text!r}: non-negative integers like 0 or 0,1,2, each once")
+    return tuple(seeds)
+
+
+def seeds_text(seeds: Optional[tuple]) -> str:
+    return " ".join(map(str, seeds)) if seeds else f"{' '.join(map(str, RUN_ALL_SEEDS))} (run_all default)"
+
+
+def eval_argv(commands: Commands, params: Params, job: EvalJob, gpus: list, layout: Layout,
+              seeds: Optional[tuple] = None) -> list:
+    argv = commands.run_all + job.extra + ["--tasks", job.tasks, "--heads", job.heads,
                                            "--gpus", ",".join(gpus), "--log-root", str(layout.log_dir),
                                            "--outputs-root", str(layout.outputs_root)]
+    return argv + (["--seeds", *map(str, seeds)] if seeds else [])
 
 
-def finetune_hours(tasks: list) -> float:
-    """Single-job GPU hours of fine-tuning ``tasks`` with the run_all seeds: task.yaml ``finetune_seconds_per_epoch``
-    x ``finetune.epochs`` per unit (the estimate run_all orders its jobs by)."""
+def finetune_estimate(tasks: list, seeds: Optional[tuple] = None) -> tuple:
+    """(jobs, single-job GPU hours) of fine-tuning ``tasks`` with the run_all seeds: one job per unit (a task with one
+    split per seed has one unit per seed), task.yaml ``finetune_seconds_per_epoch`` x ``finetune.epochs`` x seeds of the
+    unit (the estimate run_all orders its jobs by)."""
     from downstream import ledger, run_all
 
-    catalog, seconds = ledger.load_catalog(), 0.0
+    catalog, seconds, jobs = ledger.load_catalog(), 0.0, 0
+    used = list(seeds or RUN_ALL_SEEDS)
     for task in tasks:
-        units, _ = run_all.expand_tasks(task, catalog, list(RUN_ALL_SEEDS))
+        units, _ = run_all.expand_tasks(task, catalog, used)
         for unit in units:
             info = run_all.describe_task(unit)
-            seconds += info["finetune_seconds"] * len(run_all.unit_seeds(unit, info, list(RUN_ALL_SEEDS)))
-    return seconds / 3600
+            seconds += info["finetune_seconds"] * len(run_all.unit_seeds(unit, info, used))
+            jobs += 1
+    return jobs, seconds / 3600
 
 
-def control_saving_text(params: Params) -> str:
+def finetune_hours(tasks: list, seeds: Optional[tuple] = None) -> float:
+    return finetune_estimate(tasks, seeds)[1]
+
+
+def snapshot_finetune_text(params: Params, seeds: Optional[tuple] = None) -> str:
+    """Fine-tune jobs and hours of the final snapshot (estimate)."""
+    from downstream.tasks import load_task
+
+    if "finetune" not in params.heads.split(","):
+        return "Final snapshot: no finetune head"
+    try:
+        capable = [t for t in evaluated_tasks(params) if load_task(t).KIND != "pair_classification"]
+        jobs, hours = finetune_estimate(capable, seeds)
+    except Exception as exc:  # noqa: BLE001 - the estimate is informative only
+        return f"Final snapshot fine-tune estimate unavailable ({type(exc).__name__}: {exc})"
+    return (f"Final snapshot fine-tunes {len(capable)} tasks as {jobs} run_all job(s) (a task with one split per seed, "
+            f"the npass tasks, has one job per seed: {len(seeds or RUN_ALL_SEEDS)} seed(s) here): about {hours:.1f} "
+            "single-job GPU hours (an estimate, not a measurement)")
+
+
+def control_saving_text(params: Params, seeds: Optional[tuple] = None) -> str:
     """Fine-tune hours of the random-init control with and without RI_FINETUNE_TASKS (estimate)."""
     from downstream.tasks import load_task
 
@@ -852,12 +983,12 @@ def control_saving_text(params: Params) -> str:
     try:
         capable = [t for t in evaluated_tasks(params) if load_task(t).KIND != "pair_classification"]
         chosen = control_finetune_tasks(params)
-        full, kept = finetune_hours(capable), finetune_hours(chosen)
+        full, kept = finetune_hours(capable, seeds), finetune_hours(chosen, seeds)
     except Exception as exc:  # noqa: BLE001 - the estimate is informative only
         return f"Random-init control fine-tune estimate unavailable ({type(exc).__name__}: {exc})"
     return (f"Random-init control fine-tunes {len(chosen)} of {len(capable)} fine-tunable evaluated tasks: about "
             f"{kept:.1f} of {full:.1f} single-job GPU hours, saving about {full - kept:.1f} h (task.yaml "
-            f"finetune_seconds_per_epoch x epochs x {len(RUN_ALL_SEEDS)} seeds; an ordering estimate, not a measurement)")
+            f"finetune_seconds_per_epoch x epochs x {len(seeds or RUN_ALL_SEEDS)} seeds; an ordering estimate, not a measurement)")
 
 
 def shell_line(argv: list, env: Optional[dict] = None) -> str:
@@ -903,7 +1034,7 @@ class RunFiles:
 def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool,
                source: Optional[dict] = None) -> dict:
     record = {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
-              "created_utc": utc_now()}
+              "random_init_matrix": random_init_matrix(params), "created_utc": utc_now()}
     if source is not None:
         record["source_checkpoint"] = {key: source[key] for key in ("path", "sha256", "completed_epochs",
                                                                      "global_step", "forced")}
@@ -927,8 +1058,9 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
     changed = {key: (recorded.get(key), value) for key, value in params.fingerprint.items()
                if recorded.get(key) != value}
     if changed:
-        problems.append(f"run {params.run} was created with another parameter set ({changed} as recorded vs "
-                        "requested); choose another RUN")
+        problems.append(f"run {params.run} was created with another parameter set; differing: " +
+                        ", ".join(f"{key} (recorded {old}, requested {new})" for key, (old, new) in changed.items()) +
+                        "; leave a parameter out to use the recorded one, or choose another RUN")
     if record["config"].get("resolved_sha256") != config.resolved_sha256:
         problems.append(f"the resolved config of {config.path} changed since run {params.run} was created; "
                         "choose another RUN")
@@ -978,11 +1110,24 @@ class Request:
     resume_every: int = RESUME_EVERY
     resume_keep: int = RESUME_KEEP
     keep_free: int = KEEP_FREE_GPUS
+    eval_ri_finetune_tasks: Optional[str] = None  # eval-time scope of the control's fine-tunes (none, a list; not
+                                                  # fingerprinted); None: the recorded RI_FINETUNE_TASKS
+    eval_seeds: Optional[tuple] = None      # run_all --seeds of every eval job (not fingerprinted); None: its default
+    eval_snapshots: str = "final"           # milestone snapshots to evaluate besides the final one (not fingerprinted)
+    milestone_heads: Optional[str] = None   # heads of those snapshots; None: the probe heads of the run
+    from_record: tuple = ()                 # parameters taken from run.json because they were not given
     resume_source: Optional[dict] = None    # set by launch from the preflight result; the driver reads it
 
     @property
     def files(self) -> RunFiles:
         return RunFiles(self.layout.run_dir(self.params.run, pilot=self.params.pilot))
+
+    @property
+    def eval_params(self) -> Params:
+        """The parameters the eval stage uses: the run's, with the eval-time scope of the control's fine-tunes."""
+        if self.eval_ri_finetune_tasks is None:
+            return self.params
+        return dataclasses.replace(self.params, ri_finetune_tasks=self.eval_ri_finetune_tasks)
 
 
 @dataclass
@@ -1142,9 +1287,11 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
             result.add("GPUs", "the train stage needs TRAIN_GPU=<one index>", "")
         else:
             gpu_list = shared_gpus if shared_gpus is not None else request.train_gpu
-            problems, result.gpus = gpu_problems(host, locks, gpu_list, keep_free=request.keep_free)
+            notes = []
+            problems, result.gpus = gpu_problems(host, locks, gpu_list, keep_free=request.keep_free, notes=notes)
             result.add("GPUs", problems, f"GPU {request.train_gpu[0]} idle and unreserved; " + (
-                f"at least {request.keep_free} other GPU stays free" if request.keep_free else
+                f"WARNING (advisory, the launch continues): {notes[0]}" if notes else
+                f"at least {request.keep_free} other GPU stays free after this reservation" if request.keep_free else
                 "KEEP_FREE=0: no other GPU stays free (exception for one GPU when no other run of this user holds "
                 "a GPU)"))
     if "eval" in request.stages:
@@ -1159,8 +1306,19 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
             problems.append(str(exc))
         if not os.environ.get("MIND_RESULTS_ROOT"):
             problems.append("MIND_RESULTS_ROOT is not set (the Makefile sets it); the eval stage writes the ledger")
+        try:
+            eval_jobs(request.eval_params, selected_snapshots(params, request.eval_snapshots),
+                      request.milestone_heads)
+        except ScalingError as exc:
+            problems.append(str(exc))
+        notes = []
+        if request.eval_gpus and not problems:
+            taken = list(request.eval_gpus) + (request.train_gpu if "train" in request.stages
+                                               and not files.done("train") else [])
+            gpu_problems(host, locks, list(dict.fromkeys(taken)), keep_free=request.keep_free, warn=False, notes=notes)
         result.add("evaluation", problems, f"GPU(s) {','.join(request.eval_gpus)} exist; the stage waits until "
-                                           "they are idle")
+                                           "they are idle" + (f"; WARNING (advisory, the launch continues): {notes[0]}"
+                                                              if notes else ""))
     if "train" in request.stages and not files.done("train"):
         free = shutil.disk_usage(_existing_parent(request.layout.outputs_root)).free
         need = required_disk_bytes(params, config, request.resume_keep if request.resume_every else 0)
@@ -1209,6 +1367,8 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
     config = check.config
     stamp = "<start time>"
     lines = [f"Run {params.run}: {files.dir}", f"Parameters: {json.dumps(params.fingerprint, sort_keys=True)}"]
+    if request.from_record:
+        lines.append("Taken from the recorded run.json (not given): " + ", ".join(request.from_record))
     if config:
         lines.append(f"Config {config.path} (sha256 {config.sha256}); expected parameters: " +
                      ", ".join(f"{k} {v:,}" for k, v in EXPECTED_PARAMETERS[params.size].items()))
@@ -1243,13 +1403,38 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
                 for k in params.milestones))
         else:
             lines.append(f"Stage eval: {len(request.eval_gpus)} GPU(s), GPU {','.join(request.eval_gpus)} (waits "
-                         f"until idle and unreserved, at least {KEEP_FREE_GPUS} other GPU free); one after another:")
-            jobs = eval_jobs(params)
+                         "until idle and unreserved; warns, never refuses, when no other GPU stays free); one after "
+                         "another:")
+            try:
+                chosen = selected_snapshots(params, request.eval_snapshots)
+                jobs = eval_jobs(request.eval_params, chosen, request.milestone_heads)
+            except ScalingError as exc:
+                lines.append(f"  eval matrix refused: {exc}")
+                continue
+            lines.append(f"  evaluated snapshots: {snapshot_name(params.run, params.epochs)} (final)" +
+                         "".join(f", {snapshot_name(params.run, k)}" for k in chosen) + "; EVAL_SNAPSHOTS="
+                         f"{request.eval_snapshots}" + ("" if chosen else "; the other milestone snapshots stay "
+                                                        "unevaluated"))
             lines.append(f"  job matrix ({len(jobs)} run_all invocations):")
             lines += [f"    {job.label}: {job.extra[1]}{' vs ' + job.extra[3] if '--compare-to' in job.extra else ''}; "
                       f"heads {job.heads}; tasks {job.tasks}" for job in jobs]
-            lines += [f"  {shell_line(eval_argv(commands, params, job, request.eval_gpus, layout))}" for job in jobs]
-            lines.append(f"  {control_saving_text(params)}")
+            lines += [f"  {shell_line(eval_argv(commands, params, job, request.eval_gpus, layout, request.eval_seeds))}"
+                      for job in jobs]
+            lines.append(f"  downstream seeds of every job (probes and fine-tunes): {seeds_text(request.eval_seeds)}")
+            lines.append(f"  more seeds or milestone snapshots later (a repeat of this stage skips the jobs whose "
+                         f"marker is done): {more_seeds_command(params)}")
+            lines.append(f"  {snapshot_finetune_text(params, request.eval_seeds)}")
+            lines.append(f"  {control_saving_text(request.eval_params, request.eval_seeds)}")
+            matrix = random_init_matrix(request.eval_params)
+            lines.append(f"  random-init fine-tune scope: RI_FINETUNE_TASKS of the record = {params.ri_finetune_tasks}; "
+                         f"EVAL_RI_FINETUNE_TASKS = {request.eval_ri_finetune_tasks or 'not given (the record)'}")
+            lines.append(f"  {random_init_matrix_text(matrix)}")
+            if matrix["skipped_out_of_scope"]:
+                lines.append(f"  Add the remaining random-init fine-tunes later, without a new RUN: "
+                             f"{later_finetune_command(params, matrix, request.eval_seeds)}")
+            lines.append("  After the last job the ledger summary lists "
+                         f"{snapshot_name(params.run, params.epochs)} and its random-init control next to the other "
+                         "summary models (added to summary_models of comparisons.yaml when that file exists)")
     completed = (check.resume or {}).get("completed_epochs") or 0
     lines += ["", eta_text(request.bench, params, config, completed)]
     if request.keep_free < KEEP_FREE_GPUS:
@@ -1341,6 +1526,7 @@ class Driver:
         self.held: list = []
         self.child: Optional[subprocess.Popen] = None
         self.record = read_json(self.files.run_json)
+        self.warned = False     # the keep-free warning is printed once, not at every wait poll
 
     def say(self, message: str) -> None:
         self.out(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}")
@@ -1416,7 +1602,9 @@ class Driver:
 
     def _reserve(self, indices: list, purpose: str, *, wait: bool) -> list:
         def select():
-            problems, found = gpu_problems(self.host, self.locks, indices, keep_free=self.request.keep_free)
+            problems, found = gpu_problems(self.host, self.locks, indices, keep_free=self.request.keep_free,
+                                           warn=not self.warned)
+            self.warned = True
             return problems, ([] if problems else [found[index] for index in indices])
 
         while True:
@@ -1584,17 +1772,40 @@ class Driver:
         params, layout = self.params, self.request.layout
         if not os.environ.get("MIND_RESULTS_ROOT"):
             return ["MIND_RESULTS_ROOT is not set; the eval stage writes the results ledger"], {}
+        try:
+            chosen = selected_snapshots(params, self.request.eval_snapshots)
+            jobs = eval_jobs(self.request.eval_params, chosen, self.request.milestone_heads)
+        except ScalingError as exc:
+            return [str(exc)], {}
+        matrix = random_init_matrix(self.request.eval_params)
+        self.say(f"random-init fine-tune scope: recorded RI_FINETUNE_TASKS={params.ri_finetune_tasks}, "
+                 f"EVAL_RI_FINETUNE_TASKS={self.request.eval_ri_finetune_tasks or 'not given'}")
+        self.say(random_init_matrix_text(matrix))
+        self.say(f"downstream seeds: {seeds_text(self.request.eval_seeds)}")
+        evaluated = [snapshot_name(params.run, params.epochs)] + [snapshot_name(params.run, k) for k in chosen]
+        final = evaluated[0]
+        from downstream import ledger_report
+
+        added = ledger_report.add_summary_models(None, [final, f"{final}.random_init"])
+        if added:
+            self.say(f"summary_models of comparisons.yaml: added {', '.join(added)}")
+        details = {"evaluated_snapshots": evaluated, "eval_snapshots": self.request.eval_snapshots,
+                   "eval_seeds": list(self.request.eval_seeds or RUN_ALL_SEEDS),
+                   "eval_seeds_source": "EVAL_SEEDS" if self.request.eval_seeds else "run_all default",
+                   "random_init_matrix": matrix, "summary_models_added": added,
+                   "recorded_ri_finetune_tasks": params.ri_finetune_tasks,
+                   "eval_ri_finetune_tasks": self.request.eval_ri_finetune_tasks}
         gpus = self._reserve(self.request.eval_gpus, "eval", wait=True)
         indices = [gpu.index for gpu in gpus]
         finished = {}
-        for job in eval_jobs(params):
+        for job in jobs:
             label = job.label
             marker = f"eval_{label}"
             if self.files.done(marker):
                 self.say(f"eval {label}: done earlier, skipped")
                 finished[label] = (self.files.marker(marker) or {}).get("log")
                 continue
-            argv = eval_argv(self.commands, params, job, indices, layout)
+            argv = eval_argv(self.commands, params, job, indices, layout, self.request.eval_seeds)
             log = new_log(layout.log_dir, f"scale_{params.run}_eval_{label}")
             process = self._start(argv, {"CUDA_VISIBLE_DEVICES": ""}, log, f"eval {label}", gpus, model=label)
             self.files.set_state("eval", model=label, pid=process.pid, log=str(log), gpus=indices)
@@ -1603,11 +1814,16 @@ class Driver:
                 self.files.mark(marker, "failed", f"run_all exited with code {code}", log=str(log))
                 self._release()
                 return [f"downstream.run_all for {label} exited with code {code}; its summary and the list of "
-                        f"missing jobs are in {log}"], {"finished": finished}
+                        f"missing jobs are in {log}"], {**details, "finished": finished}
             self.files.mark(marker, "done", log=str(log))
             finished[label] = str(log)
         self._release()
-        return [], {"finished": finished}
+        self.say(f"evaluated snapshots: {', '.join(evaluated)}")
+        self.say(random_init_matrix_text(matrix))
+        if matrix["skipped_out_of_scope"]:
+            self.say("remaining random-init fine-tunes, without a new RUN: "
+                     f"{later_finetune_command(params, matrix, self.request.eval_seeds)}")
+        return [], {**details, "finished": finished}
 
 
 def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
@@ -1667,7 +1883,12 @@ def driver_argv(commands: Commands, request: Request) -> list:
     argv += ["--train-gpu", request.train_gpu[0]] if request.train_gpu else []
     argv += ["--eval-gpus", ",".join(request.eval_gpus)] if request.eval_gpus else []
     argv += ["--resume", request.resume, "--resume-every", str(request.resume_every), "--resume-keep",
-             str(request.resume_keep), "--keep-free", str(request.keep_free)]
+             str(request.resume_keep), "--keep-free", str(request.keep_free), "--eval-snapshots",
+             request.eval_snapshots]
+    argv += ["--milestone-heads", request.milestone_heads] if request.milestone_heads else []
+    argv += ["--eval-seeds", ",".join(map(str, request.eval_seeds))] if request.eval_seeds else []
+    argv += (["--eval-ri-finetune-tasks", request.eval_ri_finetune_tasks]
+             if request.eval_ri_finetune_tasks is not None else [])
     argv += ["--ckpt", params.ckpt] if params.ckpt else []
     argv += ["--force"] if request.force else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
@@ -1998,13 +2219,26 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--lr", type=float, required=True)
     parser.add_argument("--epochs", type=int, required=True)
-    parser.add_argument("--milestones", default="", help="completed epochs to checkpoint, snapshot and evaluate; "
-                                                         "the final epoch is always one")
-    parser.add_argument("--eval-tasks", default="all")
-    parser.add_argument("--heads", default="linear,mlp,finetune")
-    parser.add_argument("--ri-finetune-tasks", default=RI_FINETUNE_DEFAULT,
+    parser.add_argument("--milestones", default=None, help="completed epochs to checkpoint and snapshot (the final "
+                                                           "epoch is always one); default: none besides the final, "
+                                                           "or the record of an existing run")
+    parser.add_argument("--eval-tasks", default=None, help="default: all, or the record of an existing run")
+    parser.add_argument("--heads", default=None, help="default: " + ",".join(HEAD_CHOICES) + ", or the record of an "
+                                                      "existing run; also the heads of selected milestone snapshots")
+    parser.add_argument("--ri-finetune-tasks", default=None,
                         help="tasks the random-init control fine-tunes ('all' = every evaluated task); its probes "
-                             "always cover every evaluated task")
+                             "always cover every evaluated task; default: " + RI_FINETUNE_DEFAULT + ", or the record "
+                             "of an existing run")
+    parser.add_argument("--eval-snapshots", default="final",
+                        help="milestone snapshots evaluated besides the final one: final (none), all, or epochs; "
+                             "not part of the run fingerprint")
+    parser.add_argument("--milestone-heads", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--eval-ri-finetune-tasks", default=None,
+                        help="tasks the random-init control fine-tunes in this eval: none (no fine-tune job), a list, "
+                             "or all; default: the record of the run; not part of the run fingerprint")
+    parser.add_argument("--eval-seeds", default=None,
+                        help="downstream.run_all --seeds of every eval job (probes and fine-tunes), e.g. 0 or 0,1,2; "
+                             "default: its own (0 1 2); not part of the run fingerprint")
     parser.add_argument("--run", default=None, help="run id (default scale<size>_s<seed>_lr<lr>)")
     parser.add_argument("--stages", default=",".join(STAGES))
     parser.add_argument("--train-gpu", default=None)
@@ -2039,7 +2273,8 @@ def _positive(text: str) -> int:
 
 def _add_keep_free(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-free", type=int, choices=(0, 1), default=KEEP_FREE_GPUS,
-                        help="idle GPUs that must stay free; 0 only for a single GPU while no other run of this "
+                        help="idle GPUs the repository rule asks to leave free (advisory: a request that leaves "
+                             "fewer only prints a warning); 0 is meant for a single GPU while no other run of this "
                              "user holds a GPU")
 
 
@@ -2087,24 +2322,58 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_params(args, layout: Layout, *, pilot: bool = False) -> tuple[Params, tuple]:
+    """The parameter set of the arguments; parameters left out come from ``run.json`` of an existing run.
+
+    Returns the parameters and the names taken from the record. Explicit values are never replaced: one that
+    differs from the record is refused by the run-directory check of the preflight.
+    """
+    pilot = pilot or args.pilot
+    given = {"milestones": args.milestones, "eval_tasks": args.eval_tasks, "heads": args.heads,
+             "ri_finetune_tasks": args.ri_finetune_tasks, "ckpt": args.ckpt}
+    run = _check_id(args.run or default_run_id(args.size, args.seed, args.lr, pilot=pilot))
+    record = read_json(layout.run_dir(run, pilot=pilot) / "run.json")
+    taken = []
+    if record is not None:
+        recorded = recorded_params(record)
+        for key in given:
+            if given[key] is None and recorded.get(key) is not None:
+                given[key] = ",".join(map(str, recorded[key])) if key == "milestones" else recorded[key]
+                taken.append(key)
+    defaults = {"milestones": "", "eval_tasks": "all", "heads": ",".join(HEAD_CHOICES),
+                "ri_finetune_tasks": RI_FINETUNE_DEFAULT, "ckpt": None}
+    values = {key: defaults[key] if value is None else value for key, value in given.items()}
+    params = make_params(size=args.size, seed=args.seed, lr=args.lr, epochs=args.epochs, run=run, pilot=pilot,
+                         **values)
+    return params, tuple(taken)
+
+
 def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
-    params = make_params(size=args.size, seed=args.seed, lr=args.lr, epochs=args.epochs, milestones=args.milestones,
-                         eval_tasks=args.eval_tasks, heads=args.heads, run=args.run, pilot=pilot or args.pilot,
-                         ckpt=args.ckpt, ri_finetune_tasks=args.ri_finetune_tasks)
+    params, taken = resolve_params(args, layout, pilot=pilot)
+    selected_snapshots(params, args.eval_snapshots)
+    seeds = parse_eval_seeds(args.eval_seeds)
+    ri_eval = (expand_ri_finetune(args.eval_ri_finetune_tasks)
+               if args.eval_ri_finetune_tasks and args.eval_ri_finetune_tasks.strip() else None)
     return Request(params=params, stages=parse_stages(args.stages),
                    train_gpu=parse_gpus(args.train_gpu, "TRAIN_GPU", single=True),
                    eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
                    expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
                    allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi,
                    resume=args.resume, force=args.force, resume_every=args.resume_every,
-                   resume_keep=args.resume_keep, keep_free=args.keep_free,
-                   resume_source=getattr(args, "resume_source", None))
+                   resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
+                   eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None
+                                                            and args.command == "run" else None),
+                   from_record=taken, resume_source=getattr(args, "resume_source", None))
 
 
 def run_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *, spawn=spawn_driver) -> int:
     request = request_from_args(args, layout)
     if request.keep_free < KEEP_FREE_GPUS:
         print(KEEP_FREE_WARNING, flush=True)
+    if request.from_record:
+        print("Parameters not given, taken from the recorded run.json: " + ", ".join(
+            f"{key}={getattr(request.params, key) if key != 'milestones' else list(request.params.milestones)}"
+            for key in request.from_record), flush=True)
     check = preflight(request, commands, host, locks)
     if args.plan:
         print(plan_text(request, check, commands))

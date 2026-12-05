@@ -390,3 +390,33 @@ def test_random_init_cells_whose_rows_all_lack_a_fingerprint_keep_their_mean_wit
     stats = _cell(state, "model_a.random_init")
     assert stats["unavailable"] is None and stats["mean"] == pytest.approx(0.65)
     assert stats["missing_provenance"] == ["init_fingerprint"] and ledger_report.format_cell(stats).endswith("†")
+
+
+# -- random-init fine-tune not run yet; scaling models in the summary ----------------------------------
+
+def test_a_random_init_control_without_fine_tune_rows_reads_not_run_yet(tmp_path):
+    from ledger_helpers import write_finetune
+
+    def build(outputs):
+        write_probe(outputs, ec_metrics("model_a", 0, 0.50))
+        write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.40), random_init=True, init_fingerprint="a" * 64)
+        write_finetune(outputs, ec_metrics("model_a", 0, 0.60, protocol="finetune"))
+    state = ledger_report.load_state(_ingest(tmp_path, build))
+    markdown, rows = ledger_report.task_report(state, "ec")
+    finetune_part = markdown.split("finetune / finetune")[1]
+    assert "model_a.random_init" in finetune_part.splitlines()[2] and "not run yet" in finetune_part
+    assert any(r["model_key"] == "model_a.random_init" and r["cell"] == "not run yet" for r in rows)
+    probe_part = markdown.split("frozen_probe /")[1].split("finetune /")[0]
+    assert "not run yet" not in probe_part
+
+
+def test_summary_models_gain_the_scaling_models_once_and_only_with_a_comparisons_file(tmp_path):
+    root = tmp_path / "results"
+    root.mkdir()
+    assert ledger_report.add_summary_models(root, ["m", "m.random_init"]) == []
+    assert not (root / "comparisons.yaml").exists()
+    (root / "comparisons.yaml").write_text("summary_models:\n  - a\n  - m\n")
+    assert ledger_report.add_summary_models(root, ["m", "m.random_init"]) == ["m.random_init"]
+    assert ledger_report.add_summary_models(root, ["m", "m.random_init"]) == []
+    import yaml
+    assert yaml.safe_load((root / "comparisons.yaml").read_text())["summary_models"] == ["a", "m", "m.random_init"]

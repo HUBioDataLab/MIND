@@ -859,3 +859,25 @@ def test_ds_run_models_runs_each_model_in_one_detached_command():
     both = subprocess.run(["make", "--no-print-directory", "ds-run", "MODEL=a", "MODELS=b"], cwd=REPO,
                           capture_output=True, text=True)
     assert both.returncode != 0 and "not both" in both.stdout + both.stderr
+
+
+def test_more_seeds_later_add_only_the_missing_seeds_of_probes_and_fine_tunes(world, capsys):
+    """--seeds selects the seeds of the probes and of the fine-tunes; embeddings do not depend on it."""
+    world.processed("ec")
+    for split in ("train", "valid", "test"):
+        _write_embedding(world, "ec", "model_a", split)
+    for head in ("linear_probe", "mlp_probe"):
+        d = registry.results_dir("ec", "model_a", head, 0, pooling="mean_atoms", root=world.outputs)
+        d.mkdir(parents=True)
+        (d / "metrics.json").write_text("{}")
+    _finished_finetune(world, "ec", 0)
+    base = ("--model", "model_a", "--tasks", "ec", "--gpus", "2", "--heads", "linear,mlp,finetune", "--plan")
+    assert world.main(*base, "--seeds", "0") == 0
+    out = capsys.readouterr().out
+    assert "1. Embed (0 jobs)" in out and "2. Probe (0 jobs" in out and "3. Fine-tune (0 jobs" in out
+    assert "WILL SKIP  probe ec linear: already complete" in out and "WILL SKIP  finetune ec: already complete" in out
+    assert world.main(*base, "--seeds", "0", "1", "2") == 0
+    out = capsys.readouterr().out
+    assert "1. Embed (0 jobs)" in out and "WILL SKIP  embed ec: already complete" in out
+    assert "WILL RUN  probe ec linear: seeds 1 2" in out and "WILL RUN  probe ec mlp: seeds 1 2" in out
+    assert "WILL RUN  finetune ec: seeds 1 2" in out

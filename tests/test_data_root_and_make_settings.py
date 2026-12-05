@@ -155,7 +155,8 @@ def test_scaling_targets():
                 "BENCH=/r/bench.json", "PLAN=1")
     assert "python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100" in run
     assert "--train-gpu 3 --eval-gpus 4,5" in run and '--milestones "25 50 75"' in run
-    assert '--eval-tasks "all"' in run and "--heads linear,mlp,finetune" in run
+    # parameters left out are not passed: a new run takes the defaults, an existing run its record
+    assert "--eval-tasks" not in run and "--heads" not in run and "--eval-snapshots" not in run
     assert '--run "custom_id"' in run and "--stages train,snapshot" in run and "--plan" in run
     assert '--expected "/r/expected.yaml"' in run and '--bench "/r/bench.json"' in run
     assert 'CUDA_VISIBLE_DEVICES=""' in run and "MIND_RESULTS_ROOT=" in run and "--log-dir logs/" in run
@@ -172,6 +173,12 @@ def test_scaling_targets():
     assert "--ri-finetune-tasks" not in resumed
     subset = _make("-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=100", "RI_FINETUNE_TASKS=all")
     assert '--ri-finetune-tasks "all"' in subset
+    selected = _make("-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=100", "EVAL_SNAPSHOTS=all",
+                     "HEADS=linear,mlp,finetune", "EVAL_SEEDS=0",
+                     "EVAL_RI_FINETUNE_TASKS=none")
+    assert '--eval-snapshots "all"' in selected and "--heads linear,mlp,finetune" in selected
+    assert '--eval-seeds "0"' in selected and "--eval-seeds" not in run
+    assert '--eval-ri-finetune-tasks "none"' in selected and "--eval-ri-finetune-tasks" not in run
     pilot_free = _make("-n", "scale-pilot", "SIZE=30m", "LRS=0.00025", "GPUS=1", "EPOCHS=10", "SEED=42", "KEEP_FREE=0")
     assert "--keep-free 0" in pilot_free
     status = _make("-n", "scale-status", "RUN=custom_id", "BENCH=/r/bench.json")
