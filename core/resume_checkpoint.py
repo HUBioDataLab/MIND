@@ -382,7 +382,7 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
     if found.seed != seed:
         source.soft["seed"] = (f"the checkpoint was trained with seed {found.seed}, the run uses {seed}: later epochs "
                                "follow the data order of the new seed, while the restored random state (when the "
-                               "checkpoint holds one) continues the old random stream for masking, dropout and "
+                               "checkpoint holds one) continues the checkpoint's own random stream for masking, dropout and "
                                "random edges")
     if found.max_epochs != epochs and source.completed_epochs is not None and not source.hard:
         before = _next_lr(found, source.global_step, found.max_epochs, batches_per_epoch)

@@ -275,7 +275,7 @@ is part of the parameter set; `run.json` records its sha256.
 | schedule family | hard | `lr_schedule_interval` differs, or the scheduler position differs from `global_step` |
 | peak LR | hard | the scheduler's saved peak LR differs from `LR` (the restored scheduler would keep its own) |
 | epoch boundary | hard | written inside an epoch, or `global_step` is not completed epochs x `epoch_num_batches` |
-| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order of the new seed; the restored random state, when the checkpoint holds one, continues the old stream for masking, dropout and random edges |
+| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order of the new seed; the restored random state, when the checkpoint holds one, continues the checkpoint's own stream for masking, dropout and random edges |
 | `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`; the first update after the resume still uses the LR stored in the checkpoint and the new schedule applies from the second update (the preflight prints both values) |
 | `config` | soft | other non-architecture config fields differ (data, masking, losses); the fields are listed |
 
