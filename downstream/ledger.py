@@ -275,15 +275,15 @@ def _check_identities(measurements: Iterable[dict], models: Iterable[dict]) -> N
     for row in measurements:
         identity = (row["model_kind"], row["model_sha256"], row.get("hf_revision"))
         previous = seen.setdefault(row["model_key"], (identity, row.get("source_metrics_path")))
-        if previous[0][0] != identity[0]:
-            raise LedgerError(
-                f"model {row['model_key']!r}: model kind {previous[0][0]!r} from {previous[1]} but {identity[0]!r} "
-                f"from {row.get('source_metrics_path')}; a pretrained model and a random-init control cannot share "
-                "one key (the name suffix '.random_init' is reserved for controls)")
         if previous[0][1:] != identity[1:]:
             raise LedgerError(
                 f"model {row['model_key']!r}: sha256/revision {previous[0][1:]} from {previous[1]} but "
                 f"{identity[1:]} from {row.get('source_metrics_path')}; one model name must name one checkpoint")
+        if previous[0][0] != identity[0]:
+            raise LedgerError(
+                f"model {row['model_key']!r}: model kind {previous[0][0]!r} from {previous[1]} but {identity[0]!r} "
+                f"from {row.get('source_metrics_path')}; a pretrained model and a random-init control cannot share "
+                "one key; give the pretrained snapshot another name")
     cards = {}
     for model in models:
         if cards.setdefault(model["model_key"], model["sha256"]) != model["sha256"]:

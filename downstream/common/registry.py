@@ -37,8 +37,6 @@ PRETRAIN_GROUPS = ("multidomain", "protein_only", "rna_only", "unimol_only", "co
 PROTOCOLS = ("linear_probe", "mlp_probe", "finetune", "sklearn_tuned")  # sklearn_tuned: downstream.baselines.ecfp_tuned
 RANDOM_INIT_SUFFIX = ".random_init"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-PRETRAINED_NAME_KINDS = ("snapshot name", "alias", "model reference")  # names of pretrained models, never controls
-_RANDOM_INIT_NAME = re.compile(r"\.random_init(_s\d+)?$")
 
 
 def outputs_root(root: Optional[Path] = None) -> Path:
@@ -50,9 +48,6 @@ def outputs_root(root: Optional[Path] = None) -> Path:
 def _check_name(kind: str, value: str) -> str:
     if not isinstance(value, str) or not _NAME.match(value):
         raise ValueError(f"invalid {kind} {value!r}: use letters, digits, '.', '_' or '-'")
-    if kind in PRETRAINED_NAME_KINDS and _RANDOM_INIT_NAME.search(value):
-        raise ValueError(f"invalid {kind} {value!r}: the suffix '.random_init' (and '.random_init_s<N>') is reserved "
-                         "for random-init controls and cannot name a pretrained model")
     return value
 
 

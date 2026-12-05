@@ -464,15 +464,6 @@ def test_a_pretrained_model_named_like_a_random_init_control_is_refused(tmp_path
         ledger.ingest(root, outputs_root=outputs, command="test")
 
 
-def test_snapshot_names_may_not_use_the_random_init_namespace():
-    from downstream.common import registry
-
-    for name in ("snap.random_init", "snap.random_init_s3"):
-        with pytest.raises(ValueError, match="random-init"):
-            registry._check_name("snapshot name", name)
-    assert registry._check_name("snapshot name", "snap_random_init_v2") == "snap_random_init_v2"
-
-
 def test_the_pretraining_seed_comes_from_the_saved_config_before_the_logged_command(tmp_path):
     folder = tmp_path / "snap"
     folder.mkdir()

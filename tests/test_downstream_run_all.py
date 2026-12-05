@@ -56,7 +56,7 @@ if kind == "embed" and a.task not in os.environ.get("FAKE_SILENT", "").split(","
         out = registry.embeddings_path(a.task, model_id, prefix + split, root=root)
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out, chains=np.array(["x"]))
-        out.with_suffix(".json").write_text(json.dumps(H.embedding_record(a.task, model_id, split, sha=sha)))
+        out.with_suffix(".json").write_text(json.dumps(H.embedding_record(a.task, model_id, split, sha=sha, random_init=a.random_init)))
 if kind == "probe":
     for seed in a.seeds:
         if a.task == "ec":
@@ -67,7 +67,7 @@ if kind == "probe":
         else:
             metrics, splits = H.molnet_cls_metrics(a.model_id, seed, 0.8), ("train", "valid", "test")
             metrics.update(task=a.task, protocol=f"{a.head}_probe")
-        H.write_probe(root, metrics, splits=splits, sha=sha)
+        H.write_probe(root, metrics, splits=splits, sha=sha, random_init=a.random_init)
 if kind == "finetune":
     model_id = a.model + (".random_init" if a.random_init else "")
     for seed in a.seeds:
@@ -767,6 +767,8 @@ def test_finetune_plan_skips_done_seeds_reports_missing_data_and_needs_gpus(worl
 
 def test_finetune_runs_after_the_probes_and_the_random_init_arm_has_its_own_model_id(world):
     world.processed("ec")
+    assert world.main("--model", "model_a", "--tasks", "ec", "--gpus", "1", "--heads", "mlp", "--seeds", "0") == 0
+    world.events.unlink()                                   # the report of a control needs the pretrained model
     assert world.main("--model", "model_a", "--random-init", "--tasks", "ec", "--gpus", "1", "--heads",
                       "mlp,finetune", "--seeds", "0") == 0
     events = _events(world)
@@ -881,3 +883,26 @@ def test_more_seeds_later_add_only_the_missing_seeds_of_probes_and_fine_tunes(wo
     assert "1. Embed (0 jobs)" in out and "WILL SKIP  embed ec: already complete" in out
     assert "WILL RUN  probe ec linear: seeds 1 2" in out and "WILL RUN  probe ec mlp: seeds 1 2" in out
     assert "WILL RUN  finetune ec: seeds 1 2" in out
+
+
+def test_a_pretrained_snapshot_and_a_control_cannot_share_one_model_id_in_the_ledger(world, monkeypatch):
+    ckpt = _tiny_ckpt(world.tmp / "best.ckpt")
+    name = "snap" + registry.RANDOM_INIT_SUFFIX
+    sha = run_all.resolve_model(str(ckpt), "snap", random_init=False, outputs_root=world.outputs,
+                                results_root=None).sha256
+
+    def rows(kind):
+        return [{"model_key": name, "model_kind": kind, "model_sha256": sha}]
+
+    monkeypatch.setattr(ledger, "ledger_dir", lambda root: world.tmp)
+    # the ledger holds the control of "snap" under this id: a pretrained snapshot of that name is refused
+    monkeypatch.setattr(ledger, "read_records", lambda root, table: rows("mind_random_init") if table == "measurements" else [])
+    with pytest.raises(run_all.PlanError, match="cannot share one model id"):
+        run_all.resolve_model(str(ckpt), name, random_init=False, outputs_root=world.outputs, results_root=world.results)
+    assert run_all.resolve_model(str(ckpt), "snap", random_init=True, outputs_root=world.outputs,
+                                 results_root=world.results).random_init
+    # and the reverse: the ledger holds a pretrained snapshot of that name, the control of "snap" is refused
+    monkeypatch.setattr(ledger, "read_records", lambda root, table: rows("mind") if table == "measurements" else [])
+    with pytest.raises(run_all.PlanError, match="cannot share one model id"):
+        run_all.resolve_model(str(ckpt), "snap", random_init=True, outputs_root=world.outputs,
+                              results_root=world.results)
