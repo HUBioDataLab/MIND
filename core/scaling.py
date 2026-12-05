@@ -1496,10 +1496,13 @@ def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, wo
             problems.append(f"milestone checkpoint {path} missing")
             continue
         try:
-            _, step = commands.checkpoint_progress(path)
+            saved_epoch, step = commands.checkpoint_progress(path)
         except Exception as exc:  # noqa: BLE001 - an unreadable checkpoint fails the stage
             problems.append(f"{path} unreadable: {type(exc).__name__}: {exc}")
             continue
+        if saved_epoch != epoch - 1:
+            problems.append(f"{path.name} records zero-based epoch {saved_epoch}, expected {epoch - 1} "
+                            f"(the checkpoint of {epoch} completed epochs)")
         planned = epoch * config.batches_per_epoch
         if step != planned:
             problems.append(f"{path.name} holds global_step {step}, planned {planned} ({epoch} epochs x "
@@ -1514,8 +1517,13 @@ def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, wo
             problems.append(f"non-finite values in the CSV log: {summary['nonfinite']}")
         if "NO_VAL" in summary["flags"]:
             problems.append("no validation loss in the CSV log")
-        warnings += [f"CSV log flag {flag}" for flag in summary["flags"] if flag in ("UNFINISHED", "VAL_SPIKE",
-                                                                                     "TRAIN_SPIKE")]
+        if "NO_FINAL_VAL" in summary["flags"]:
+            problems.append(f"the last validation row is at step {summary['last_val_step']}, before the last planned "
+                            f"step {summary['expected_steps'] - 1}: the final epoch has no validation of this attempt")
+        if "UNFINISHED" in summary["flags"]:
+            problems.append(f"the CSV log ends at step {summary['last_logged_step']}, fewer than the "
+                            f"{summary['expected_steps']} planned steps")
+        warnings += [f"CSV log flag {flag}" for flag in summary["flags"] if flag in ("VAL_SPIKE", "TRAIN_SPIKE")]
     return problems, warnings
 
 
@@ -1804,7 +1812,10 @@ class Driver:
             if not ckpt.is_file():
                 problems.append(f"{ckpt} missing")
                 break
-            _, step = self.commands.checkpoint_progress(ckpt)
+            saved_epoch, step = self.commands.checkpoint_progress(ckpt)
+            if saved_epoch != epoch - 1:
+                problems.append(f"{ckpt.name} records zero-based epoch {saved_epoch}, expected {epoch - 1}")
+                break
             if step != epoch * config.batches_per_epoch:
                 problems.append(f"{ckpt.name} holds global_step {step}, planned {epoch * config.batches_per_epoch}")
                 break
@@ -2228,6 +2239,13 @@ def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_T
 # Pilot selection
 # ---------------------------------------------------------------------------------------------------------------
 
+def pilot_grid_identity(record: dict) -> str:
+    """What the runs of one learning-rate grid must share: everything but the learning rate and the run name."""
+    params = {key: value for key, value in recorded_params(record).items() if key not in ("lr", "run")}
+    return sha256_json({"params": params, "resolved_sha256": record["config"]["resolved_sha256"],
+                        "batches_per_epoch": record["config"]["batches_per_epoch"]})
+
+
 def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> int:
     from core import scale_pilot_summary as pilot
 
@@ -2244,6 +2262,10 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
     if len({(r["params"]["epochs"], r["params"]["seed"]) for _, r in runs}) != 1:
         out("ERROR: the pilot runs differ in epochs or seed: " +
             ", ".join(f"{d.name} (epochs {r['params']['epochs']}, seed {r['params']['seed']})" for d, r in runs))
+        return 1
+    if len({pilot_grid_identity(r) for _, r in runs}) != 1:
+        out("ERROR: the pilot runs are not one grid (they differ in the resolved config, batches per epoch, "
+            "milestones or other parameters besides the learning rate): " + ", ".join(d.name for d, _ in runs))
         return 1
     unfinished = [d.name for d, _ in runs
                   if (RunFiles(d).marker("train") or {}).get("status") not in ("done", "failed")]

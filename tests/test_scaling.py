@@ -1522,3 +1522,69 @@ def test_the_code_change_flag_reaches_the_driver_command(env):
     request = env.request(epochs=1, allow_code_change=True)
     assert "--allow-code-change" in scaling.driver_argv(env.commands, request)
     assert "--allow-code-change" not in scaling.driver_argv(env.commands, env.request(epochs=1))
+
+
+# -- milestone and terminal validation of a finished training --------------------------------------------------
+
+
+def _finished_training(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    return request, request.files.train_dir
+
+
+def _training_problems(env, request):
+    check = env.preflight(request)
+    config = check.config
+    return scaling.training_problems(request.files.train_dir, params=request.params, config=config, worker_pid=None,
+                                     returncode=0, commands=env.commands)
+
+
+def test_a_milestone_checkpoint_of_another_epoch_is_a_problem(env):
+    request, train = _finished_training(env)
+    assert _training_problems(env, request)[0] == []
+    ckpt = train / scaling.checkpoint_name(2)
+    record = json.loads(ckpt.read_text())
+    ckpt.write_text(json.dumps({**record, "epoch": 0}))        # the right step, the wrong internal epoch
+    problems = _training_problems(env, request)[0]
+    assert any("zero-based epoch 0, expected 1" in p for p in problems)
+
+
+def test_a_last_train_row_with_only_an_older_validation_is_a_problem(env):
+    request, train = _finished_training(env)
+    metrics = next((train / "csv_logs").glob("version_*/metrics.csv"))
+    lines = metrics.read_text().splitlines()
+    assert lines[-1].split(",")[3]                              # the last row is the final validation
+    metrics.write_text("\n".join(lines[:-1]) + "\n")
+    problems = _training_problems(env, request)[0]
+    assert any("no validation of this attempt" in p for p in problems)
+
+
+def test_a_csv_that_stops_early_is_a_problem_and_not_only_a_warning(env):
+    request, train = _finished_training(env)
+    metrics = next((train / "csv_logs").glob("version_*/metrics.csv"))
+    lines = metrics.read_text().splitlines()
+    metrics.write_text("\n".join(lines[:4]) + "\n")
+    problems, warnings = _training_problems(env, request)
+    assert any("planned steps" in p for p in problems) and not any("UNFINISHED" in w for w in warnings)
+
+
+def test_the_snapshot_stage_checks_the_checkpoint_epoch(env):
+    request, train = _finished_training(env)
+    ckpt = train / scaling.checkpoint_name(2)
+    ckpt.write_text(json.dumps({**json.loads(ckpt.read_text()), "epoch": 5}))
+    request = env.request(epochs=2, stages="snapshot")
+    code, _ = env.drive(request)
+    assert code == 1 and "zero-based epoch 5" in request.files.marker("snapshot")["reason"]
+
+
+def test_pilot_pick_refuses_runs_that_are_not_one_grid(env):
+    _pilot_run(env, 0.00025, 0.5)
+    _pilot_run(env, 0.0005, 0.4)
+    other = env.layout.run_dir("pilot6m_s42_lr0.0005", pilot=True) / "run.json"
+    record = json.loads(other.read_text())
+    record["config"]["resolved_sha256"] = "9" * 64               # another resolved config
+    other.write_text(json.dumps(record))
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    assert "not one grid" in messages[-1]

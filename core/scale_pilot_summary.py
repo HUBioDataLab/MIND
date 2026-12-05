@@ -15,6 +15,8 @@ p50/p90 (raw norm before clipping), the fraction of clipped steps and the learni
   (``VAL_SPIKE``), or a logged train loss above ``--train-spike-factor`` times the median of the preceding
   ``SPIKE_WINDOW`` logged train losses (at least ``SPIKE_MIN_HISTORY``) (``TRAIN_SPIKE``).
 * ``NO_VAL``      no validation loss was logged.
+* ``NO_FINAL_VAL``  the last validation row is older than the last planned step (the final epoch was not
+  validated, or the run stopped between a train row and its validation); it counts as ``UNFINISHED``.
 
 Rows are sorted unflagged runs first, then by final validation loss rounded to six decimals, then by the
 lower learning rate, so equal losses resolve to the lower learning rate; the run directory is the last key.
@@ -39,7 +41,7 @@ VAL_COLUMNS = ("val_total_loss", "val_total_loss_epoch")
 TRAIN_COLUMNS = ("train_total_loss_step", "train_total_loss")
 GRAD_NORM_COLUMN = "grad_norm_before_clip"
 CLIPPED_COLUMNS = ("grad_clipped_step", "grad_clipped")
-STATUS_OF_FLAG = {"UNFINISHED": "UNFINISHED", "NONFINITE": "DIVERGED", "VAL_SPIKE": "SPIKE",
+STATUS_OF_FLAG = {"UNFINISHED": "UNFINISHED", "NO_FINAL_VAL": "UNFINISHED", "NONFINITE": "DIVERGED", "VAL_SPIKE": "SPIKE",
                   "TRAIN_SPIKE": "SPIKE", "NO_VAL": "NO_VAL", "LENGTH_UNKNOWN": "LENGTH_UNKNOWN"}
 BLOCKING_STATUSES = ("UNFINISHED", "DIVERGED", "SPIKE", "NO_VAL")
 
@@ -186,6 +188,8 @@ def summarize_run(run_dir: Path, *, expected: Optional[int] = None, batches_per_
         flags.append("TRAIN_SPIKE")
     if not val_values:
         flags.append("NO_VAL")
+    elif total is not None and max(step for step, _ in val) < total - 1:
+        flags.append("NO_FINAL_VAL")
     statuses = list(dict.fromkeys(STATUS_OF_FLAG[flag] for flag in flags))
     return {
         "run": str(run_dir),
@@ -194,6 +198,7 @@ def summarize_run(run_dir: Path, *, expected: Optional[int] = None, batches_per_
         "last_logged_step": last_step,
         "expected_steps": total,
         "val_count": len(val_values),
+        "last_val_step": max(step for step, _ in val) if val else None,
         "final_val_loss": val_values[-1] if val_values else None,
         "min_val_loss": min(finite_val) if finite_val else None,
         "val_spikes": _val_spikes(val_values, val_spike_factor),

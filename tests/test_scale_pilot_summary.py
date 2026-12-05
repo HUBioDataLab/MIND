@@ -179,3 +179,13 @@ def test_cli_prints_one_row_per_run(tmp_path, capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 3 and lines[1].split()[1] == "b" and lines[2].split()[1] == "a"
     assert "ok" in lines[1].split()
+
+
+def test_a_validation_older_than_the_last_planned_step_is_unfinished(tmp_path):
+    run = _make_run(tmp_path, "stale", steps=20, val=(1.0,), final_step=9, argv=False)   # validated at step 9 of 20
+    summary = pilot.summarize_run(run, expected=20)
+    assert "NO_FINAL_VAL" in summary["flags"] and summary["status"] == "UNFINISHED" and summary["flagged"]
+    assert summary["last_val_step"] == 9
+    done = pilot.summarize_run(_make_run(tmp_path, "full", steps=20, val=(1.0,), final_step=19, argv=False),
+                               expected=20)
+    assert "NO_FINAL_VAL" not in done["flags"] and not done["flagged"]
