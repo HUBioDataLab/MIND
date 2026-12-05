@@ -1648,7 +1648,7 @@ def test_a_held_run_lock_refuses_a_second_driver_and_the_preflight(env):
     request = env.request(epochs=1, stages="train")
     check = env.preflight(request)
     scaling.create_run(request, check)
-    with open(request.files.lock_path, "a+") as holder:           # the driver of this run is alive
+    with open(request.files.lock_path, "a+") as holder:           # holder of the run lock
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         messages = []
         driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
