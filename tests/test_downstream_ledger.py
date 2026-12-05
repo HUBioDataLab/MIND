@@ -451,3 +451,35 @@ def test_bad_annotations_are_refused(tmp_path, selector, status, message):
     with pytest.raises(ledger.LedgerError, match=message):
         ledger.annotate(root, selector, status, "reason")
     assert ledger.read_records(root, "annotations") == []
+
+
+def test_a_pretrained_model_named_like_a_random_init_control_is_refused(tmp_path):
+    """One key must not hold a pretrained row and a random-init control row, even with the same template sha."""
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    card(outputs, "model_a.random_init", SHA_A)
+    write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.2))                      # pretrained, named like a control
+    write_probe(outputs, ec_metrics("model_a.random_init", 1, 0.8), random_init=True)    # the control of model_a
+    with pytest.raises(ledger.LedgerError, match="model kind"):
+        ledger.ingest(root, outputs_root=outputs, command="test")
+
+
+def test_snapshot_names_may_not_use_the_random_init_namespace():
+    from downstream.common import registry
+
+    for name in ("snap.random_init", "snap.random_init_s3"):
+        with pytest.raises(ValueError, match="random-init"):
+            registry._check_name("snapshot name", name)
+    assert registry._check_name("snapshot name", "snap_random_init_v2") == "snap_random_init_v2"
+
+
+def test_the_pretraining_seed_comes_from_the_saved_config_before_the_logged_command(tmp_path):
+    folder = tmp_path / "snap"
+    folder.mkdir()
+    logged = {"wandb_runs": {"r": {"args": ["--seed", "7"]}}}
+    assert ledger._train_seed(logged, folder / "card.json") == 7                  # no hparams.json: logged command
+    (folder / "hparams.json").write_text(json.dumps({"seed": 43}))
+    assert ledger._train_seed(logged, folder / "card.json") == 43                 # resolved config wins
+    assert ledger._train_seed({}, folder / "card.json") == 43                     # scaling snapshots log no command
+    (folder / "hparams.json").write_text(json.dumps({"lr": 1}))
+    assert ledger._train_seed({}, folder / "card.json") is None
