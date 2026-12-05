@@ -538,6 +538,28 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   writes nothing unless the metrics files are unchanged since ingestion, fmax and pair AUPR are reproduced exactly,
   the CONTROL model's recorded macro AUPR is reproduced by the same formula, and no macro AUPR row exists yet. New
   rows name their source in `recomputed_from` and stay in the "Setting" section of the file they come from.
+- Pretraining-overlap subsets (`downstream/ledger_subsets.py`, CPU, nothing is re-run): rescores the saved test
+  predictions of the rows the report shows on the test targets (RSR puzzles, RNAs of RNA-ligand pairs) that have no
+  pretraining chain at sequence identity >= `--level` in any pretraining split, according to an exhaustive
+  `downstream.common.sequence_leakage` screen of the targets against the models' pretraining plan:
+
+  ```bash
+  MIND_RESULTS_ROOT=<results root> CUDA_VISIBLE_DEVICES="" python -m downstream.ledger_subsets --task rsr \
+      --audit <screen.json> --level 0.8 --models <model> <model> <random-init control> \
+      --control <random-init control> --output-dir <new dir> [--n-boot 2000] [--rng-seed 0] [--dry-run]
+  ```
+
+  Queries `test|<puzzle>|...` (RSR) and `Robin|<rna>` / `Biosensor|<rna>` (RNA-ligand) name the targets
+  (`--query-prefix` overrides). Rows go to the eval split `test_nonoverlap_ge<100 x level>` with the same metrics as the
+  full test split; each names its predictions file as source and its parent `metrics.json`, audit sha256, rule and
+  kept/removed targets in `rescored_subset`, and sits in the parent's "Setting" section marked ◊ (footnote with the
+  subset), never in a full-set cell; `ledger_compare` gives these cells no interval. Nothing is written unless every
+  parent is unchanged since ingestion, its predictions reproduce the recorded full-test values, every test target is in
+  the screen, the subset is not empty and the parent has no rows of that eval split yet. The 95 % intervals (per seed in
+  the row context; seed means and model minus control in `<output dir>/summary.md|json`) resample candidate structures
+  within each kept puzzle (RSR), or test pairs and, as the cluster interval, whole RNAs (RNA-ligand). The heads were
+  trained and selected on the full train and validation splits; only the test targets are restricted. The models'
+  pretraining plan decides which screen applies.
 
 ## One command for the data (`make ds-prepare`)
 

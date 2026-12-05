@@ -267,6 +267,9 @@ def _aligned(path: Path, eval_split: str, order: Optional[np.ndarray]):
 
 
 def _ci_reason(row: dict, spec: dict) -> Optional[str]:
+    if row.get("rescored_subset"):
+        return ("subset of the test targets rescored from stored predictions (downstream.ledger_subsets); "
+                "predictions.npz holds the full split, the subset intervals are in the row context")
     if spec.get("split_replicates"):
         return "the test molecules differ between seeds (one split per seed): no paired bootstrap over test samples"
     if spec.get("kind") == "pair_classification":

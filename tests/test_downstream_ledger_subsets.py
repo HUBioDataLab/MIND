@@ -1,0 +1,278 @@
+"""``downstream.ledger_subsets``: stored test predictions rescored on the targets without pretraining overlap.
+
+RSR runs are synthetic probe trees (``ledger_helpers``) whose metrics are computed by the task's own function, so the
+reproduction check passes; the RNA-ligand case uses the real probe on the synthetic release of the rnalig tests.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from downstream import ledger, ledger_compare, ledger_report, ledger_subsets as LS
+from downstream.common import metrics as M
+from ledger_helpers import SHA_A, SHA_B, card, write_probe
+from test_downstream_rnalig import pair_results, processed, tree  # noqa: F401  (fixtures of the RNA-ligand case)
+
+PUZZLES = ("p18", "p19", "p20", "p21")
+DECOYS = 40
+
+
+def _levels(**hits):
+    return {key: hits.get(key, []) for key in ("1.00", "0.90", "0.80", "0.70")}
+
+
+def _audit(path, *, mode="exhaustive", drop=(), all_hit=False):
+    rows = [{"query": "test|p18|v0|full", "splits_by_level": _levels(**{"1.00": ["train"], "0.90": ["train"],
+                                                                         "0.80": ["train"], "0.70": ["train"]})},
+            {"query": "test|p19|v0|full", "splits_by_level": _levels(**{"0.80": ["test"], "0.70": ["test"]})},
+            {"query": "test|p20|v0|full", "splits_by_level": _levels(**{"0.70": ["train"]})},
+            {"query": "test|p21|v0|full", "splits_by_level": _levels()},
+            {"query": "val|p21|v0|full", "splits_by_level": _levels(**{"1.00": ["train"]})}]
+    if all_hit:
+        for row in rows:
+            row["splits_by_level"]["0.80"] = ["train"]
+    rows = [row for row in rows if row["query"].split("|")[1] not in drop or not row["query"].startswith("test|")]
+    path.write_text(json.dumps({"mode": mode, "min_coverage": 0.9, "rows": rows}))
+    return path
+
+
+def _rsr_run(outputs, model, seed, sha, quality):
+    rng = np.random.default_rng(100 * seed + int(quality * 10))
+    chains = [f"{p}/{i:06d}" for p in PUZZLES for i in range(DECOYS)]
+    groups = np.array([c.split("/")[0] for c in chains])
+    # one test set: the same targets in every run (rounded, so some are tied)
+    labels = np.random.default_rng(7).uniform(2, 20, len(chains)).round(1).astype(np.float32)
+    scores = (labels + rng.normal(0, 1 / quality, len(chains))).astype(np.float32)
+    test = M.evaluate_ranking_regression(labels, scores, groups)
+    metrics = {"task": "rsr", "kind": "ranking_regression", "model_id": model, "protocol": "mlp_probe",
+               "pooling": "mean_atoms", "seed": seed, "best_epoch": 3, "split_tag": None, "representation": None,
+               "val": test, "test": test,
+               "target_standardization": {"mean": [10.0], "std": [5.0], "primary_metric": "spearman_rho"}}
+    predictions = {"test_chains": np.array(chains), "test_scores": scores, "test_labels": labels.reshape(-1, 1),
+                   "valid_scores": scores}
+    return write_probe(outputs, metrics, sha=sha, predictions=predictions)
+
+
+@pytest.fixture()
+def rsr(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    card(outputs, "model_b", SHA_B)
+    dirs = {(m, s): _rsr_run(outputs, m, s, sha, q) for m, sha, q in (("model_a", SHA_A, 0.5), ("model_b", SHA_B, 0.2))
+            for s in (0, 1, 2)}
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    return root, dirs, _audit(tmp_path / "audit.json")
+
+
+def _run(root, audit, out, *extra, level="0.8"):
+    return LS.main(["--results-root", str(root), "--task", "rsr", "--audit", str(audit), "--level", level,
+                    "--models", "model_a", "model_b", "--control", "model_b", "--n-boot", "200",
+                    "--output-dir", str(out), *extra])
+
+
+def _subset_rows(root, name="test_nonoverlap_ge80"):
+    return [r for r in ledger.read_records(root, "measurements") if r["eval_split"] == name]
+
+
+def _fingerprint_sets(rows):
+    """Data fingerprint inputs keyed by source file, computed from every row as a reader without the parent rule does."""
+    found = {}
+    for row in rows:
+        found.setdefault((row["source_metrics_path"], row["source_metrics_sha256"]), set()).add(
+            (row["eval_split"], row["eval_processed_sha256"]))
+    return found
+
+
+def test_subset_rows_are_the_task_metric_on_the_kept_puzzles(rsr, tmp_path):
+    root, dirs, audit = rsr
+    before = _fingerprint_sets(ledger.read_records(root, "measurements"))
+    assert _run(root, audit, tmp_path / "out") == 0
+    rows = _subset_rows(root)
+    assert len(rows) == 2 * 3 * 7 and ledger.verify(root)
+    after = _fingerprint_sets(ledger.read_records(root, "measurements"))
+    assert {key: after[key] for key in before} == before           # no ingested file gains an eval split
+    for row in rows:
+        parent = row["rescored_subset"]
+        assert row["source_metrics_path"] == str((dirs[row["model_key"], row["run_seed"]] / "predictions.npz").resolve())
+        assert row["source_metrics_sha256"] == ledger.sha256_path(Path(row["source_metrics_path"]))
+        assert parent["parent_metrics_path"] == str((dirs[row["model_key"], row["run_seed"]] / "metrics.json").resolve())
+        assert (parent["parent_metrics_path"], parent["parent_metrics_sha256"]) in before
+        with np.load(dirs[row["model_key"], row["run_seed"]] / "predictions.npz") as data:
+            groups = np.array([c.split("/")[0] for c in data["test_chains"]])
+            keep = np.isin(groups, ["p20", "p21"])
+            expected = M.evaluate_ranking_regression(data["test_labels"].reshape(-1)[keep], data["test_scores"][keep],
+                                                     groups[keep])[row["subset"]][row["metric"]]
+        assert row["value"] == pytest.approx(expected, abs=1e-12) and row["n_samples"] == 2 * DECOYS
+        definition = row["rescored_subset"]
+        assert definition["kept_targets"] == ["p20", "p21"] and definition["removed_targets"] == ["p18", "p19"]
+        assert definition["audit_sha256"] == ledger.sha256_path(audit) and definition["equals_full_set"] is False
+        assert row["is_primary"] is False and "predictions_sha256=" in row["recomputed_from"]
+        if row["metric"] in ("spearman_rho", "pearson_r"):
+            ci = row["context"]["bootstrap"]["decoys"]
+            assert ci["ci95_low"] <= ci["ci95_high"] and ci["n_boot"] == 200 and ci["n_failed"] == 0
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    cell = next(c for c in summary["splits"]["None"]["cells"]
+                if (c["model"], c["block"], c["metric"]) == ("model_a", "mean_per_puzzle", "spearman_rho"))
+    assert cell["minus_control"]["same_settings"] and cell["minus_control"]["common_seeds"] == [0, 1, 2]
+    assert ledger.read_records(root, "ingests")[-1]["rows_added"] == len(rows)
+
+
+def test_level_090_removes_only_the_exact_puzzle(rsr, tmp_path):
+    root, _, audit = rsr
+    assert _run(root, audit, tmp_path / "out", level="0.9") == 0
+    rows = _subset_rows(root, "test_nonoverlap_ge90")
+    assert rows and {tuple(r["rescored_subset"]["kept_targets"]) for r in rows} == {("p19", "p20", "p21")}
+
+
+def test_report_keeps_full_set_cells_and_sections_and_shows_subset_rows_beside_them(rsr, tmp_path):
+    root, _, audit = rsr
+    before_state = ledger_report.load_state(root)
+    before, _ = ledger_report.task_report(before_state, "rsr")
+    before_compare = ledger_compare.compare(before_state, "model_b", "model_a", n_boot=50)
+    assert _run(root, audit, tmp_path / "out") == 0
+    state = ledger_report.load_state(root)
+    after, _ = ledger_report.task_report(state, "rsr")
+    body = lambda text: [line for line in text.splitlines() if not line.startswith("Generated:")]  # noqa: E731
+    assert set(body(before)) <= set(body(after))          # every full-set line and footnote is unchanged
+    assert after.count("### Setting") == before.count("### Setting") == 1
+    lines = body(after)
+    first_subset = next(i for i, line in enumerate(lines) if line.startswith("| test_nonoverlap_ge80 |"))
+    assert all(not line.startswith("| test |") for line in lines[first_subset:])
+    assert first_subset < next(i for i, line in enumerate(lines) if line.startswith("| val |"))
+    assert "◊" in lines[first_subset] and any(line.startswith("◊ test_nonoverlap_ge80: ") for line in lines)
+    primary = ledger.task_spec(state["catalog"], "rsr")["primary"]
+    for model in ("model_a", "model_b"):  # the summary cell still reads the full test set only
+        assert (ledger_report.lookup(state, "rsr", model, "mlp_probe", primary)
+                == ledger_report.lookup(before_state, "rsr", model, "mlp_probe", primary))
+    after_compare = ledger_compare.compare(state, "model_b", "model_a", n_boot=50)
+    full = lambda result: [p for p in result["pairs"] if p["eval_split"] != "test_nonoverlap_ge80"]  # noqa: E731
+    assert full(after_compare) == full(before_compare)
+    subset = [p for p in after_compare["pairs"] if p["eval_split"] == "test_nonoverlap_ge80"]
+    assert subset and all("rescored" in p["ci_reason"] for p in subset)
+
+
+def test_dry_run_appends_nothing_and_a_second_run_is_refused(rsr, tmp_path):
+    root, _, audit = rsr
+    before = ledger.verify(root)
+    assert _run(root, audit, tmp_path / "dry", "--dry-run") == 0
+    assert ledger.verify(root) == before and (tmp_path / "dry" / "summary.md").is_file()
+    with pytest.raises(SystemExit):                    # an existing output directory is never reused
+        _run(root, audit, tmp_path / "dry")
+    assert _run(root, audit, tmp_path / "out") == 0
+    after = ledger.verify(root)
+    with pytest.raises(LS.SubsetError, match="already have test_nonoverlap_ge80 rows"):
+        _run(root, audit, tmp_path / "again")
+    assert ledger.verify(root) == after
+
+
+@pytest.mark.parametrize("change, message", [
+    ("heuristic", "only an exhaustive screen"),
+    ("level", "has no level 0.85"),
+    ("uncovered", r"test targets \['p21'\] have no query"),
+    ("all_hit", "every test target overlaps"),
+    ("metrics_edited", "changed since it was ingested"),
+    ("predictions_edited", "the ledger has"),
+])
+def test_refusals_write_nothing(rsr, tmp_path, change, message):
+    root, dirs, audit = rsr
+    level = "0.8"
+    if change == "heuristic":
+        audit = _audit(tmp_path / "h.json", mode="heuristic")
+    elif change == "level":
+        level = "0.85"
+    elif change == "uncovered":
+        audit = _audit(tmp_path / "u.json", drop=("p21",))
+    elif change == "all_hit":
+        audit = _audit(tmp_path / "a.json", all_hit=True)
+    elif change == "metrics_edited":
+        path = dirs["model_a", 1] / "metrics.json"
+        path.write_text(path.read_text() + "\n")
+    else:
+        path = dirs["model_a", 1] / "predictions.npz"
+        with np.load(path) as data:
+            arrays = dict(data)
+        arrays["test_scores"] = arrays["test_scores"][::-1].copy()
+        np.savez_compressed(path, **arrays)
+    before = ledger.verify(root)
+    with pytest.raises(LS.SubsetError, match=message):
+        _run(root, audit, tmp_path / "out", level=level)
+    assert ledger.verify(root) == before
+
+
+def test_report_refuses_a_rescored_row_whose_parent_is_not_in_the_ledger(rsr, tmp_path):
+    root, _, audit = rsr
+    assert _run(root, audit, tmp_path / "out") == 0
+    row = dict(_subset_rows(root)[0], row_id="orphan")
+    row["rescored_subset"] = {**row["rescored_subset"], "parent_metrics_sha256": "0" * 64}
+    ledger.append_records(root, "measurements", [row])
+    with pytest.raises(ValueError, match="has no measurement row"):
+        ledger_report.load_state(root)
+
+
+def test_resampled_values_equal_the_metric_functions_on_the_resampled_samples():
+    rng = np.random.default_rng(3)
+    groups = np.repeat(np.array(["g1", "g2"]), 30)
+    targets = rng.integers(0, 8, 60).astype(np.float64)          # ties in the targets
+    scores = np.round(targets + rng.normal(0, 2, 60), 1)
+    plan = LS.draw_resamples("ranking_regression", "decoys", groups, 5, 0)
+    values = LS.ranking_resample_values(targets, scores, groups, plan)
+    for r in range(5):
+        idx = np.concatenate([plan[g][r] for g in sorted(plan)])
+        assert set(groups[plan["g1"][r]]) == {"g1"}             # stratified within the puzzle
+        reference = M.evaluate_ranking_regression(targets[idx], scores[idx], groups[idx])
+        for (block, metric), series in values.items():
+            assert series[r] == pytest.approx(reference[block][metric], abs=1e-12)
+    labels = (rng.random(50) < 0.3).astype(np.float32)
+    pair_scores = np.round(rng.normal(size=50), 1)               # tied scores
+    rnas = np.array([f"r{i % 7}" for i in range(50)])
+    for design in ("pairs", "targets"):
+        counts = LS.draw_resamples("pair_classification", design, rnas, 6, 1)
+        values = LS.pair_resample_values(labels, pair_scores, counts)
+        for r in range(6):
+            idx = np.repeat(np.arange(50), counts[:, r].astype(int))
+            if design == "targets":                              # whole RNAs: every pair of a drawn RNA, equally often
+                for name in set(rnas):
+                    assert len(set(counts[rnas == name, r])) == 1
+            try:
+                reference = M.evaluate_pair_classification(labels[idx], pair_scores[idx])
+            except ValueError:
+                assert np.isnan(values["all", "roc_auc"][r])
+                continue
+            for metric in ("roc_auc", "prc_auc"):
+                assert values["all", metric][r] == pytest.approx(reference[metric], abs=1e-12)
+
+
+def test_pair_results_are_rescored_per_split_tag(pair_results, tmp_path):
+    root, outputs = pair_results
+    rows = [{"query": f"Robin|RNA_{c}", "splits_by_level": _levels(**hits)} for c, hits in
+            (("A", {"0.90": ["train"], "0.80": ["train"]}), ("B", {"0.80": ["val"]}), ("C", {}), ("D", {}),
+             ("E", {}), ("F", {}))]
+    audit = tmp_path / "audit.json"
+    audit.write_text(json.dumps({"summary": {"mode": "exhaustive", "min_coverage": 0.9}, "rows": rows}))
+    sections = len(ledger_report.sections(ledger_report.load_state(root), "rnalig_robin"))
+    assert LS.main(["--results-root", str(root), "--task", "rnalig_robin", "--audit", str(audit), "--level", "0.9",
+                    "--models", "snap", "--n-boot", "50", "--output-dir", str(tmp_path / "out")]) == 0
+    added = _subset_rows(root, "test_nonoverlap_ge90")
+    assert {r["split_tag"] for r in added} == {"random", "rna", "mol", "both"}
+    assert {(r["subset"], r["metric"]) for r in added} == {("all", "roc_auc"), ("all", "prc_auc")}
+    for row in added:
+        source = (outputs / "downstream/rnalig_robin/snap" / f"mlp_probe.{row['split_tag']}.mean_atoms"
+                  / f"seed{row['run_seed']}")
+        with np.load(source / "predictions.npz") as data:
+            rnas = np.array([c.rpartition("|")[0] for c in data["test_chains"]])
+            keep = rnas != "RNA_A"
+            assert sorted(row["rescored_subset"]["kept_targets"]) == sorted(set(rnas[keep]))
+            try:
+                expected = M.evaluate_pair_classification(data["test_labels"].reshape(-1)[keep],
+                                                          data["test_logits"][keep])[row["metric"]]
+            except ValueError as exc:
+                assert row["value"] is None and row["undefined_reason"] == str(exc)
+                continue
+        assert row["value"] == pytest.approx(expected, abs=1e-12)
+        assert set(row["context"]["bootstrap"]) == {"pairs", "targets"}
+        assert row["rescored_subset"]["equals_full_set"] == bool(keep.all())
+    assert len(ledger_report.sections(ledger_report.load_state(root), "rnalig_robin")) == sections

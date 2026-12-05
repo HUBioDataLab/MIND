@@ -119,14 +119,22 @@ def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -
             # no recorded fingerprint: the initial weights are unknown, never assumed to match another row's
             row["missing_provenance"] = sorted(set(row["missing_provenance"]) | {"init_fingerprint"})
     # Keyed by the source file and its content hash, not by the ingest: a row recomputed later from the same
-    # file (``ledger recompute-macro-aupr``) keeps the setting of that file's other rows.
+    # file (``ledger recompute-macro-aupr``) keeps the setting of that file's other rows. A subset rescoring
+    # (``downstream.ledger_subsets``) names its predictions file as source and takes the fingerprint of its parent
+    # metrics file without adding to it, so its rows sit in the parent's section and leave that section unchanged.
     fingerprints = defaultdict(set)
     for row in rows:
-        fingerprints[row["source_metrics_path"], row["source_metrics_sha256"]].add(
-            (row["eval_split"], row["eval_processed_sha256"]))
+        if not row.get("rescored_subset"):
+            fingerprints[row["source_metrics_path"], row["source_metrics_sha256"]].add(
+                (row["eval_split"], row["eval_processed_sha256"]))
     for row in rows:
-        row["data_fingerprint"] = ledger.sha256_json(
-            sorted(fingerprints[row["source_metrics_path"], row["source_metrics_sha256"]], key=str))
+        subset = row.get("rescored_subset")
+        source = ((subset["parent_metrics_path"], subset["parent_metrics_sha256"]) if subset
+                  else (row["source_metrics_path"], row["source_metrics_sha256"]))
+        if subset and source not in fingerprints:
+            raise ValueError(f"rescored row {row['row_id']}: its parent {source[0]} (sha256 {source[1]}) has no "
+                             "measurement row in the ledger")
+        row["data_fingerprint"] = ledger.sha256_json(sorted(fingerprints[source], key=str))
     _group_split_replicates(rows, catalog)
     header = {"generated_utc": ledger.now_utc(), "n_rows": len(rows), "measurements_sha256": summary["measurements_sha256"],
               "catalog_sha256": catalog["sha256"], "code_git": ledger._code_git(),
@@ -374,6 +382,10 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                         footnotes.append(f"† {model} {'/'.join(cell)}: not averaged: {stats['unavailable']}")
                     if stats["caveats"]:
                         footnotes.append(f"‡ {model} {'/'.join(cell)}: {'; '.join(stats['caveats'])}")
+                    rescored = sorted({r["rescored_subset"]["description"] for r in cell_rows if r.get("rescored_subset")})
+                    if rescored:
+                        text += " ◊"
+                        footnotes += [f"◊ {description}" for description in rescored]
                 texts.append(text)
                 out_rows.append({"task": task, "section": index, **{f: section[f] for f in _SECTION_FIELDS[1:]},
                                  "data_fingerprint": section["data_fingerprint"], "model_key": model,
