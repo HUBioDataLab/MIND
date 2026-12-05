@@ -31,7 +31,7 @@ are recorded under the split name `all`. The config must have `multi_domain.enab
 | Finding code | Meaning |
 |---|---|
 | `unresolved_prefix` | a prefix resolves to no chunk directory |
-| `incomplete_build` | an unfinished `.partial` directory, a chunk without data file, a builder manifest that is not `complete`, or a failed builder completeness check |
+| `incomplete_build` | an unfinished staging directory (`<chunk>.partial` or `<chunk>.partial-<random>`), a chunk without data file, a builder manifest that is not `complete`, or a failed builder completeness check |
 | `chunk_gap` | chunk numbers of a prefix are not contiguous from 0 |
 | `metadata_mismatch`, `metadata_unreadable`, `metadata_incomplete` | sidecar counts, atom or edge totals, indices or planned counts are inconsistent or missing |
 | `schema_invalid`, `schema_mismatch` | an invalid edge-free schema, or mixed layouts or dataset types inside a split |
@@ -82,6 +82,15 @@ or lies inside the data root).
 
 ## Limits
 
+- The inventory is trusted: `--write-expected` records what is on the machine that writes it, so an expected
+  file proves equality with that machine, not correctness. A file that was never produced from a trusted
+  build proves nothing. Payload equality needs a trusted payload hash and `--hash`; `--check-payload` compares
+  only graph counts, and the top-level payload level `unchecked` can still hide builder-side hash reads.
+- Completeness is relative to the builder record (manifest or plan) and the expected file. Without either,
+  a missing trailing chunk is found only when the chunk numbers have a gap. Treat the tool as a production
+  gate only with an expected file and a builder record for every selected prefix.
+- Training discovery and this tool drop staging directories with one rule (`data_loading/chunk_names.py`);
+  training prints a warning, this tool reports `incomplete_build`.
 - Metadata-only runs trust the sidecars; a truncated chunk file is found only with `--check-payload`
   (graph count) or `--hash` (against a recorded hash). Hashes compare only for chunk files built
   bit-identically; counts, atoms and edges do not depend on that.

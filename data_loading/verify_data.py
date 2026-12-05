@@ -35,6 +35,7 @@ from typing import Iterable, Optional
 
 import yaml
 
+from data_loading.chunk_names import is_staging_chunk_dir
 from data_loading.data_root import data_root
 
 FORMAT_VERSION = 1
@@ -272,8 +273,8 @@ def _chunk_number(path: Path) -> Optional[int]:
 def _siblings(chunk_dir: str) -> tuple[list, list]:
     base = Path(chunk_dir)
     found = sorted(base.parent.glob(f"{base.name}_chunk_*")) if base.parent.is_dir() else []
-    return ([p for p in found if not p.name.endswith(".partial")],
-            [p for p in found if p.name.endswith(".partial")])
+    return ([p for p in found if not is_staging_chunk_dir(p)],
+            [p for p in found if is_staging_chunk_dir(p)])
 
 
 def resolve_targets(config_dict: dict, findings: Findings) -> list[Target]:

@@ -240,6 +240,26 @@ def test_unfinished_build_directory(data):
     assert any(f.code == "incomplete_build" and "chunk_003.partial" in f.message for f in findings)
 
 
+def test_a_staging_directory_with_a_random_suffix_is_unfinished_and_not_a_chunk(data):
+    shutil.copytree(data / "prot_train_chunk_000", data / "prot_train_chunk_000.partial-k3x9")
+    actual, findings = collect(config_for(data))
+    assert any(f.code == "incomplete_build" and "chunk_000.partial-k3x9" in f.message for f in findings)
+    assert not any(f.code in ("duplicate_ids", "chunk_gap", "split_overlap") for f in findings)
+    chunks = sorted(p.name for p in vd.resolve_targets(config_for(data), vd.Findings())[0].selected)
+    assert all("partial" not in name for name in chunks)
+
+
+def test_training_discovery_drops_both_staging_forms(data, capsys):
+    from core.train_pretrain import _discover_chunk_files
+
+    shutil.copytree(data / "prot_train_chunk_000", data / "prot_train_chunk_000.partial-k3x9")
+    shutil.copytree(data / "prot_train_chunk_000", data / "prot_train_chunk_001.partial")
+    files = _discover_chunk_files("pdb", str(data / "prot_train"), None)
+    assert len(files) == len(SPLIT_COUNTS["train"])
+    assert all("partial" not in path for path in files)
+    assert "unfinished chunk director" in capsys.readouterr().out
+
+
 def test_plan_disagreeing_with_chunk_metadata(data):
     lines = (data / "prot_plan.csv").read_text().splitlines()
     (data / "prot_plan.csv").write_text("\n".join(lines + ["EXTRA,train,2,99"]) + "\n")
