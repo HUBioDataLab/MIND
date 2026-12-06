@@ -61,6 +61,8 @@ from downstream.common import metrics as M
 from downstream.common.sequence_leakage import SPLITS, level_key
 
 REPRODUCE_TOLERANCE = 1e-6
+# rescored_subset fields that only describe the rule (the rule text changed when the corpus record was added)
+DESCRIPTIVE_FIELDS = ("rule", "description", "audit_corpus")
 DEFAULT_N_BOOT = 2000
 # task -> (kind, default query prefix of its targets in the audit)
 TASKS = {"rsr": ("ranking_regression", "test|"), "rnalig_robin": ("pair_classification", "Robin|"),
@@ -652,7 +654,8 @@ def plan_append(existing: list, rows: list, name: str) -> tuple[list, list]:
         else:
             for key, row in wanted.items():
                 (have,) = found[key]
-                if (have["rescored_subset"] != row["rescored_subset"]
+                if ({k: v for k, v in have["rescored_subset"].items() if k not in DESCRIPTIVE_FIELDS}
+                        != {k: v for k, v in row["rescored_subset"].items() if k not in DESCRIPTIVE_FIELDS}
                         or have["source_metrics_sha256"] != row["source_metrics_sha256"]
                         or have["model_key"] != row["model_key"] or have["run_seed"] != row["run_seed"]
                         or not _same_number(row["value"], have["value"])):

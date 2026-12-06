@@ -477,6 +477,9 @@ def test_plan_append_skips_complete_parents_and_rejects_the_others(rsr, tmp_path
     assert LS.plan_append([], rows, "test_nonoverlap_ge80") == (rows, [])
     new, skipped = LS.plan_append(stored, rows, "test_nonoverlap_ge80")      # everything stored: a pure repeat
     assert new == [] and len(skipped) == 6
+    older = [dict(r, rescored_subset={k: v for k, v in r["rescored_subset"].items() if k != "audit_corpus"}
+                  | {"rule": "an older wording"}) for r in stored]            # rows written before the corpus record
+    assert LS.plan_append(older, rows, "test_nonoverlap_ge80") == ([], skipped)
     victim = stored[0]
     if damage == "incomplete":
         stored.remove(victim)
