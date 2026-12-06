@@ -35,7 +35,7 @@ from downstream.common.graph_builder import edge_free_schema
 from downstream.common.missing_atoms import parse_policy
 from downstream.tasks.ec import dataset as ec_dataset
 from downstream.tasks.ec.dataset import QC_COLUMNS, ChainResult, process_entry
-from downstream.tasks.thermostability.structures import model_name, read_manifest
+from downstream.tasks.thermostability.structures import model_name, read_manifest, verify_present
 
 TASK_YAML = Path(__file__).with_name("task.yaml")
 TASK = "thermostability"
@@ -272,6 +272,7 @@ def build_processed(config: dict, *, splits: Sequence[str], workers: int) -> int
         if target.exists():
             raise FileExistsError(f"refusing to overwrite {target}")
         rows = tables[split]
+        verify_present(sorted({row["accession"] for row in rows}), paths["afdb"], int(config["sources"]["afdb"]["version"]))
         results: Dict[str, ChainResult] = {}
         by_file: Dict[str, List[Tuple[str, Optional[str]]]] = {}
         for row in rows:

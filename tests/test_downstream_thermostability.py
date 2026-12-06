@@ -4,6 +4,7 @@ Synthetic inputs only (no network, no real archive): the FLIP files are tiny zip
 written with the PDB helpers and the HTTP session of the fetcher is a fake.
 """
 
+import hashlib
 import json
 import zipfile
 
@@ -294,6 +295,25 @@ def test_fetch_refuses_untrusted_files_and_malformed_accessions(tmp_path):
     assert counts["not_found"] == 1 and not list(directory.glob("*.partial"))
 
 
+def test_a_same_size_edit_of_a_fetched_model_is_refused_at_fetch_and_at_processing(tmp_path):
+    counts, _ = fetch(tmp_path, ["P11111"], {"P11111": FakeResponse(200, afdb_text("MKVLA"))})
+    assert counts["ok"] == 1
+    model = tmp_path / "afdb" / structures.model_name("P11111", 6)
+    original = model.read_text()
+    edited = original.replace("ATOM      1", "ATOM      2", 1)
+    assert edited != original and len(edited) == len(original)
+    model.write_text(edited)  # same size, different content
+    with pytest.raises(RuntimeError, match="differs from the manifest"):
+        fetch(tmp_path, ["P11111"], {})
+    config = make_processed_config(tmp_path / "proc", ROWS)
+    write_afdb(config)
+    path = thermo.afdb_path(config, "P11111")
+    path.write_text(path.read_text().replace("ATOM      1", "ATOM      2", 1))
+    with pytest.raises(RuntimeError, match="differs from the manifest"):
+        thermo.build_processed(config, splits=["train"], workers=1)
+    assert not (thermo.processed_dir(config) / "train.pt").exists()
+
+
 class RangeSession:
     """Serves byte ranges of ``content``; ``broken`` part numbers answer 200 or a short body once."""
 
@@ -419,9 +439,11 @@ def write_afdb(config, *, sequences=SEQUENCES, mismatch=(), missing=()):
         if accession in missing:
             lines.append({**record, "status": "not_found", "http_status": 404})
             continue
-        (directory / structures.model_name(accession, 6)).write_text(afdb_text(sequence.replace("U", "C")))
+        path = directory / structures.model_name(accession, 6)
+        path.write_text(afdb_text(sequence.replace("U", "C")))
         stored = "MKV" if accession in mismatch else sequence
-        lines.append({**record, "status": "ok", "bytes": 1, "sha256": "0" * 64, "sequence": stored, "mean_plddt": 90.0})
+        lines.append({**record, "status": "ok", "bytes": path.stat().st_size,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "sequence": stored, "mean_plddt": 90.0})
     (directory / structures.MANIFEST).write_text("".join(json.dumps(line) + "\n" for line in lines))
 
 

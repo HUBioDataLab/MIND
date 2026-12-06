@@ -157,6 +157,10 @@ def fetch_models(accessions: Sequence[str], directory: Path, *, url_template: st
         if target.exists():
             if entry is None or entry.get("status") != "ok" or entry.get("bytes") != target.stat().st_size:
                 raise RuntimeError(f"{target} exists but the manifest has no matching ok line; move it aside and rerun")
+            digest = _sha256_file(target)
+            if digest != entry.get("sha256"):
+                raise RuntimeError(f"{target}: sha256 {digest} differs from the manifest {entry.get('sha256')}; "
+                                   "move it aside and rerun")
             counts["already_present"] += 1
         elif entry is not None and entry["status"] == "not_found":
             counts["not_found"] += 1
