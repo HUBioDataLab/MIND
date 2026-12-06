@@ -74,8 +74,9 @@ for epoch in range(start, args.max_epochs):
         step = epoch * batches + batch
         loss = "nan" if mode == "nan" and step == 1 else 1.0 / (step + 1)
         rows.append({"epoch": epoch, "step": step, "train_total_loss_step": loss, "val_total_loss": ""})
-    rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
-                 "val_total_loss": 1.0 / (epoch + 2)})
+    if mode != "trainonly":
+        rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
+                     "val_total_loss": 1.0 / (epoch + 2)})
     completed = epoch + 1
     if completed in milestones and not (mode == "nockpt" and completed == args.max_epochs):
         write_ckpt(os.path.join(out, f"epoch-{completed:03d}.ckpt"), completed,
@@ -692,6 +693,7 @@ def _pilot_run(env, lr, final_val, *, done=True):
                           for s in range(BATCHES)] + [{"epoch": 0, "step": BATCHES - 1, "val_total_loss": final_val}])
     (train / "process.json").write_text(json.dumps({"argv": ["train", "--lr", scaling.lr_text(lr),
                                                              "--max-epochs", "1"]}))
+    scaling.write_json_atomic(request.files.manifest_json, {"csv_first_version": 0})
     if done:
         request.files.mark("train", "done")
     return request
@@ -1537,7 +1539,8 @@ def _training_problems(env, request):
     check = env.preflight(request)
     config = check.config
     return scaling.training_problems(request.files.train_dir, params=request.params, config=config, worker_pid=None,
-                                     returncode=0, commands=env.commands)
+                                     returncode=0, commands=env.commands,
+                                     first_csv_version=scaling.attempt_csv_version(request.files))
 
 
 def test_a_milestone_checkpoint_of_another_epoch_is_a_problem(env):
@@ -1733,3 +1736,36 @@ def test_a_driver_with_a_stale_resume_plan_is_refused_under_the_lock(env, monkey
     assert "resume plan changed" in reason and "nothing was started" in reason
     assert request.files.manifest_json.read_text() == manifest_before and not (train / "superseded").exists()
     assert not any("started train" in m for m in messages)
+
+
+# -- the terminal validation must belong to the current attempt ------------------------------------------------
+
+
+def test_a_terminal_validation_of_an_earlier_attempt_does_not_pass_the_current_attempt(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "nockpt")          # the whole CSV incl. the terminal validation, no last ckpt
+    request = env.request(epochs=2, resume_every=1, stages="train")
+    code, _ = env.drive(request)
+    assert code == 1 and "milestone checkpoint" in request.files.marker("train")["reason"]
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "trainonly")       # the resumed attempt logs train rows and no validation
+    again = env.request(epochs=2, resume_every=1, stages="train")
+    code, messages = env.drive(again)
+    assert code == 1, messages
+    assert "no validation loss" in again.files.marker("train")["reason"]
+    assert sorted(p.name for p in (again.files.train_dir / "csv_logs").iterdir()) == ["version_0", "version_1"]
+    assert json.loads(again.files.manifest_json.read_text())["csv_first_version"] == 1
+
+
+def test_complete_from_disk_reads_the_validation_of_the_last_attempt(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()               # cut before the done marker: complete from disk
+    assert env.preflight(env.request(epochs=2, stages="train")).resume["kind"] == "complete"
+    manifest = json.loads(request.files.manifest_json.read_text())
+    scaling.write_json_atomic(request.files.manifest_json, {**manifest, "csv_first_version": 1})   # a later attempt
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"
+    (request.files.train_dir / "csv_logs" / "version_1").mkdir()
+    (request.files.train_dir / "csv_logs" / "version_1" / "metrics.csv").write_text(
+        "epoch,step,train_total_loss_step,val_total_loss\n1,7,0.1,\n")
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"

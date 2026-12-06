@@ -5,6 +5,9 @@
 Each run directory holds ``csv_logs/version_<n>/metrics.csv`` (core.train_pretrain) and, when the run was
 started by the trainer, ``process.json`` with the command line. Versions of a resumed run are read in order.
 
+``summarize_run(first_version=n)`` judges one attempt: the last step and the last validation must come from
+``version_<n>`` or later (the scaling driver records ``n`` in the manifest before each trainer start).
+
 Per run the table lists the steps completed, the final and minimum validation total loss, the gradient-norm
 p50/p90 (raw norm before clipping), the fraction of clipped steps and the learning rate. A run is flagged:
 
@@ -57,15 +60,24 @@ def _version_number(path: Path) -> int:
     return int(suffix)
 
 
+def next_version(run_dir: Path) -> int:
+    """The number the next trainer start gets: one more than the highest ``version_<n>`` directory (0: none)."""
+    versions = [_version_number(path / "metrics.csv") for path in (Path(run_dir) / CSV_LOG_DIR).glob("version_*")]
+    return max(versions) + 1 if versions else 0
+
+
 def read_rows(run_dir: Path) -> list[dict]:
-    """Every metrics row of the run in version order; an empty cell stays an empty string."""
+    """Every metrics row of the run in version order; an empty cell stays an empty string.
+
+    Each row also carries ``_version``, the number of the CSV log directory (one per trainer start) it came from.
+    """
     files = sorted((Path(run_dir) / CSV_LOG_DIR).glob("version_*/metrics.csv"), key=_version_number)
     if not files:
         raise PilotSummaryError(f"{run_dir}: no {CSV_LOG_DIR}/version_*/metrics.csv")
     rows = []
     for path in files:
         with open(path, newline="") as handle:
-            rows.extend(csv.DictReader(handle))
+            rows.extend({**row, "_version": _version_number(path)} for row in csv.DictReader(handle))
     if not rows:
         raise PilotSummaryError(f"{run_dir}: the metrics files hold no rows")
     return rows
@@ -154,19 +166,32 @@ def learning_rate(process: dict, rows: list[dict]) -> tuple[Optional[float], str
 
 
 def summarize_run(run_dir: Path, *, expected: Optional[int] = None, batches_per_epoch: int = 6400,
-                  val_spike_factor: float = 1.5, train_spike_factor: float = 3.0) -> dict:
+                  val_spike_factor: float = 1.5, train_spike_factor: float = 3.0,
+                  first_version: Optional[int] = None) -> dict:
+    """Summary of a run directory.
+
+    ``first_version``: the first CSV log directory of the attempt being judged. The last logged step, the last
+    validation (final value, ``NO_VAL``, ``NO_FINAL_VAL``) and ``UNFINISHED`` then come from the rows of that
+    attempt only, so a terminal validation of an earlier attempt cannot stand in for it; the non-finite, spike and
+    gradient statistics still cover every version. None: every version counts as one attempt.
+    """
     run_dir = Path(run_dir)
     rows = read_rows(run_dir)
+    attempt = rows if first_version is None else [row for row in rows if row["_version"] >= first_version]
+    if not attempt:
+        raise PilotSummaryError(f"{run_dir}: no metrics row in {CSV_LOG_DIR}/version_{first_version} or later "
+                                "(the attempt logged nothing)")
     process = read_process(run_dir)
     lr, lr_source = learning_rate(process, rows)
-    steps = [step for step in (_number(row.get("step")) for row in rows) if step is not None]
+    steps = [step for step in (_number(row.get("step")) for row in attempt) if step is not None]
     last_step = int(max(steps)) if steps else None
 
-    _, val = _series(rows, VAL_COLUMNS)
+    _, val_all = _series(rows, VAL_COLUMNS)
+    _, val = _series(attempt, VAL_COLUMNS)
     _, train = _series(rows, TRAIN_COLUMNS)
     _, grad = _series(rows, (GRAD_NORM_COLUMN,))
     _, clipped = _series(rows, CLIPPED_COLUMNS)
-    val_values, train_values = [v for _, v in val], [v for _, v in train]
+    val_values, train_values = [v for _, v in val_all], [v for _, v in train]
     grad_values = [v for _, v in grad]
     finite_val = [v for v in val_values if math.isfinite(v)]
     finite_grad = [v for v in grad_values if math.isfinite(v)]
@@ -186,7 +211,7 @@ def summarize_run(run_dir: Path, *, expected: Optional[int] = None, batches_per_
         flags.append("VAL_SPIKE")
     if _spikes(train_values, train_spike_factor, SPIKE_WINDOW):
         flags.append("TRAIN_SPIKE")
-    if not val_values:
+    if not val:
         flags.append("NO_VAL")
     elif total is not None and max(step for step, _ in val) < total - 1:
         flags.append("NO_FINAL_VAL")
@@ -199,7 +224,7 @@ def summarize_run(run_dir: Path, *, expected: Optional[int] = None, batches_per_
         "expected_steps": total,
         "val_count": len(val_values),
         "last_val_step": max(step for step, _ in val) if val else None,
-        "final_val_loss": val_values[-1] if val_values else None,
+        "final_val_loss": val[-1][1] if val else None,
         "min_val_loss": min(finite_val) if finite_val else None,
         "val_spikes": _val_spikes(val_values, val_spike_factor),
         "train_spikes": _spikes(train_values, train_spike_factor, SPIKE_WINDOW),

@@ -1248,7 +1248,8 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
         if terminal.is_file():
             # cut after the terminal checkpoint and before the stage was marked done: nothing is left to train
             problems, _ = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
-                                            returncode=None, commands=commands)
+                                            returncode=None, commands=commands,
+                                            first_csv_version=attempt_csv_version(files))
             if not problems:
                 return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": params.epochs,
                         "global_step": params.epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
@@ -1540,9 +1541,20 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
 # Training checks
 # ---------------------------------------------------------------------------------------------------------------
 
+def attempt_csv_version(files: RunFiles) -> Optional[int]:
+    """The first CSV log directory of the latest attempt, recorded in the manifest before its trainer started."""
+    version = (read_json(files.manifest_json) or {}).get("csv_first_version")
+    return version if isinstance(version, int) else None
+
+
 def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, worker_pid: Optional[int],
-                      returncode: Optional[int], commands: Commands) -> tuple[list, list]:
-    """(problems, warnings) of a finished training process."""
+                      returncode: Optional[int], commands: Commands,
+                      first_csv_version: Optional[int]) -> tuple[list, list]:
+    """(problems, warnings) of a finished training process.
+
+    The terminal validation and the last logged step must lie in the CSV logs of the attempt (``first_csv_version``
+    onwards); a validation of an earlier attempt does not count.
+    """
     from core import scale_pilot_summary as pilot
 
     problems, warnings = [], []
@@ -1571,12 +1583,17 @@ def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, wo
         if step != planned:
             problems.append(f"{path.name} holds global_step {step}, planned {planned} ({epoch} epochs x "
                             f"{config.batches_per_epoch} batches)")
-    try:
-        summary = pilot.summarize_run(train_dir, expected=params.epochs * config.batches_per_epoch,
-                                      batches_per_epoch=config.batches_per_epoch)
-    except (pilot.PilotSummaryError, OSError) as exc:
-        problems.append(f"CSV metrics unreadable: {exc}")
+    summary = None
+    if first_csv_version is None:
+        problems.append("manifest.json holds no csv_first_version: the CSV rows of this attempt cannot be told from "
+                        "those of an earlier one")
     else:
+        try:
+            summary = pilot.summarize_run(train_dir, expected=params.epochs * config.batches_per_epoch,
+                                          batches_per_epoch=config.batches_per_epoch, first_version=first_csv_version)
+        except (pilot.PilotSummaryError, OSError) as exc:
+            problems.append(f"CSV metrics unreadable: {exc}")
+    if summary is not None:
         if "NONFINITE" in summary["flags"]:
             problems.append(f"non-finite values in the CSV log: {summary['nonfinite']}")
         if "NO_VAL" in summary["flags"]:
@@ -1860,7 +1877,8 @@ class Driver:
                      f"{self.record['git_commit']}")
         if source is not None and source["kind"] == "complete":
             problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
-                                                   returncode=None, commands=self.commands)
+                                                   returncode=None, commands=self.commands,
+                                                   first_csv_version=attempt_csv_version(files))
             self.say(f"the terminal checkpoint {source['path']} exists: completing the train stage without a trainer")
             return problems, {"returncode": None, "completed_from_disk": source["path"], "warnings": warnings}
         try:
@@ -1888,6 +1906,8 @@ class Driver:
             self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
                      f"{source['global_step']})")
         files.mark("train", "running", resumed_from=source["path"] if source else None)
+        from core import scale_pilot_summary as pilot
+        first_csv_version = pilot.next_version(files.train_dir)    # the CSV log directory this trainer start creates
         process = self._start(argv, env, log, "train", [gpu])
         manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
                     "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
@@ -1896,6 +1916,7 @@ class Driver:
                     "epochs": params.epochs, "milestones": list(params.milestones),
                     "expected_steps": params.epochs * config.batches_per_epoch,
                     "start_step": source["global_step"] if source else 0,
+                    "csv_first_version": first_csv_version,
                     "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
                     "source_checkpoint": previous.get("source_checkpoint") or (
                         {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
@@ -1910,7 +1931,8 @@ class Driver:
         self._release()
         self.say(f"trainer exited with code {code}")
         problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=process.pid,
-                                               returncode=code, commands=self.commands)
+                                               returncode=code, commands=self.commands,
+                                               first_csv_version=first_csv_version)
         for warning in warnings:
             self.say(f"warning: {warning}")
         return problems, {"returncode": code, "log": str(log), "warnings": warnings}
@@ -2398,8 +2420,13 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
     summaries = []
     for directory, record in runs:
         expected = record["params"]["epochs"] * record["config"]["batches_per_epoch"]
+        first = attempt_csv_version(RunFiles(directory))
+        if first is None:
+            out(f"ERROR: {directory.name}: manifest.json holds no csv_first_version; its final validation cannot be "
+                "tied to the last attempt")
+            return 1
         summary = pilot.summarize_run(directory / "train", expected=expected,
-                                      batches_per_epoch=record["config"]["batches_per_epoch"])
+                                      batches_per_epoch=record["config"]["batches_per_epoch"], first_version=first)
         if not RunFiles(directory).done("train"):
             summary["flagged"] = True
             summary["status"] = "TRAIN_FAILED+" + summary["status"]
