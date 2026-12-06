@@ -134,6 +134,10 @@ def _discover_chunk_files(label: str, chunk_dir: str, chunk_range) -> list:
         print(f"⚠️  {label.upper()}: chunk_dir not specified")
         return []
     dataset_dir_path = Path(chunk_dir)
+    if is_staging_chunk_dir(dataset_dir_path):
+        # the same rule as for the globbed siblings: a staging directory is never read as data
+        raise ValueError(f"{label}: chunk_dir {chunk_dir} is a staging directory of an unfinished chunk (a builder "
+                         "is writing, or one was interrupted); name the finished chunk or the prefix")
     parent_dir = dataset_dir_path.parent
     base_name = dataset_dir_path.name
     chunk_dirs = sorted(list(parent_dir.glob(f"{base_name}_chunk_*")))

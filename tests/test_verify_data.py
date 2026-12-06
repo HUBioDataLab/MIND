@@ -249,6 +249,21 @@ def test_a_staging_directory_with_a_random_suffix_is_unfinished_and_not_a_chunk(
     assert all("partial" not in name for name in chunks)
 
 
+def test_a_staging_directory_given_directly_is_refused_by_training_and_shown_by_verify_data(data):
+    from core.train_pretrain import _discover_chunk_files
+
+    staging = data / "prot_train_chunk_000.partial-k3x9"
+    shutil.copytree(data / "prot_train_chunk_000", staging)
+    with pytest.raises(ValueError, match="staging directory"):
+        _discover_chunk_files("pdb", str(staging), None)
+    with pytest.raises(ValueError, match="staging directory"):
+        _discover_chunk_files("pdb", str(data / "prot_train_chunk_001.partial"), None)
+    config = config_for(data)
+    config["multi_domain"]["datasets"]["pdb"]["splits"]["train"]["chunk_dir"] = str(staging)
+    _, findings = collect(config)
+    assert any(f.code == "incomplete_build" and "staging directory" in f.message for f in findings)
+
+
 def test_training_discovery_drops_both_staging_forms(data, capsys):
     from core.train_pretrain import _discover_chunk_files
 
