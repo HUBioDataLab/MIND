@@ -26,8 +26,10 @@ The shards come from the Uni-Mol molecular pretraining archive
 | SHA-256 (measured) | `b5fa7dc6de7e585f4cdae4f9b3ab66a6a8e148a967ba08bfc2e81085b613a0c7` |
 | Members, in order | `ligands/Readme.txt`, `ligands/valid.lmdb` (98,844 rows), `ligands/clean_smi.csv.gz`, `ligands/train.lmdb` (18,837,320 rows, about 160 GB) |
 
-Every record checked holds 10 conformers (the archive's Readme says 11). The `smi` value is a
-`numpy.str_`.
+The first record of `valid.lmdb` and the first record of `train.lmdb` each hold 10 conformers (the archive's
+Readme says 11). The `smi` value of the first `valid.lmdb` record is a `numpy.str_`; that of the first
+`train.lmdb` record is a built-in `str`. These are the observed types of two records only: the reader accepts
+any non-empty `str` (a `numpy.str_` is one).
 
 ## Rows and identifiers
 
@@ -122,23 +124,60 @@ the chunks.
 
 ### The `universal_unimol` chunks
 
-The 200 `universal_unimol_chunk_<k>` chunks (18,653,203 graphs) were produced before this builder by a
-conversion whose code is not kept. A comparison of every row of chunks 0, 1, 100 and 199 with the rows of
-`train.lmdb` converted by the builder established:
+The 200 `universal_unimol_chunk_<k>` chunks (18,653,203 graphs) predate this builder. The code of the
+conversion that produced them is not in the repository, and no other copy has been found; this is a statement
+about the repository, not something that can be verified from the data.
 
-- Only `train.lmdb` was used. Chunk `k` holds the rows `k * 94,187` up to `(k + 1) * 94,187` in row order,
-  except chunk 0, which stops at row 15,828. There is no split and no shuffle.
-- The rows missing from a chunk are exactly the rows that fail tokenization in the builder (about 0.57%,
-  mostly the `g1 node, g2 node` assertion of the bond assignment); no row is rejected by the filters.
-- Identifiers, the first conformer, the removal of hydrogens and the atom and edge counts agree for every
-  compared molecule. In chunks 0 and 199 an atom-order-independent check also found the elements and
-  coordinates of the atoms, `pos_code`, `entity_idx` and the radius graph (as atom pairs with their
-  distances) equal for every molecule.
-- The fragmentation does not agree for about 82% of the molecules: `block_symbols`, `block_idx` and,
-  through them, the atom order and the edge indices differ. The chunks were tokenized with a fragment
-  vocabulary that is not the vendored PS_300 (one chunk uses 263 multi-atom fragment SMILES, 56 of which
-  are absent from PS_300, while the builder only produces PS_300 fragments). That vocabulary is not
-  available, so the builder reproduces the molecules and their geometry but not those blocks.
+Every row of four chunks, 0, 1, 100 and 199, was compared with the same row of `train.lmdb` converted by the
+builder. The comparison used a range script that is not part of the repository (the shipped `compare-unimol`
+samples the first `NUM` samples of a chunk; it does not walk a whole row range or run the permutation check
+below), with the builder's filters and conversion. The row ranges covered (half-open, end capped at the number of rows,
+`min((k + 1) * 94,187, 18,837,320)`) were:
+
+| Chunk | Raw rows compared | Samples in the chunk | Samples that differ in a field | Rows absent from the chunk |
+|---|---|---|---|---|
+| 0 | 0 to 94,186 | 15,739 | 12,998 | 78,448 |
+| 1 | 94,187 to 188,373 | 93,643 | 76,750 | 544 |
+| 100 | 9,418,700 to 9,512,886 | 93,646 | 77,063 | 541 |
+| 199 | 18,743,213 to 18,837,319 | 93,585 | 77,135 | 522 |
+
+What this comparison shows, for these four chunks only:
+
+- Every sample of a chunk is found at the row of `train.lmdb` named by its identifier, and no stored sample is
+  missing from the rebuild. The samples of chunk 1 are in row order. Chunk 0 holds only the rows 0 to 15,828; the rows 15,829 to 94,186 of
+  its range (77,922 rows that rebuild, 436 that fail tokenization in the builder) are not in the chunk. The reason for that unbuilt tail is not known.
+- Inside the built part of each chunk, the rows absent from the chunk are exactly the rows that fail
+  tokenization in the builder: 544, 541 and 522 rows (about 0.55% to 0.58% of the range) in chunks 1, 100 and
+  199, and 90 rows inside rows 0 to 15,828 of chunk 0. The failures are mostly the `g1 node, g2 node`
+  assertion of the bond assignment. No row is rejected by the filters. The rows of the unbuilt chunk-0 tail
+  are not explained by this.
+- Only `train.lmdb` rows were found in these chunks, and no split or shuffle is visible in them. Whether
+  all 200 chunks follow the same layout (`train.lmdb` only, row order, no split, no shuffle) has not been
+  compared and is an inference from these four chunks and from the total of 18,653,203 graphs.
+- No stored field changes shape in any of the four chunks, so the atom and edge counts of every compared
+  molecule agree; every difference is in values. The first conformer and the removal of hydrogens were
+  checked on a sample of 300 molecules of chunk 1 by matching the stored atom coordinates to the
+  coordinates of the first conformer (300 of 300 matched). For all molecules that differ in a field in
+  chunks 0 and 199 (90,133 molecules), an atom-order-independent check found the elements and coordinates of
+  the atoms, `pos_code`, `entity_idx` and the radius graph (as atom pairs with their distances) equal; the
+  other molecules of those two chunks are identical field by field. No such check was run for the differing
+  molecules of chunks 1 and 100. Equivalence of the remaining 196 chunks is not established.
+- The fragmentation differs: `block_symbols`, `block_idx` and, through them, the atom order and the edge
+  indices differ. Counted on chunk 1 over its 93,643 samples, 76,750 (82.0%) differ in at least one stored
+  field; this is a difference of representation (field values, atom order). The partition of the atoms into
+  fragments differs for a smaller share: 56,458 of the 93,641 samples that could be re-tokenized (60.3%) in
+  chunk 1, and 12,190 of 20,000 samples (61%) of chunk 199; a difference in field values need not mean a
+  different partition. Fragment counts for chunk 1: its samples store 275 distinct fragment
+  strings; 264 of them are multi-atom when parsed with RDKit `sanitize=False` (49 of these 264 cannot be
+  parsed standalone with sanitization, so a count made with sanitization gives a different number), and 56
+  of the 264 are not strings of the vendored PS_300 vocabulary. 69,094 of the 93,641 samples (73.8%)
+  contain at least one such string, whereas the builder only produces PS_300 fragments. Among the 56,458
+  samples with a different partition, 9,727 have only PS_300 strings, so a different vocabulary does not
+  account for all differences. The tokenizer configuration that produced the stored chunks is not available.
+  A different vocabulary is therefore a likely contributor, not an established single cause.
+
+The builder thus reproduces the molecules, the compared geometry and the counts for the measured chunks, but
+not the stored blocks.
 
 `compare-unimol` therefore reports `block_idx`, `block_symbols`, `pos`, `z`, `edge_index` and `edge_attr`
 as different for these chunks.
