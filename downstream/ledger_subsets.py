@@ -64,6 +64,8 @@ DEFAULT_N_BOOT = 2000
 TASKS = {"rsr": ("ranking_regression", "test|"), "rnalig_robin": ("pair_classification", "Robin|"),
          "rnalig_biosensor": ("pair_classification", "Biosensor|")}
 BLOCKS = {"ranking_regression": ("mean_per_puzzle", "global"), "pair_classification": ("all",)}
+# row fields that, with the protocol and its settings hash, name the report setting a source sits in
+SETTING_FIELDS = ("data_revision", "pooling", "representation", "data_fingerprint")
 BOOTSTRAP_METRICS = {"ranking_regression": ("spearman_rho", "pearson_r"), "pair_classification": ("roc_auc", "prc_auc")}
 DESIGNS = {"ranking_regression": ("decoys",), "pair_classification": ("pairs", "targets")}
 DESIGN_TEXT = {
@@ -233,6 +235,11 @@ def interval(values: np.ndarray) -> dict:
 # Sources: the ledger rows the report shows, and their predictions
 # ---------------------------------------------------------------------------------------------------------
 
+def setting_key(source: dict) -> tuple:
+    """The report setting of a source: protocol, settings hash, data revision, pooling, representation, data fingerprint."""
+    return (source["protocol"], source["settings"], *(source["setting"][f] for f in SETTING_FIELDS))
+
+
 def report_sources(state: dict, task: str, models: list) -> list:
     """One entry per source metrics file of ``models``: the newest valid test rows the task report shows."""
     found = defaultdict(list)
@@ -242,13 +249,22 @@ def report_sources(state: dict, task: str, models: list) -> list:
                 found[row["source_metrics_path"], row["source_metrics_sha256"]].append(row)
     sources = []
     for (path, sha), rows in sorted(found.items()):
-        identity = {(r["model_key"], r["run_seed"], r["protocol_id"], r["split_tag"]) for r in rows}
+        identity = {(r["model_key"], r["run_seed"], r["protocol_id"], r["split_tag"]) + tuple(r[f] for f in SETTING_FIELDS)
+                    for r in rows}
         if len(identity) != 1:
-            raise SubsetError(f"{path}: test rows name several model/seed/protocol/split-tag values {sorted(identity)}")
-        model, seed, protocol, tag = identity.pop()
+            raise SubsetError(f"{path}: test rows name several model/seed/setting values {sorted(identity, key=str)}")
+        model, seed, protocol, tag, *setting = identity.pop()
         sources.append({"path": Path(path), "sha256": sha, "model": model, "seed": seed, "protocol": protocol,
                         "split_tag": tag, "settings": rows[0]["protocol_settings_sha256"],
+                        "setting": dict(zip(SETTING_FIELDS, setting)),
                         "row_ids": {(r["subset"], r["metric"]): r["row_id"] for r in rows}})
+    seen = {}
+    for source in sources:  # one run per seed in a setting: two files would be averaged as two seeds
+        key = (source["split_tag"], source["protocol"], *source["setting"].values(), source["model"], source["seed"])
+        if key in seen:
+            raise SubsetError(f"model {source['model']!r} seed {source['seed']} has two valid test sources in one setting "
+                              f"{source['setting']}: {seen[key]} and {source['path']}; mark the older one superseded")
+        seen[key] = source["path"]
     missing = sorted(set(models) - {s["model"] for s in sources})
     if missing:
         raise SubsetError(f"no valid {task} test rows for model(s) {missing} in the ledger")
@@ -360,13 +376,13 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
         entry = {"kept_targets": kept, "removed_targets": definition["removed_targets"],
                  "n_samples_full": definition["n_samples_full"], "n_samples_kept": definition["n_samples_kept"],
                  "equals_full_set": definition["equals_full_set"], "cells": []}
-        boot = {}  # (scope, protocol, settings, model, seed) -> {design: {(block, metric): values}}
+        boot = {}  # (scope, setting key, model, seed) -> {design: {(block, metric): values}}
         for source in members:
             full = evaluate_blocks(kind, source["labels"], source["scores"], source["targets"])
             check_reproduction(full, raw, source, kind)
             part = evaluate_blocks(kind, source["labels"][mask], source["scores"][mask], source["targets"][mask])
             for scope, scope_mask in (("subset", mask), ("full", np.ones_like(mask))):
-                boot[scope, source["protocol"], source["settings"], source["model"], source["seed"]] = {
+                boot[scope, setting_key(source), source["model"], source["seed"]] = {
                     d: resample_values(kind, plans[scope][d], source["labels"][scope_mask], source["scores"][scope_mask],
                                        source["targets"][scope_mask]) for d in DESIGNS[kind]}
             stamp = {"npz": str(source["npz"]), "sha": source["npz_sha256"]}
@@ -381,7 +397,7 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
                     intervals = {}
                     if metric in BOOTSTRAP_METRICS[kind]:
                         intervals = {d: {**interval(v[block_name, metric]), "n_boot": n_boot, "rng_seed": rng_seed}
-                                     for d, v in boot["subset", source["protocol"], source["settings"], source["model"],
+                                     for d, v in boot["subset", setting_key(source), source["model"],
                                                       source["seed"]].items()}
                     row = dict(template)
                     # the numbers come from predictions.npz: it is the row's source file; the ingested metrics.json
@@ -408,19 +424,29 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
 
 
 def summarize(kind: str, members: list, boot: dict, mask: np.ndarray, control: Optional[str]) -> list:
-    """Seed means on the full test set and the subset, the interval of the seed mean, and model minus control."""
+    """Seed means on the full test set and the subset, the interval of the seed mean, and model minus control.
+
+    A cell is one (setting, model); the setting is the full report setting (``setting_key``), so runs of two data
+    revisions or poolings never share a cell. The control of a cell is the control model's cell with the same protocol,
+    data revision, pooling, representation and data fingerprint (settings hash may differ and is flagged).
+    """
     cells = []
-    protocols = sorted({(s["protocol"], s["settings"]) for s in members})
-    models = sorted({s["model"] for s in members})
-    for protocol, settings in protocols:
-        for model in models:
-            seeds = sorted(s["seed"] for s in members if (s["protocol"], s["settings"], s["model"]) == (protocol, settings, model))
+    for key in sorted({setting_key(s) for s in members}, key=str):
+        protocol, settings, *rest = key
+        setting = dict(zip(SETTING_FIELDS, rest))
+        for model in sorted({s["model"] for s in members}):
+            by_seed = {}
+            for s in members:
+                if s["model"] == model and setting_key(s) == key:
+                    if s["seed"] in by_seed:
+                        raise SubsetError(f"model {model!r} seed {s['seed']} appears twice in setting {key}")
+                    by_seed[s["seed"]] = s
+            seeds = sorted(by_seed)
             if not seeds:
                 continue
-            by_seed = {s["seed"]: s for s in members if (s["protocol"], s["settings"], s["model"]) == (protocol, settings, model)}
             for block_name in BLOCKS[kind]:
                 for metric in BOOTSTRAP_METRICS[kind]:
-                    cell = {"protocol": protocol, "settings_sha256": settings, "model": model, "seeds": seeds,
+                    cell = {"protocol": protocol, "settings_sha256": settings, **setting, "model": model, "seeds": seeds,
                             "block": block_name, "metric": metric}
                     for scope, scope_mask in (("full", np.ones_like(mask)), ("subset", mask)):
                         point = [evaluate_blocks(kind, by_seed[k]["labels"][scope_mask], by_seed[k]["scores"][scope_mask],
@@ -428,15 +454,19 @@ def summarize(kind: str, members: list, boot: dict, mask: np.ndarray, control: O
                         cell[scope] = {"mean": None if None in point else float(np.mean(point)),
                                        "per_seed": point, "ci": {}}
                         for design in DESIGNS[kind]:
-                            stacked = np.mean([boot[scope, protocol, settings, model, k][design][block_name, metric]
-                                               for k in seeds], axis=0)
+                            stacked = np.mean([boot[scope, key, model, k][design][block_name, metric] for k in seeds],
+                                              axis=0)
                             cell[scope]["ci"][design] = interval(stacked)
                     cells.append(cell)
     if control is not None:
+        match_fields = ("protocol", *SETTING_FIELDS, "block", "metric")
         for cell in [c for c in cells if c["model"] != control]:
-            matches = [c for c in cells if c["model"] == control and (c["protocol"], c["block"], c["metric"]) ==
-                       (cell["protocol"], cell["block"], cell["metric"])]
-            if len(matches) != 1:
+            matches = [c for c in cells if c["model"] == control and
+                       tuple(c[f] for f in match_fields) == tuple(cell[f] for f in match_fields)]
+            if len(matches) > 1:
+                raise SubsetError(f"control {control!r} has {len(matches)} cells for the setting of {cell['model']!r} "
+                                  f"{tuple(cell[f] for f in match_fields)}")
+            if not matches:
                 continue
             other = matches[0]
             common = sorted(set(cell["seeds"]) & set(other["seeds"]))
@@ -448,11 +478,13 @@ def summarize(kind: str, members: list, boot: dict, mask: np.ndarray, control: O
                 theirs = [other[scope]["per_seed"][other["seeds"].index(k)] for k in common]
                 entry = {"diff": None if None in mine + theirs or not common
                          else float(np.mean(mine) - np.mean(theirs)), "ci": {}}
+                own_key = tuple(cell[f] for f in ("protocol", "settings_sha256", *SETTING_FIELDS))
+                other_key = tuple(other[f] for f in ("protocol", "settings_sha256", *SETTING_FIELDS))
                 for design in DESIGNS[kind]:
-                    a = np.mean([boot[scope, cell["protocol"], cell["settings_sha256"], cell["model"], k][design][
-                        cell["block"], cell["metric"]] for k in common], axis=0)
-                    b = np.mean([boot[scope, other["protocol"], other["settings_sha256"], control, k][design][
-                        cell["block"], cell["metric"]] for k in common], axis=0)
+                    a = np.mean([boot[scope, own_key, cell["model"], k][design][cell["block"], cell["metric"]]
+                                 for k in common], axis=0)
+                    b = np.mean([boot[scope, other_key, control, k][design][cell["block"], cell["metric"]]
+                                 for k in common], axis=0)
                     entry["ci"][design] = interval(a - b)
                 cell["minus_control"][scope] = entry
     return cells
@@ -478,13 +510,13 @@ def summary_markdown(summary: dict) -> str:
                   f"Kept {len(entry['kept_targets'])} targets ({', '.join(entry['kept_targets'])}); removed "
                   f"{', '.join(entry['removed_targets']) or 'none'}; samples {entry['n_samples_kept']} of "
                   f"{entry['n_samples_full']}" + (" (equals the full set)" if entry["equals_full_set"] else ""), "",
-                  "| protocol | model | block | metric | seeds | full mean | full CI | subset mean | subset CI | "
+                  "| protocol / data / pooling | model | block | metric | seeds | full mean | full CI | subset mean | subset CI | "
                   "subset minus control |", "|---|---|---|---|---|---|---|---|---|---|"]
         for c in entry["cells"]:
             control = c.get("minus_control")
             diff = ("-" if not control else f"{fmt(control['subset']['diff'])} {ci(control['subset']['ci'])}"
                     + ("" if control["same_settings"] else " (control settings differ)"))
-            lines.append(f"| {c['protocol']} | {c['model']} | {c['block']} | {c['metric']} | {len(c['seeds'])} | "
+            lines.append(f"| {c['protocol']} / {c['data_revision']} / {c['pooling']} | {c['model']} | {c['block']} | {c['metric']} | {len(c['seeds'])} | "
                          f"{fmt(c['full']['mean'])} | {ci(c['full']['ci'])} | {fmt(c['subset']['mean'])} | "
                          f"{ci(c['subset']['ci'])} | {diff} |")
         lines.append("")

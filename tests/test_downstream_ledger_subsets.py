@@ -40,7 +40,7 @@ def _audit(path, *, mode="exhaustive", drop=(), all_hit=False):
     return path
 
 
-def _rsr_run(outputs, model, seed, sha, quality):
+def _rsr_run(outputs, model, seed, sha, quality, revision="rev_v2"):
     rng = np.random.default_rng(100 * seed + int(quality * 10))
     chains = [f"{p}/{i:06d}" for p in PUZZLES for i in range(DECOYS)]
     groups = np.array([c.split("/")[0] for c in chains])
@@ -54,7 +54,7 @@ def _rsr_run(outputs, model, seed, sha, quality):
                "target_standardization": {"mean": [10.0], "std": [5.0], "primary_metric": "spearman_rho"}}
     predictions = {"test_chains": np.array(chains), "test_scores": scores, "test_labels": labels.reshape(-1, 1),
                    "valid_scores": scores}
-    return write_probe(outputs, metrics, sha=sha, predictions=predictions)
+    return write_probe(outputs, metrics, sha=sha, predictions=predictions, revision=revision)
 
 
 @pytest.fixture()
@@ -276,3 +276,36 @@ def test_pair_results_are_rescored_per_split_tag(pair_results, tmp_path):
         assert set(row["context"]["bootstrap"]) == {"pairs", "targets"}
         assert row["rescored_subset"]["equals_full_set"] == bool(keep.all())
     assert len(ledger_report.sections(ledger_report.load_state(root), "rnalig_robin")) == sections
+
+
+def test_two_data_revisions_of_one_seed_stay_two_cells(rsr, tmp_path):
+    root, _, audit = rsr
+    second = tmp_path / "outputs_v3"                    # same model, protocol and seed 0, another processed revision
+    for model, sha, quality in (("model_a", SHA_A, 0.5), ("model_b", SHA_B, 0.2)):
+        card(second, model, sha)
+        _rsr_run(second, model, 0, sha, quality * 1.5, revision="rev_v3")
+    ledger.ingest(root, outputs_root=second, command="test")
+    assert len({s["data_revision"] for s in ledger_report.sections(ledger_report.load_state(root), "rsr")}) == 2
+    assert _run(root, audit, tmp_path / "out", "--dry-run") == 0
+    cells = json.loads((tmp_path / "out" / "summary.json").read_text())["splits"]["None"]["cells"]
+    assert all(len(set(c["seeds"])) == len(c["seeds"]) for c in cells)
+    wanted = [c for c in cells if (c["model"], c["block"], c["metric"]) == ("model_a", "mean_per_puzzle", "spearman_rho")]
+    assert sorted((c["data_revision"], c["seeds"]) for c in wanted) == [("rev_v2", [0, 1, 2]), ("rev_v3", [0])]
+    controls = {c["data_revision"]: c["minus_control"]["common_seeds"] for c in wanted}
+    assert controls == {"rev_v2": [0, 1, 2], "rev_v3": [0]}
+
+
+def test_a_duplicate_seed_inside_one_setting_is_refused(rsr, monkeypatch):
+    root, _, _ = rsr
+    real = ledger_report.sections
+
+    def doubled(state, task, **kwargs):                  # the same seed read from a second metrics file
+        out = real(state, task, **kwargs)
+        extra = [dict(r, source_metrics_path=r["source_metrics_path"] + ".copy") for r in out[0]["rows"]
+                 if r["model_key"] == "model_a" and r["run_seed"] == 0]
+        out[0] = dict(out[0], rows=out[0]["rows"] + extra)
+        return out
+
+    monkeypatch.setattr(ledger_report, "sections", doubled)
+    with pytest.raises(LS.SubsetError, match="two valid test sources in one setting"):
+        LS.report_sources(ledger_report.load_state(root), "rsr", ["model_a", "model_b"])
