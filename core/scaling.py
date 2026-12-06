@@ -2388,7 +2388,8 @@ def pilot_grid_identity(record: dict) -> str:
     """What the runs of one learning-rate grid must share: everything but the learning rate and the run name."""
     params = {key: value for key, value in recorded_params(record).items() if key not in ("lr", "run")}
     return sha256_json({"params": params, "resolved_sha256": record["config"]["resolved_sha256"],
-                        "batches_per_epoch": record["config"]["batches_per_epoch"]})
+                        "batches_per_epoch": record["config"]["batches_per_epoch"],
+                        "data_inventory_sha256": record.get("data_inventory_sha256")})   # None: no inventory bound
 
 
 def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> int:
@@ -2410,7 +2411,7 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
         return 1
     if len({pilot_grid_identity(r) for _, r in runs}) != 1:
         out("ERROR: the pilot runs are not one grid (they differ in the resolved config, batches per epoch, "
-            "milestones or other parameters besides the learning rate): " + ", ".join(d.name for d, _ in runs))
+            "data inventory, milestones or other parameters besides the learning rate): " + ", ".join(d.name for d, _ in runs))
         return 1
     unfinished = [d.name for d, _ in runs
                   if (RunFiles(d).marker("train") or {}).get("status") not in ("done", "failed")]

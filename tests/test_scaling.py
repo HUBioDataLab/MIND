@@ -1593,6 +1593,25 @@ def test_pilot_pick_refuses_runs_that_are_not_one_grid(env):
     assert "not one grid" in messages[-1]
 
 
+def test_pilot_pick_refuses_runs_bound_to_different_data_inventories(env):
+    _pilot_run(env, 0.00025, 0.5)
+    _pilot_run(env, 0.0005, 0.4)
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0       # no inventory on either: one grid
+    for lr, digest in ((0.00025, "a" * 64), (0.0005, "b" * 64)):
+        path = env.layout.run_dir(f"pilot6m_s42_lr{lr}", pilot=True) / "run.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "data_inventory_sha256": digest}))
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    assert "not one grid" in messages[-1] and "data inventory" in messages[-1]
+    path = env.layout.run_dir("pilot6m_s42_lr0.0005", pilot=True) / "run.json"      # one bound, one not bound
+    record = json.loads(path.read_text())
+    del record["data_inventory_sha256"]
+    path.write_text(json.dumps(record))
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    path.write_text(json.dumps({**record, "data_inventory_sha256": "a" * 64}))      # the same inventory again
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0
+
+
 # -- resume recovery ---------------------------------------------------------------------------------------------
 
 
