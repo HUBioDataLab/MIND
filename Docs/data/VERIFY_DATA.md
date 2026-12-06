@@ -90,7 +90,8 @@ or lies inside the data root).
   a missing trailing chunk is found only when the chunk numbers have a gap. Treat the tool as a production
   gate only with an expected file and a builder record for every selected prefix.
 - Training discovery and this tool drop staging directories with one rule (`data_loading/chunk_names.py`);
-  training prints a warning, this tool reports `incomplete_build`.
+  training prints a warning, this tool reports `incomplete_build`. A staging directory given directly as `chunk_dir`
+  is refused by training (an error) and reported by this tool as `incomplete_build`.
 - Metadata-only runs trust the sidecars; a truncated chunk file is found only with `--check-payload`
   (graph count) or `--hash` (against a recorded hash). Hashes compare only for chunk files built
   bit-identically; counts, atoms and edges do not depend on that.

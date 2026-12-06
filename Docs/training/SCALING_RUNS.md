@@ -55,7 +55,7 @@ another one.
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
-| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`) | no data check |
+| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
 | `ALLOW_CODE_CHANGE` | `1` lets a snapshot or eval stage continue on a commit other than the one it first started on (the stage is re-pinned and the change is recorded in `stages/<stage>.pin.json`) | refused |
@@ -162,13 +162,14 @@ random-init control uses the existing `RANDOM_INIT` mechanism and has no separat
 ```text
 <outputs root>/scaling/runs/<run>/     (pilot runs: <outputs root>/scaling/pilot/<run>/)
     run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit,
-                          sha256 of the EXPECTED data inventory (a later launch with another inventory is refused)
+                          sha256 of the EXPECTED data inventory (a later launch with another inventory, or a train stage without one, is refused)
     driver.lock           held (flock) by the one live driver of the run; a second driver exits at once
     state.json            driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
     driver.json           driver identity (pid, pgid, session, start time, boot id, PID namespace, host, uid, argv)
     manifest.json         run manifest: run id, command, config sha256, git commit of this attempt (run_git_commit:
                           of the creation), seed, lr, epochs, milestones,
-                          expected steps, first step of this attempt, GPU index and UUID, worker identity, output
+                          expected steps, first step of this attempt, csv_first_version (first CSV log directory of
+                          this attempt), GPU index and UUID, worker identity, output
                           directory, log path, start time, source_checkpoint (CKPT) and resumes (one entry per resume:
                           kind, path, sha256, completed epochs, step, random state, forced checks, superseded files,
                           previous log and worker)
@@ -255,11 +256,14 @@ parameter set, with nothing forced, its sha256 must equal its ready marker, and 
 If the newest one fails, the resume is refused and an older checkpoint is not used in its place. Without any
 epoch-boundary checkpoint the preflight says so; `RUN=<new id>` then starts from scratch (an existing run directory
 is never overwritten). A train stage that failed on non-finite values is not resumed (it would replay the same
-steps). The driver re-checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
+steps). The driver takes the run lock and resolves the resume plan again (a newer checkpoint written since the
+preflight changes the plan, and a start from the old plan is refused with nothing written), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
 `last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted
 attempt to `train/superseded/attempt-<n>/`, starts the trainer with `--ckpt-path`, and appends the resume to the
-manifest. The CSV log of the new attempt is a new `version_<n>`; rows that the interrupted attempt logged after the
-resume point stay in its version. `RESUME=no` refuses the interrupted run instead.
+manifest. The CSV log of the new attempt is a new `version_<n>` (recorded as `csv_first_version` before the trainer
+starts); rows that the interrupted attempt logged after the resume point stay in its version. The last step and the
+terminal validation are read from the versions of the current attempt only: a validation of an earlier attempt does
+not pass this one. `RESUME=no` refuses the interrupted run instead.
 
 **Continuing from a given checkpoint (`CKPT`).** `CKPT` starts a new run that continues from any full-state
 checkpoint whose architecture equals the selected size config; `EPOCHS` is the total target, so a checkpoint after
@@ -318,7 +322,8 @@ make scale-pilot-pick SIZE=30m SEED=42
 `scale-pilot` runs the same preflight for every learning rate (all GPUs checked together; leaving no GPU free only prints a warning),
 then starts one driver per run with `STAGES=train`; each run has its own directory under `scaling/pilot/` and its
 own manifest (`pilot30m_s42_lr<lr>`). `scale-pilot-pick` starts nothing: it requires a finished train stage for
-every pilot run of the size and seed, ranks them with `core.scale_pilot_summary` (unflagged runs first, then the
+every pilot run of the size and seed, requires one grid (same parameters, resolved config, batches per epoch and data
+inventory besides the learning rate), ranks them with `core.scale_pilot_summary` (unflagged runs first, then the
 final validation loss, then the lower learning rate, so ties go to the lower learning rate) and prints
 `CHOSEN_LR <lr>`. It exits 1 when a run is unfinished or every run is flagged, and 3 when the chosen learning rate is
 the smallest or largest of a grid of three or more (extend the grid).
