@@ -541,7 +541,11 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
 - Pretraining-overlap subsets (`downstream/ledger_subsets.py`, CPU, nothing is re-run): rescores the saved test
   predictions of the rows the report shows on the test targets (RSR puzzles, RNAs of RNA-ligand pairs) that have no
   pretraining chain at sequence identity >= `--level` in any pretraining split, according to an exhaustive
-  `downstream.common.sequence_leakage` screen of the targets against the models' pretraining plan:
+  `downstream.common.sequence_leakage` screen of the targets against the models' pretraining plan. The screen must be
+  `exhaustive` and carry `min_coverage` in (0, 1], its `levels`, the query count and the corpus record (`plan`, `chains`,
+  `chains_by_split`: counts add up, hits name only splits of that corpus); a screen missing any of these, or a model whose
+  card lacks the RNA domain, is refused. Which corpus a model was trained on is not recorded in the ledger: the user picks
+  the screen that matches the models' pretraining plan, and the corpus record is copied into every row:
 
   ```bash
   MIND_RESULTS_ROOT=<results root> CUDA_VISIBLE_DEVICES="" python -m downstream.ledger_subsets --task rsr \

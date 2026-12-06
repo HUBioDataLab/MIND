@@ -25,7 +25,10 @@ def _levels(**hits):
     return {key: hits.get(key, []) for key in ("1.00", "0.90", "0.80", "0.70")}
 
 
-def _audit(path, *, mode="exhaustive", drop=(), all_hit=False):
+CORPUS = {"plan": "/data/rna/plan.csv", "chains": 12, "chains_by_split": {"train": 8, "val": 2, "test": 2}}
+
+
+def _audit(path, *, mode="exhaustive", drop=(), all_hit=False, change=None):
     rows = [{"query": "test|p18|v0|full", "splits_by_level": _levels(**{"1.00": ["train"], "0.90": ["train"],
                                                                          "0.80": ["train"], "0.70": ["train"]})},
             {"query": "test|p19|v0|full", "splits_by_level": _levels(**{"0.80": ["test"], "0.70": ["test"]})},
@@ -36,7 +39,9 @@ def _audit(path, *, mode="exhaustive", drop=(), all_hit=False):
         for row in rows:
             row["splits_by_level"]["0.80"] = ["train"]
     rows = [row for row in rows if row["query"].split("|")[1] not in drop or not row["query"].startswith("test|")]
-    path.write_text(json.dumps({"mode": mode, "min_coverage": 0.9, "rows": rows}))
+    record = {"mode": mode, "min_coverage": 0.9, "levels": [1.0, 0.9, 0.8, 0.7], "queries": len(rows),
+              "reference_audit": dict(CORPUS), "rows": rows}
+    path.write_text(json.dumps(change(record) if change else record))
     return path
 
 
@@ -252,7 +257,10 @@ def test_pair_results_are_rescored_per_split_tag(pair_results, tmp_path):
             (("A", {"0.90": ["train"], "0.80": ["train"]}), ("B", {"0.80": ["val"]}), ("C", {}), ("D", {}),
              ("E", {}), ("F", {}))]
     audit = tmp_path / "audit.json"
-    audit.write_text(json.dumps({"summary": {"mode": "exhaustive", "min_coverage": 0.9}, "rows": rows}))
+    audit.write_text(json.dumps({"summary": {"mode": "exhaustive", "min_coverage": 0.9, "queries": len(rows),
+                                             "levels": ["1.00", "0.90", "0.80", "0.70"], "reference_chains": 12,
+                                             "reference_by_split": CORPUS["chains_by_split"]},
+                                 "reference": CORPUS, "rows": rows}))
     sections = len(ledger_report.sections(ledger_report.load_state(root), "rnalig_robin"))
     assert LS.main(["--results-root", str(root), "--task", "rnalig_robin", "--audit", str(audit), "--level", "0.9",
                     "--models", "snap", "--n-boot", "50", "--output-dir", str(tmp_path / "out")]) == 0
@@ -372,3 +380,50 @@ def test_exchanged_puzzle_ids_in_the_predictions_are_refused_although_full_scala
     with pytest.raises(LS.SubsetError, match=r"puzzle p2[01] spearman_rho is .*do not belong to the recorded puzzles"):
         _run(root, audit, tmp_path / "out")
     assert ledger.verify(root) == before and not (tmp_path / "out").exists()
+
+
+def _pop(key):
+    return lambda record: {k: v for k, v in record.items() if k != key}
+
+
+def _set(**fields):
+    return lambda record: {**record, **fields}
+
+
+@pytest.mark.parametrize("name, change, message", [
+    ("no_coverage", _pop("min_coverage"), "'min_coverage' must be a number in"),
+    ("zero_coverage", _set(min_coverage=0), "'min_coverage' must be a number in"),
+    ("no_corpus", _pop("reference_audit"), "no 'reference_audit' / 'reference' record"),
+    ("empty_corpus", _set(reference_audit={}), "corpus record needs a 'plan' path"),
+    ("corpus_sum", _set(reference_audit={**CORPUS, "chains": 13}), "corpus record needs a 'plan' path"),
+    ("corpus_split", _set(reference_audit={**CORPUS, "chains_by_split": {"train": 12, "dev": 0}}),
+     "corpus record needs a 'plan' path"),
+    ("no_levels", _pop("levels"), "'levels' must be the non-empty list"),
+    ("other_levels", _set(levels=[1.0, 0.9, 0.8]), "has levels"),
+    ("query_count", _set(queries=3), "declares 3 queries but has"),
+    ("hit_split", lambda r: {**r, "reference_audit": {"plan": "p", "chains": 10, "chains_by_split": {"train": 10}}},
+     "not a list of splits of the screened corpus"),
+])
+def test_a_malformed_or_corpus_less_audit_is_refused(rsr, tmp_path, name, change, message):
+    root, _, _ = rsr
+    audit = _audit(tmp_path / f"{name}.json", change=change)
+    before = ledger.verify(root)
+    with pytest.raises(LS.SubsetError, match=message):
+        _run(root, audit, tmp_path / "out")
+    assert ledger.verify(root) == before and not (tmp_path / "out").exists()
+
+
+def test_a_model_without_the_rna_domain_is_not_screened_against_an_rna_corpus(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    card(outputs, "model_b", SHA_B)
+    for model in ("model_a", "model_b"):  # model_b: a protein-only pretraining
+        path = outputs / "models" / model / "card.json"
+        record = json.loads(path.read_text())
+        record["domains"] = ["pdb"] if model == "model_b" else record["domains"]
+        path.write_text(json.dumps(record))
+        for seed in (0, 1, 2):
+            _rsr_run(outputs, model, seed, SHA_A if model == "model_a" else SHA_B, 0.5)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    with pytest.raises(LS.SubsetError, match=r"model 'model_b' was pretrained on domains \['pdb'\], not RNA"):
+        _run(root, _audit(tmp_path / "audit.json"), tmp_path / "out")

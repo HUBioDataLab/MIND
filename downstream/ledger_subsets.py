@@ -56,7 +56,7 @@ from scipy.stats import rankdata
 
 from downstream import ledger, ledger_compare, ledger_report
 from downstream.common import metrics as M
-from downstream.common.sequence_leakage import level_key
+from downstream.common.sequence_leakage import SPLITS, level_key
 
 REPRODUCE_TOLERANCE = 1e-6
 DEFAULT_N_BOOT = 2000
@@ -82,25 +82,76 @@ class SubsetError(RuntimeError):
 # Audit and subset
 # ---------------------------------------------------------------------------------------------------------
 
+def _audit_field(data: dict, summary: dict, key: str, path: Path):
+    """``key`` from the top level or the ``summary`` of the screen; a value present in both must agree."""
+    if key in data and key in summary and data[key] != summary[key]:
+        raise SubsetError(f"{path}: {key!r} is {data[key]!r} at the top level and {summary[key]!r} in 'summary'")
+    return data[key] if key in data else summary.get(key)
+
+
 def load_audit(path: Path) -> dict:
-    """Rows, mode, coverage and sha256 of a sequence-screen JSON; a heuristic or malformed screen raises."""
+    """Rows, mode, coverage, levels, corpus and sha256 of a sequence-screen JSON; any missing or inconsistent field raises.
+
+    The screen must say what it screened against: an exhaustive mode, a ``min_coverage`` in (0, 1], the levels of every
+    row, the number of queries and the pretraining corpus (``plan`` path, ``chains`` and ``chains_by_split`` of
+    ``reference_audit`` / ``reference``; the counts must add up, and a hit may name only a split of that corpus).
+    """
     path = Path(path)
     data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise SubsetError(f"{path}: the screen is not a JSON object")
     summary = data.get("summary") or {}
-    mode = data.get("mode", summary.get("mode"))
+    mode = _audit_field(data, summary, "mode", path)
     if mode != "exhaustive":
         raise SubsetError(f"{path}: screen mode is {mode!r}; only an exhaustive screen can show that a target has no hit")
+    coverage = _audit_field(data, summary, "min_coverage", path)
+    if isinstance(coverage, bool) or not isinstance(coverage, (int, float)) or not 0 < coverage <= 1:
+        raise SubsetError(f"{path}: 'min_coverage' must be a number in (0, 1], got {coverage!r}")
+    levels = _audit_field(data, summary, "levels", path)
+    if not isinstance(levels, list) or not levels:
+        raise SubsetError(f"{path}: 'levels' must be the non-empty list of screened identity levels, got {levels!r}")
+    try:
+        level_keys = {level_key(float(level)) for level in levels}
+    except (TypeError, ValueError) as exc:
+        raise SubsetError(f"{path}: 'levels' {levels!r} are not identity levels ({exc})") from exc
     rows = data.get("rows")
     if not isinstance(rows, list) or not rows:
         raise SubsetError(f"{path}: no 'rows' list of screened queries")
+    queries_declared = _audit_field(data, summary, "queries", path)
+    if queries_declared != len(rows):
+        raise SubsetError(f"{path}: the screen declares {queries_declared!r} queries but has {len(rows)} rows")
+    corpus = data.get("reference_audit", data.get("reference"))
+    if not isinstance(corpus, dict):
+        raise SubsetError(f"{path}: no 'reference_audit' / 'reference' record naming the pretraining corpus screened against")
+    by_split = corpus.get("chains_by_split")
+    if (not isinstance(corpus.get("plan"), str) or not corpus["plan"] or not isinstance(by_split, dict)
+            or not by_split or set(by_split) - set(SPLITS)
+            or any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in by_split.values())
+            or isinstance(corpus.get("chains"), bool) or corpus.get("chains") != sum(by_split.values())
+            or corpus["chains"] <= 0):
+        raise SubsetError(f"{path}: the corpus record needs a 'plan' path and 'chains' equal to the positive sum of "
+                          f"'chains_by_split' over {SPLITS}, got {corpus!r}")
+    for key, value in (("reference_chains", corpus["chains"]), ("reference_by_split", by_split)):
+        if key in summary and summary[key] != value:
+            raise SubsetError(f"{path}: summary {key} {summary[key]!r} differs from the corpus record {value!r}")
+    present = {name for name, n in by_split.items() if n}
     for row in rows:
-        if not isinstance(row.get("query"), str) or not isinstance(row.get("splits_by_level"), dict):
-            raise SubsetError(f"{path}: every row needs 'query' and 'splits_by_level', got keys {sorted(row)}")
+        if not isinstance(row, dict) or not isinstance(row.get("query"), str) or not isinstance(row.get("splits_by_level"), dict):
+            raise SubsetError(f"{path}: every row needs 'query' and 'splits_by_level', got "
+                              f"{sorted(row) if isinstance(row, dict) else type(row).__name__}")
+        hits = row["splits_by_level"]
+        if set(hits) != level_keys:
+            raise SubsetError(f"{path}: query {row['query']!r} has levels {sorted(hits)}, the screen declares {sorted(level_keys)}")
+        for level, splits in hits.items():
+            if not isinstance(splits, list) or set(splits) - present:
+                raise SubsetError(f"{path}: query {row['query']!r} level {level}: hit splits {splits!r} are not a list of "
+                                  f"splits of the screened corpus {sorted(present)}")
     queries = [row["query"] for row in rows]
     if len(set(queries)) != len(queries):
         raise SubsetError(f"{path}: repeated query ids")
-    return {"path": str(path.resolve()), "sha256": ledger.sha256_path(path), "mode": mode,
-            "min_coverage": data.get("min_coverage", summary.get("min_coverage")), "rows": rows}
+    return {"path": str(path.resolve()), "sha256": ledger.sha256_path(path), "mode": mode, "min_coverage": coverage,
+            "levels": sorted(level_keys), "corpus": {"plan": corpus["plan"], "chains": corpus["chains"],
+                                                      "chains_by_split": dict(by_split)}, "rows": rows}
 
 
 def subset_name(level: float) -> str:
@@ -367,6 +418,10 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
     catalog = state["catalog"]
     if ledger.task_spec(catalog, task)["kind"] != kind:
         raise SubsetError(f"task {task!r} has kind {ledger.task_spec(catalog, task)['kind']!r}, expected {kind!r}")
+    for record in state["models"]:  # the screen covers RNA pretraining chains: a model without the RNA domain has none
+        if record["model_key"] in models and "rna" not in (record.get("domains") or []):
+            raise SubsetError(f"model {record['model_key']!r} was pretrained on domains {record.get('domains')}, not RNA: "
+                              f"the RNA corpus screen {audit['path']} does not describe its pretraining data")
     raw = {row["row_id"]: row for row in ledger.read_records(root, "measurements")}
     sources = report_sources(state, task, models)
     groups = defaultdict(list)  # split tag -> sources (one test set each)
@@ -374,7 +429,7 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
         source.update(load_predictions(source, task))
         groups[source["split_tag"]].append(source)
     rows, summary = [], {"task": task, "eval_split": name, "level": level, "query_prefix": prefix, "audit": {
-        k: audit[k] for k in ("path", "sha256", "mode", "min_coverage")}, "removed_targets": {
+        k: audit[k] for k in ("path", "sha256", "mode", "min_coverage", "levels", "corpus")}, "removed_targets": {
         t: [{"query": q, "splits": s} for q, s in hits] for t, hits in sorted(removed.items())},
         "n_boot": n_boot, "rng_seed": rng_seed, "designs": {d: DESIGN_TEXT[d] for d in DESIGNS[kind]},
         "control": control, "splits": {}}
@@ -402,9 +457,10 @@ def rescore(root: Path, *, task: str, audit_path: Path, level: float, models: li
         definition = {
             "name": name, "level": level, "any_pretraining_split": True, "query_prefix": prefix,
             "rule": (f"test targets with no pretraining chain (train, val or test split) at sequence identity >= {level} "
-                     f"(coverage >= {audit['min_coverage']}, {audit['mode']} screen)"),
+                     f"(coverage >= {audit['min_coverage']}, {audit['mode']} screen of {audit['corpus']['chains']} chains, "
+                     f"{audit['corpus']['chains_by_split']})"),
             "audit_path": audit["path"], "audit_sha256": audit["sha256"], "audit_mode": audit["mode"],
-            "audit_min_coverage": audit["min_coverage"], "kept_targets": kept,
+            "audit_min_coverage": audit["min_coverage"], "audit_corpus": audit["corpus"], "kept_targets": kept,
             "removed_targets": sorted(set(present) - set(kept)), "n_targets_full": len(present),
             "n_samples_full": int(mask.size), "n_samples_kept": int(mask.sum()), "equals_full_set": bool(mask.all()),
             "bootstrap": {"n_boot": n_boot, "rng_seed": rng_seed, "designs": {d: DESIGN_TEXT[d] for d in DESIGNS[kind]}},
