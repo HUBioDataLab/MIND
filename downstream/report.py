@@ -85,6 +85,13 @@ THERMOSTABILITY_LITERATURE_NOTE = (
 REGRESSION_LITERATURE = {"lba": ("test RMSE", "test_rmse", LBA_LITERATURE_NOTE),
                          "thermostability": ("Spearman rho", "test_spearman_rho", THERMOSTABILITY_LITERATURE_NOTE)}
 REGRESSION_TASKS = tuple(REGRESSION_LITERATURE)
+# task -> protocol sentence under the table, where the headline metric and the selection metric differ
+REGRESSION_PROTOCOL_NOTES = {
+    "thermostability": (
+        "Protocol: the headline is the test Spearman rho, but the epoch of every head and fine-tune is chosen by the "
+        "validation RMSE (degrees Celsius; the target is fitted standardized with the train mean and std), not by "
+        "Spearman rho. LBA, whose headline is its RMSE, is fitted on raw pK without standardisation."),
+}
 # ATOM3D RSR, test split, Table 8 of arXiv 2012.04035v4 (transcribed by hand from the PDF; check before citing):
 # (model, Spearman mean per puzzle, Spearman global, Pearson mean per puzzle, Pearson global). 3DCNN and GNN are trained
 # from scratch on RSR; Rosetta is a scoring function. Top-1 loss is not reported by ATOM3D.
@@ -366,7 +373,9 @@ def regression_markdown(task: str, rows: list) -> str:
         for reason, count in sorted(row.get("test_correlation_undefined", {}).items()):
             notes.append(f"Correlation undefined ({reason}) in {count} of {len(row['seeds'])} seeds for "
                          f"{row['model_id']} / {row['protocol']}; RMSE and MAE are still reported.")
-    return "\n".join(lines) + "\n\n" + task_note + "\n" + "".join(f"\n{note}\n" for note in notes)
+    protocol = REGRESSION_PROTOCOL_NOTES.get(task)
+    return ("\n".join(lines) + "\n\n" + task_note + "\n" + (f"\n{protocol}\n" if protocol else "")
+            + "".join(f"\n{note}\n" for note in notes))
 
 
 def multiclass_markdown(task: str, rows: list) -> str:

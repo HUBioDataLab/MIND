@@ -579,6 +579,7 @@ def test_probe_fits_standardized_tm_and_reports_celsius_metrics_and_literature_t
     assert "| SaProt 650M | literature | - | - | - | 0.724 | - |" in table
     assert "| ESM-2 650M | literature | - | - | - | 0.680 | - |" in table and "5,310 / 706 / 706" in table
     assert "5,056 / 639 / 1,336" in table and "not re-checked here" in table
+    assert "headline is the test Spearman rho" in table and "chosen by the validation RMSE" in table
     literature = json.loads((outputs / "downstream" / "thermostability" / "results.json").read_text())["literature"]
     assert {entry["model"]: entry["test_spearman_rho"] for entry in literature}["SaProt 35M"] == 0.692
 
