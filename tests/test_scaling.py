@@ -1702,3 +1702,34 @@ def test_every_attempt_records_its_own_commit_in_the_manifest(env, monkeypatch):
     assert manifest["run_git_commit"] == "c0ffee"
     assert manifest["resumes"][0]["git_commit"] == "deadbeef"
     assert any("WARNING: this attempt runs commit deadbeef" in m for m in messages)
+
+
+# -- the plan is re-resolved under the driver lock --------------------------------------------------------------
+
+
+def _advance_to_epoch(train, completed):
+    """What another attempt leaves behind when it reaches ``completed`` epochs: a resume checkpoint and its marker."""
+    name = train / f"resume-epoch-{completed:03d}"
+    name.with_suffix(".ckpt").write_text(json.dumps({"epoch": completed - 1, "global_step": completed * BATCHES,
+                                                     "completed": completed}))
+    name.with_suffix(".ready.json").write_text(json.dumps({
+        "checkpoint": name.name + ".ckpt", "completed_epochs": completed, "global_step": completed * BATCHES,
+        "sha256": scaling.sha256_file(name.with_suffix(".ckpt"))}))
+
+
+def test_a_driver_with_a_stale_resume_plan_is_refused_under_the_lock(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch, epochs=6, crash_after=3, milestones="1", resume_every=2)
+    train = request.files.train_dir
+    delayed = env.request(epochs=6, milestones="1", resume_every=2)
+    check = env.preflight(delayed)
+    assert check.ok and check.resume["completed_epochs"] == 2, check.text()
+    delayed.resume_source = check.resume                              # the plan of the preflight: epoch 2
+    _advance_to_epoch(train, 4)                                       # another attempt reached epoch 4 meanwhile
+    manifest_before = request.files.manifest_json.read_text()
+    messages = []
+    driver = scaling.Driver(delayed, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
+    assert driver.run() == 1, messages
+    reason = request.files.marker("train")["reason"]
+    assert "resume plan changed" in reason and "nothing was started" in reason
+    assert request.files.manifest_json.read_text() == manifest_before and not (train / "superseded").exists()
+    assert not any("started train" in m for m in messages)

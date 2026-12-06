@@ -1218,6 +1218,16 @@ def _resume_plan(source, kind: str, forced: dict) -> dict:
     return {**source.record(), "kind": kind, "forced": forced, "notes": list(source.notes)}
 
 
+def _plan_identity(plan: Optional[dict]) -> Optional[tuple]:
+    return None if plan is None else tuple(plan.get(key) for key in ("kind", "path", "sha256", "completed_epochs",
+                                                                      "global_step"))
+
+
+def _plan_text(plan: Optional[dict]) -> str:
+    return "a start from scratch" if plan is None else (f"{plan['kind']} {plan['path']} at {plan['completed_epochs']} "
+                                                         "completed epochs")
+
+
 def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tuple[Optional[dict], list]:
     """(plan, problems) of where the train stage continues from; a None plan trains from scratch.
 
@@ -1836,6 +1846,14 @@ class Driver:
         busy = train_dir_busy(files)
         if busy:
             return busy + ["nothing was started"], {}
+        # the preflight plan may be old: another attempt can have written newer checkpoints since; resolve it again
+        # here, under the driver lock and before any write, and refuse a start from a plan that no longer holds
+        fresh, problems = plan_resume(self.request, config, self.commands)
+        if problems:
+            return problems + ["nothing was started"], {}
+        if _plan_identity(fresh) != _plan_identity(source):
+            return [f"the resume plan changed after the preflight (planned {_plan_text(source)}, now "
+                    f"{_plan_text(fresh)}); nothing was started; run the command again"], {}
         commit, dirty = self.commands.git_state()           # the commit of this attempt, not only of the creation
         if commit != self.record["git_commit"]:
             self.say(f"WARNING: this attempt runs commit {commit}; the run was created on "
