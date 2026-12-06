@@ -160,7 +160,7 @@ def test_report_keeps_full_set_cells_and_sections_and_shows_subset_rows_beside_t
     assert subset and all("rescored" in p["ci_reason"] for p in subset)
 
 
-def test_dry_run_appends_nothing_and_a_second_run_is_refused(rsr, tmp_path):
+def test_dry_run_appends_nothing_and_an_identical_repeat_is_idempotent(rsr, tmp_path):
     root, _, audit = rsr
     before = ledger.verify(root)
     assert _run(root, audit, tmp_path / "dry", "--dry-run") == 0
@@ -169,9 +169,11 @@ def test_dry_run_appends_nothing_and_a_second_run_is_refused(rsr, tmp_path):
         _run(root, audit, tmp_path / "dry")
     assert _run(root, audit, tmp_path / "out") == 0
     after = ledger.verify(root)
-    with pytest.raises(LS.SubsetError, match="already have test_nonoverlap_ge80 rows"):
-        _run(root, audit, tmp_path / "again")
-    assert ledger.verify(root) == after
+    assert after != before
+    assert _run(root, audit, tmp_path / "again") == 0   # every parent is complete and matches: nothing is appended
+    assert ledger.verify(root) == after and len(ledger.read_records(root, "ingests")) == 2
+    summary = json.loads((tmp_path / "again" / "summary.json").read_text())
+    assert summary["rows_new"] == 0 and summary["parents_already_rescored"] == 6 and summary["rows"] == 42
 
 
 @pytest.mark.parametrize("change, message", [
@@ -427,3 +429,66 @@ def test_a_model_without_the_rna_domain_is_not_screened_against_an_rna_corpus(tm
     ledger.ingest(root, outputs_root=outputs, command="test")
     with pytest.raises(LS.SubsetError, match=r"model 'model_b' was pretrained on domains \['pdb'\], not RNA"):
         _run(root, _audit(tmp_path / "audit.json"), tmp_path / "out")
+
+
+def _ingest_new_parent(root, tmp_path):
+    """A fourth model_a seed of the same setting, added after the first rescoring."""
+    second = tmp_path / "outputs_new"
+    card(second, "model_a", SHA_A)
+    card(second, "model_b", SHA_B)
+    for model, sha, quality in (("model_a", SHA_A, 0.5), ("model_b", SHA_B, 0.2)):
+        _rsr_run(second, model, 3, sha, quality)
+    ledger.ingest(root, outputs_root=second, command="test")
+
+
+def test_a_repeat_after_new_parents_appends_only_the_new_ones(rsr, tmp_path):
+    root, _, audit = rsr
+    assert _run(root, audit, tmp_path / "first") == 0
+    _ingest_new_parent(root, tmp_path)
+    before = ledger.read_records(root, "measurements")
+    assert _run(root, audit, tmp_path / "second") == 0
+    added = ledger.read_records(root, "measurements")[len(before):]
+    assert len(added) == 2 * 7 and {r["run_seed"] for r in added} == {3}
+    assert len(_subset_rows(root)) == 2 * 4 * 7 and ledger.verify(root)
+    assert ledger.read_records(root, "ingests")[-1]["rows_added"] == len(added)
+    assert _run(root, audit, tmp_path / "third") == 0
+    assert len(ledger.read_records(root, "measurements")) == len(before) + len(added)
+
+
+def test_another_audit_for_the_same_level_refuses_the_run_before_any_output(rsr, tmp_path):
+    root, _, audit = rsr
+    assert _run(root, audit, tmp_path / "first") == 0
+    _ingest_new_parent(root, tmp_path)
+    other = _audit(tmp_path / "other.json", change=_set(note="same screen, other file"))   # another sha256
+    path = root / "ledger" / "measurements.jsonl"
+    size = path.stat().st_size
+    with pytest.raises(LS.SubsetError, match=r"already have test_nonoverlap_ge80 rows that do not match.*nothing is written"):
+        _run(root, other, tmp_path / "second")
+    assert path.stat().st_size == size and not (tmp_path / "second").exists()
+
+
+@pytest.mark.parametrize("damage", ["incomplete", "other_value", "duplicate", "other_predictions"])
+def test_plan_append_skips_complete_parents_and_rejects_the_others(rsr, tmp_path, damage):
+    root, _, audit = rsr
+    result = LS.rescore(root, task="rsr", audit_path=audit, level=0.8, models=["model_a", "model_b"],
+                        query_prefix=None, n_boot=20, rng_seed=0, control=None)
+    rows = result["rows"]
+    stored = [dict(r, row_id=f"id{i}") for i, r in enumerate(json.loads(json.dumps(rows)))]
+    assert LS.plan_append([], rows, "test_nonoverlap_ge80") == (rows, [])
+    new, skipped = LS.plan_append(stored, rows, "test_nonoverlap_ge80")      # everything stored: a pure repeat
+    assert new == [] and len(skipped) == 6
+    victim = stored[0]
+    if damage == "incomplete":
+        stored.remove(victim)
+    elif damage == "other_value":
+        victim["value"] += 0.01
+    elif damage == "duplicate":
+        stored.append(dict(victim, row_id="again"))
+    else:
+        victim["source_metrics_sha256"] = "e" * 64
+    with pytest.raises(LS.SubsetError, match="rows that do not match this rescoring"):
+        LS.plan_append(stored, rows, "test_nonoverlap_ge80")
+    kept = [r for r in stored if r["rescored_subset"]["parent_metrics_path"] != victim["rescored_subset"]["parent_metrics_path"]]
+    new, skipped = LS.plan_append(kept, rows, "test_nonoverlap_ge80")        # the damaged parent is simply new
+    assert len(skipped) == 5 and {r["rescored_subset"]["parent_metrics_path"] for r in new} == {
+        victim["rescored_subset"]["parent_metrics_path"]}

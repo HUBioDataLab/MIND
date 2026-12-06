@@ -557,9 +557,14 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   (`--query-prefix` overrides). Rows go to the eval split `test_nonoverlap_ge<100 x level>` with the same metrics as the
   full test split; each names its predictions file as source and its parent `metrics.json`, audit sha256, rule and
   kept/removed targets in `rescored_subset`, and sits in the parent's "Setting" section marked ◊ (footnote with the
-  subset), never in a full-set cell; `ledger_compare` gives these cells no interval. Nothing is written unless every
-  parent is unchanged since ingestion, its predictions reproduce the recorded full-test values, every test target is in
-  the screen, the subset is not empty and the parent has no rows of that eval split yet. The 95 % intervals (per seed in
+  subset), never in a full-set cell; `ledger_compare` gives these cells no interval. The command first computes
+  everything; a refusal (a parent changed since ingestion, predictions that do not reproduce the recorded full-test values
+  and per-puzzle record, a target missing from the screen, an empty subset, a bad screen, or stored rows of the eval split
+  that are incomplete or differ from the new ones) happens before the output directory or the ledger is touched. A
+  parent whose rows of the eval split are all stored and identical is skipped, so a repeat is idempotent and, after new
+  parents were ingested, appends only theirs; the summary always covers all sources and states how many rows were new.
+  Only a concurrent writer that stores conflicting rows between the check and the append can still leave a summary
+  without the matching rows (the append repeats the check under the ledger lock and raises). The 95 % intervals (per seed in
   the row context; seed means and model minus control in `<output dir>/summary.md|json`) resample candidate structures
   within each kept puzzle (RSR), or test pairs and, as the cluster interval, whole RNAs (RNA-ligand). The heads were
   trained and selected on the full train and validation splits; only the test targets are restricted. The models'

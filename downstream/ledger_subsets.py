@@ -25,8 +25,10 @@ rows in the parent's "Setting" section without changing that section's data fing
 ``rescored_subset`` sees them as a separate setting, never inside a full-set cell. ``recomputed_from`` repeats the
 predictions file, and ``context.bootstrap`` holds the per-seed 95 % intervals. Sources are the rows the report shows
 (valid status, newest per seed). Before anything is written each parent must still have the hash recorded at ingestion
-and its predictions must reproduce every recorded full-test value of the evaluated blocks (``REPRODUCE_TOLERANCE``); a
-parent that already has rows of this eval split is refused.
+and its predictions must reproduce every recorded full-test value of the evaluated blocks (``REPRODUCE_TOLERANCE``).
+Repeat: a parent whose rows of this eval split are all in the ledger and match the new ones (same audit, subset, bootstrap
+design, values) is skipped, the others are appended; a parent with incomplete or different rows refuses the whole run before
+the output directory or the ledger is touched.
 
 Bootstrap (percentile 95 % interval; resample indices from ``numpy.random.default_rng(rng_seed)``, drawn afresh for every
 (split tag, design, subset) and shared by all models and seeds of that split, so intervals are paired):
@@ -620,23 +622,70 @@ def summary_markdown(summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def append_rows(root: Path, result: dict, *, command: str, catalog: dict) -> dict:
-    """Append the rows and one ingest record under the ledger lock; a source already rescored for the split raises."""
-    rows = result["rows"]
+def _parent_key(row: dict) -> tuple:
+    return row["rescored_subset"]["parent_metrics_path"], row["rescored_subset"]["parent_metrics_sha256"]
+
+
+def plan_append(existing: list, rows: list, name: str) -> tuple[list, list]:
+    """``(rows to append, parents already rescored)``; raises if a parent has rows that do not match the new ones.
+
+    A parent whose rows of this eval split are all in the ledger, with the same predictions file, audit, subset,
+    bootstrap design and values, is skipped (a repeat is idempotent). A parent with only some of its rows, duplicated
+    rows, or rows that differ from the new ones is a conflict: nothing is appended for any parent.
+    """
+    old, new = defaultdict(lambda: defaultdict(list)), defaultdict(dict)
+    for row in existing:
+        if row["eval_split"] == name and row.get("rescored_subset"):
+            old[_parent_key(row)][row["subset"], row["metric"]].append(row)
+    for row in rows:
+        new[_parent_key(row)][row["subset"], row["metric"]] = row
+    problems, skipped = [], []
+    for parent, wanted in new.items():
+        if parent not in old:
+            continue
+        found = old[parent]
+        reason = None
+        if set(found) != set(wanted):
+            reason = (f"incomplete: the ledger has {sorted(set(found))}, a rescoring gives {sorted(set(wanted))}")
+        elif any(len(rows_) > 1 for rows_ in found.values()):
+            reason = "the ledger has several rows for one (subset, metric)"
+        else:
+            for key, row in wanted.items():
+                (have,) = found[key]
+                if (have["rescored_subset"] != row["rescored_subset"]
+                        or have["source_metrics_sha256"] != row["source_metrics_sha256"]
+                        or have["model_key"] != row["model_key"] or have["run_seed"] != row["run_seed"]
+                        or not _same_number(row["value"], have["value"])):
+                    reason = (f"{key} differs (stored value {have['value']}, new {row['value']}, or another audit, "
+                              "subset, predictions file or bootstrap design)")
+                    break
+        if reason:
+            problems.append(f"{parent[0]}: {reason}")
+        else:
+            skipped.append(parent)
+    if problems:
+        raise SubsetError(f"{len(problems)} source(s) already have {name} rows that do not match this rescoring, "
+                          f"e.g. {problems[0]}; nothing is written")
+    return [row for row in rows if _parent_key(row) not in skipped], skipped
+
+
+def append_rows(root: Path, result: dict, *, command: str, catalog: dict) -> Optional[dict]:
+    """Append the rows of the parents not yet rescored and one ingest record under the ledger lock.
+
+    The plan is made again under the lock; ``None`` is returned (nothing appended) when every parent is already there.
+    """
     name = result["summary"]["eval_split"]
     with ledger._locked(root):
-        existing = ledger._read_locked(root, "measurements")
-        parent = lambda r: (r["rescored_subset"]["parent_metrics_path"], r["rescored_subset"]["parent_metrics_sha256"])  # noqa: E731
-        done = {parent(r) for r in existing if r["eval_split"] == name and r.get("rescored_subset")}
-        clash = sorted({parent(r)[0] for r in rows if parent(r) in done})
-        if clash:
-            raise SubsetError(f"{len(clash)} source(s) already have {name} rows, e.g. {clash[0]}; nothing written")
+        rows, _ = plan_append(ledger._read_locked(root, "measurements"), result["rows"], name)
+        if not rows:
+            return None
         ingest_id, stamp = str(uuid.uuid4()), ledger.now_utc()
         for row in rows:
             row.update(row_id=str(uuid.uuid4()), ingest_id=ingest_id, ingested_utc=stamp)
+        parents = {_parent_key(row) for row in rows}
         record = {"ingest_id": ingest_id, "started_utc": stamp, "finished_utc": ledger.now_utc(), "command": command,
                   "code_git": ledger._code_git(), "outputs_root": None, "eval_dirs": [],
-                  "files_seen": len(result["sources"]), "rows_added": len(rows), "models_added": [],
+                  "files_seen": len(parents), "rows_added": len(rows), "models_added": [],
                   "files_skipped_same_sha": 0, "embedding_sets": [], "catalog_sha256": catalog["sha256"],
                   "note": (f"{result['summary']['task']} {name}: stored test predictions rescored on the targets without "
                            f"pretraining overlap (audit sha256 {result['summary']['audit']['sha256']})")}
@@ -668,18 +717,26 @@ def main(argv=None) -> int:
     result = rescore(root, task=args.task, audit_path=args.audit, level=args.level, models=list(args.models),
                      query_prefix=args.query_prefix, n_boot=args.n_boot, rng_seed=args.rng_seed, control=args.control)
     command = " ".join(["python", "-m", "downstream.ledger_subsets", *(sys.argv[1:] if argv is None else argv)])
+    name = result["summary"]["eval_split"]
+    # a conflict with rows already in the ledger is found here, before any output exists
+    new_rows, skipped = plan_append(ledger.read_records(root, "measurements"), result["rows"], name)
     result["summary"].update(command=command, code_git=ledger._code_git(), dry_run=args.dry_run,
-                             rows=len(result["rows"]), sources=result["sources"])
+                             rows=len(result["rows"]), rows_new=len(new_rows), parents_already_rescored=len(skipped),
+                             sources=result["sources"])
     args.output_dir.mkdir(parents=True)
     (args.output_dir / "summary.json").write_text(json.dumps(result["summary"], indent=1))
     (args.output_dir / "summary.md").write_text(summary_markdown(result["summary"]))
+    counts = (f"{len(result['rows'])} rows from {len(result['sources'])} sources computed, {len(new_rows)} new, "
+              f"{len(skipped)} source(s) already in the ledger")
     if args.dry_run:
-        print(f"DRY-RUN: {len(result['rows'])} rows from {len(result['sources'])} sources computed, nothing appended; "
-              f"summary in {args.output_dir}")
+        print(f"DRY-RUN: {counts}, nothing appended; summary in {args.output_dir}")
         return 0
     record = append_rows(root, result, command=command, catalog=ledger.load_catalog())
+    if record is None:
+        print(f"nothing to append: {counts}; summary in {args.output_dir}")
+        return 0
     print(f"appended {record['rows_added']} rows from {record['files_seen']} sources (ingest {record['ingest_id']}); "
-          f"summary in {args.output_dir}")
+          f"{counts}; summary in {args.output_dir}")
     return 0
 
 
