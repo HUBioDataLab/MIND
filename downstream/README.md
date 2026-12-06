@@ -247,9 +247,13 @@ accessions with the AFDB pretraining plan (the ids are UniProt accessions, so no
 representative per sequence cluster, so a homologous or identical sequence under another accession is not found by id. The
 checked-in sequence screen (`downstream/common/sequence_leakage.py`) is RNA-only.
 
-Which split the literature uses: the rows above are the FLIP split. SaProt's released benchmark copy (6,722 of these proteins with
-an AlphaFold model) is a different, re-drawn split (5,310 / 706 / 706, 70 % structure similarity), so its numbers are not on the
-same test proteins; the literature rows in `downstream/report.py` say so.
+Which split the literature uses: the rows above are the FLIP split. The SaProt paper reports the FLIP Human-cell split
+restricted to proteins with a structure (5,056 / 639 / 1,336 as train / valid / test per its appendix; these counts were not
+re-checked here). The later Hugging Face release of SaProt (`SaProtHub/Dataset-Thermostability-FLIP`, 6,722 proteins with an
+AlphaFold model) is a separate set re-split 5,310 / 706 / 706 at 70 % structure similarity; its test proteins are not the FLIP
+test proteins. Which of the two sets produced a given SaProt README number is not established here, so the literature rows in
+`downstream/report.py` are not directly comparable with MIND's rows. A row marked `unchecked` there takes its number from the
+paper table and not from the README; the label covers the source of the number only, not its split or protocol.
 
 SaProt (`saprot_650m_pdb`, `saprot_650m_af2`, `saprot_35m_af2`) sees the residues
 MIND kept, one `<AA><3Di>` token each; the 3Di state comes from Foldseek on the

@@ -37,9 +37,9 @@ LITERATURE = {
         ("ATOM3D GNN", 1.601),
         ("ProNet", 1.463),
     ],
-    # Thermostability, FLIP Human-cell, test Spearman rho (higher is better). The rows without a comment are checked
-    # against the SaProt repository README; the others are transcribed by hand from the SaProt paper table and not checked
-    # against the paper (check before citing).
+    # Thermostability, FLIP Human-cell, test Spearman rho (higher is better). The `unchecked` rows take their value from
+    # the table of the SaProt paper and it is not in the SaProt repository README; the label concerns the origin of the
+    # number only, not the split or the protocol behind it. The other rows are listed in the README.
     "thermostability": [
         ("ESM-2 650M", 0.680),
         ("ESM-1b", 0.708),  # unchecked
@@ -74,10 +74,13 @@ LBA_LITERATURE_NOTE = (
     "to a frozen-encoder probe."
 )
 THERMOSTABILITY_LITERATURE_NOTE = (
-    "FLIP Human-cell thermostability (melting temperature in degrees Celsius), test Spearman rho from the SaProt paper and "
-    "README: fine-tuned models on AlphaFold DB structures. SaProt trained on its own re-split of these proteins (70 % "
-    "structure similarity, 6,722 proteins with an AF2 structure), not on the FLIP split MIND uses, and the fine-tuning "
-    "protocol differs from a frozen-encoder probe, so the rows are not directly comparable.")
+    "FLIP Human-cell thermostability (melting temperature in degrees Celsius), test Spearman rho of fine-tuned models on "
+    "AlphaFold DB structures, from the SaProt paper and repository README; the fine-tuning protocol differs from a "
+    "frozen-encoder probe. The paper uses the FLIP Human-cell split restricted to proteins with a structure (5,056 / 639 / "
+    "1,336 proteins as train / valid / test, per the paper's appendix; not re-checked here); the later Hugging Face "
+    "dataset release of SaProt is a separate set of 6,722 proteins re-split 5,310 / 706 / 706 at 70 % structure "
+    "similarity. Which of the two sets produced a README row is not established here. MIND scores the FLIP split "
+    "(5,149 / 643 / 1,366 rows before structure filtering), so the rows are not directly comparable.")
 # task -> (column of the literature value in the regression table, key of it in results.json, note under the table)
 REGRESSION_LITERATURE = {"lba": ("test RMSE", "test_rmse", LBA_LITERATURE_NOTE),
                          "thermostability": ("Spearman rho", "test_spearman_rho", THERMOSTABILITY_LITERATURE_NOTE)}
