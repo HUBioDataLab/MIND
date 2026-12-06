@@ -21,8 +21,11 @@ from data_loading.data_types import UniversalAtom, UniversalBlock, UniversalMole
 class UniMolAdapter(BaseAdapter):
     """Adapter for UniMol ligand LMDB records.
 
-    Builds one flat block per molecule with hydrogens kept. The pretraining chunks hold PS_300 fragment
-    blocks and heavy atoms only, so this adapter does not reproduce them; use ``data_loading.build_unimol``.
+    Builds one flat block per molecule with hydrogens kept. It does not produce the pretraining chunk layout
+    (fragment blocks, heavy atoms only); use ``data_loading.build_unimol`` for that. Chunks written by
+    ``build_unimol`` hold PS_300 fragment blocks. The older ``universal_unimol`` chunks were made by a
+    different converter whose code is not kept: their molecules and geometry match the builder output on
+    the compared chunks, but their fragment blocks do not (``Docs/data/UNIMOL_BUILD.md``).
     """
 
     def __init__(self):
