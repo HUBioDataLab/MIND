@@ -309,3 +309,35 @@ def test_a_duplicate_seed_inside_one_setting_is_refused(rsr, monkeypatch):
     monkeypatch.setattr(ledger_report, "sections", doubled)
     with pytest.raises(LS.SubsetError, match="two valid test sources in one setting"):
         LS.report_sources(ledger_report.load_state(root), "rsr", ["model_a", "model_b"])
+
+
+def _children(state):
+    return [r for r in state["rows"] if r.get("rescored_subset")]
+
+
+@pytest.mark.parametrize("status", ["invalid", "smoke", "superseded"])
+def test_a_parent_that_is_not_valid_takes_its_subset_rows_with_it(rsr, tmp_path, status):
+    root, dirs, audit = rsr
+    assert _run(root, audit, tmp_path / "out") == 0
+    parent = str((dirs["model_a", 1] / "metrics.json").resolve())
+    ledger.annotate(root, {"source_metrics_path": parent}, status, "parent is not usable")
+    state = ledger_report.load_state(root)
+    children = [r for r in _children(state) if r["rescored_subset"]["parent_metrics_path"] == parent]
+    assert len(children) == 7 and {r["status"] for r in children} == {status}
+    assert all("parent is not usable" in r["status_reason"] for r in children)
+    others = [r for r in _children(state) if r["rescored_subset"]["parent_metrics_path"] != parent]
+    assert others and {r["status"] for r in others} == {"valid"}
+    shown = [row for section in ledger_report.sections(state, "rsr") for row in section["rows"]
+             if row.get("rescored_subset") and row["run_seed"] == 1 and row["model_key"] == "model_a"]
+    assert shown == []                                   # no seed-1 subset row of model_a is shown as valid
+
+
+def test_a_full_set_caveat_is_not_inherited_by_the_clean_subset(rsr, tmp_path):
+    root, dirs, audit = rsr
+    assert _run(root, audit, tmp_path / "out") == 0
+    parent = str((dirs["model_a", 1] / "metrics.json").resolve())
+    ledger.annotate(root, {"source_metrics_path": parent}, "caveat", "full test set overlaps the pretraining corpus")
+    ledger.annotate(root, {"task": "rsr", "model_key": "model_a", "eval_split": "test"}, "caveat", "overlap, test split")
+    state = ledger_report.load_state(root)
+    assert any(r["caveats"] for r in state["rows"] if not r.get("rescored_subset") and r["eval_split"] == "test")
+    assert all(r["caveats"] == [] and r["status"] == "valid" for r in _children(state))
