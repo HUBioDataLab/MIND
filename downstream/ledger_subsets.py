@@ -292,6 +292,45 @@ def load_predictions(source: dict, task: str) -> dict:
             "scores": np.asarray(scores).reshape(-1), "targets": sample_targets(task, chains), "score_field": field}
 
 
+def _same_number(value, recorded) -> bool:
+    return (value is None) == (recorded is None) and (value is None or abs(value - recorded) <= REPRODUCE_TOLERANCE)
+
+
+def check_puzzle_identity(blocks: dict, source: dict) -> None:
+    """RSR: the per-puzzle record of the parent ``metrics.json`` must come back from the predictions.
+
+    The scalar blocks do not change when two puzzle labels of ``test_chains`` are exchanged; the puzzle names, their
+    sample counts and their own Spearman, Pearson and top-1 values do, so they bind each stored chain id to its puzzle.
+    """
+    where = f"{source['npz']} against {source['path']}"
+    try:
+        recorded = json.loads(Path(source["path"]).read_text())["test"]["mean_per_puzzle"]
+    except (KeyError, TypeError) as exc:
+        raise SubsetError(f"{source['path']}: no test/mean_per_puzzle block to check the puzzles against ({exc!r})")
+    computed = blocks["mean_per_puzzle"]
+    for key in ("num_samples", "num_puzzles"):
+        if computed[key] != recorded.get(key):
+            raise SubsetError(f"{where}: {key} is {computed[key]}, the metrics file has {recorded.get(key)}")
+    names = recorded.get("puzzles")
+    fields = ("per_puzzle_num_samples", "per_puzzle_spearman_rho", "per_puzzle_pearson_r", "per_puzzle_top1_loss")
+    if not isinstance(names, list) or any(not isinstance(recorded.get(f), list) or len(recorded[f]) != len(names)
+                                          for f in fields):
+        raise SubsetError(f"{source['path']}: the per-puzzle lists of test/mean_per_puzzle are missing or malformed")
+    if len(set(names)) != len(names) or sorted(names) != sorted(computed["puzzles"]):
+        raise SubsetError(f"{where}: puzzles {sorted(computed['puzzles'])} differ from the recorded {sorted(names)}")
+    position = {name: i for i, name in enumerate(names)}
+    for i, name in enumerate(computed["puzzles"]):
+        for field in fields:
+            value, expected = computed[field][i], recorded[field][position[name]]
+            if field == "per_puzzle_num_samples":
+                same = value == expected
+            else:
+                same = _same_number(value, expected)
+            if not same:
+                raise SubsetError(f"{where}: puzzle {name} {field[11:]} is {value}, the metrics file has {expected}; "
+                                  "the chain ids of the predictions do not belong to the recorded puzzles")
+
+
 def check_reproduction(blocks: dict, raw_rows: dict, source: dict, kind: str) -> None:
     """Every recorded full-test value of the evaluated blocks must come back from the predictions."""
     for block_name in BLOCKS[kind]:
@@ -304,6 +343,8 @@ def check_reproduction(blocks: dict, raw_rows: dict, source: dict, kind: str) ->
             if (recorded is None) != (value is None) or (value is not None and abs(value - recorded) > REPRODUCE_TOLERANCE):
                 raise SubsetError(f"{source['npz']}: predictions give test/{block_name}/{metric} {value}, the ledger "
                                   f"has {recorded}")
+    if kind == "ranking_regression":
+        check_puzzle_identity(blocks, source)
 
 
 # ---------------------------------------------------------------------------------------------------------

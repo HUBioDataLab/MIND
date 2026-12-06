@@ -341,3 +341,34 @@ def test_a_full_set_caveat_is_not_inherited_by_the_clean_subset(rsr, tmp_path):
     state = ledger_report.load_state(root)
     assert any(r["caveats"] for r in state["rows"] if not r.get("rescored_subset") and r["eval_split"] == "test")
     assert all(r["caveats"] == [] and r["status"] == "valid" for r in _children(state))
+
+
+def _swap_puzzles(path, first="p20", second="p21"):
+    with np.load(path) as data:
+        arrays = dict(data)
+    chains = arrays["test_chains"].astype(str)
+    swap = {first: second, second: first}
+    arrays["test_chains"] = np.array([f"{swap.get(c.split('/')[0], c.split('/')[0])}/{c.split('/')[1]}" for c in chains])
+    np.savez_compressed(path, **arrays)
+
+
+def test_exchanged_puzzle_ids_in_the_predictions_are_refused_although_full_scalars_agree(rsr, tmp_path):
+    root, dirs, audit = rsr
+    originals = {}
+    for key, directory in dirs.items():                  # every source carries the same exchange, so they still agree
+        with np.load(directory / "predictions.npz") as data:
+            originals[key] = dict(data)
+        _swap_puzzles(directory / "predictions.npz")
+    key = ("model_a", 1)
+    with np.load(dirs[key] / "predictions.npz") as data:
+        groups = np.array([c.split("/")[0] for c in data["test_chains"].astype(str)])
+    swapped = M.evaluate_ranking_regression(originals[key]["test_labels"].reshape(-1), originals[key]["test_scores"], groups)
+    recorded = json.loads((dirs[key] / "metrics.json").read_text())["test"]
+    for block, metric in (("mean_per_puzzle", "spearman_rho"), ("global", "spearman_rho"), ("global", "pearson_r")):
+        assert swapped[block][metric] == pytest.approx(recorded[block][metric], abs=1e-12)   # scalars cannot tell
+    by_name = lambda block: dict(zip(block["puzzles"], block["per_puzzle_spearman_rho"]))  # noqa: E731
+    assert by_name(swapped["mean_per_puzzle"])["p20"] != pytest.approx(by_name(recorded["mean_per_puzzle"])["p20"])
+    before = ledger.verify(root)
+    with pytest.raises(LS.SubsetError, match=r"puzzle p2[01] spearman_rho is .*do not belong to the recorded puzzles"):
+        _run(root, audit, tmp_path / "out")
+    assert ledger.verify(root) == before and not (tmp_path / "out").exists()
