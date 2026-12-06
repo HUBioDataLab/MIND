@@ -212,6 +212,7 @@ class Env:
         assert check.ok, check.text()
         scaling.create_run(request, check)
         request.resume_source = check.resume
+        request.data_sha256 = check.data_sha256
         messages = []
         driver = scaling.Driver(request, self.commands, self.host, self.locks, poll=0.05, gpu_wait_poll=0.01,
                                 out=messages.append, **kwargs)
@@ -1788,3 +1789,40 @@ def test_complete_from_disk_reads_the_validation_of_the_last_attempt(env):
         "epoch,step,train_total_loss_step,val_total_loss\n1,7,0.1,\n")
     check = env.preflight(env.request(epochs=2, stages="train"))
     assert check.resume is None or check.resume["kind"] != "complete"
+
+
+# -- the recorded inventory link survives an omitted EXPECTED ----------------------------------------------------
+
+
+def test_an_omitted_expected_is_refused_for_a_run_bound_to_an_inventory(env):
+    one = env.tmp / "one.yaml"
+    one.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    (env.tmp / "one.yaml").write_text("a: 2\n")                      # the inventory changed since
+    check = env.preflight(env.request(epochs=1, stages="train"))
+    assert not check.ok and check.data_sha256 is None
+    assert "no EXPECTED was given" in _failed(check, "run directory")[0].detail
+    one.write_text("a: 1\n")
+    assert env.preflight(env.request(epochs=1, stages="train", expected=one)).ok
+    # a finished train stage needs no inventory for the later stages
+    assert env.drive(env.request(epochs=1, stages="train", expected=one))[0] == 0
+    assert not _failed(env.preflight(env.request(epochs=1, stages="snapshot,eval", train_gpu="")), "run directory")
+
+
+def test_the_driver_checks_the_inventory_binding_under_the_lock(env):
+    one = env.tmp / "one.yaml"
+    one.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    stale = env.request(epochs=1, stages="train")                    # a preflight of a command without EXPECTED
+    stale.resume_source, stale.data_sha256 = None, None              # (it ran before the run was bound)
+    messages = []
+    assert scaling.Driver(stale, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert any("no EXPECTED was given" in m for m in messages) and not stale.files.train_dir.exists()
+    assert "no EXPECTED" in scaling.read_json(stale.files.state_json)["reason"]
+    request.data_sha256 = check.data_sha256
+    assert "--data-sha256" in scaling.driver_argv(env.commands, request)
+    assert scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 0
