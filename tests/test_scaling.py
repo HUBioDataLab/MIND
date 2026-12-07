@@ -1440,6 +1440,38 @@ def test_the_eval_time_scope_replaces_the_record_without_touching_the_fingerprin
     assert scaling.request_from_args(args, env.layout).eval_ri_finetune_tasks == "none"
 
 
+def test_the_eval_stage_declares_the_controls_left_out_fine_tunes_as_planned_out_of_scope(env):
+    import yaml
+
+    def drive(run, **options):
+        params = scaling.make_params(size=SIZE, seed=42, lr=0.00025, epochs=2, eval_tasks="ec,fold,rsr",
+                                     heads="linear,mlp,finetune", run=run, ri_finetune_tasks="ec")
+        request = dataclasses.replace(env.request(epochs=2, run=run, eval_seeds=(0,), **options), params=params)
+        code, messages = env.drive(request)
+        assert code == 0, messages
+        return request, messages
+
+    path = env.tmp / "results" / "planned_scope.yaml"
+    request, messages = drive("scope_a")
+    assert request.files.marker("eval")["random_init_matrix"]["skipped_out_of_scope"] == ["fold", "rsr"]
+    assert yaml.safe_load(path.read_text())["planned_out_of_scope"] == [
+        {"model": "scope_a_epoch2.random_init", "protocol_family": "finetune", "tasks": ["fold", "rsr"],
+         "reason": "random_init_finetune_not_scheduled"}]
+    assert request.files.marker("eval")["planned_scope_changed"] is True
+    assert any("planned_scope.yaml" in m and "fold, rsr" in m for m in messages)
+    # another run adds its own entry beside the first
+    drive("scope_b", eval_ri_finetune_tasks="none")
+    entries = {e["model"]: e["tasks"] for e in yaml.safe_load(path.read_text())["planned_out_of_scope"]}
+    assert entries == {"scope_a_epoch2.random_init": ["fold", "rsr"],
+                       "scope_b_epoch2.random_init": ["ec", "fold", "rsr"]}
+    path.write_text("schema_version: 1\nplanned_out_of_scope: oops\n")  # a bad file stops the stage, loudly
+    params = scaling.make_params(size=SIZE, seed=42, lr=0.00025, epochs=2, eval_tasks="ec,fold", heads="linear,mlp,finetune",
+                                 run="scope_c", ri_finetune_tasks="ec")
+    bad = dataclasses.replace(env.request(epochs=2, run="scope_c", eval_seeds=(0,)), params=params)
+    code, messages = env.drive(bad)
+    assert code != 0 and any("planned_scope.yaml" in m and "planned_out_of_scope list" in m for m in messages)
+
+
 def test_a_repeat_of_the_eval_stage_skips_finished_jobs_and_the_text_says_where_extra_seeds_go(env, capsys):
     request = env.request(epochs=2, eval_seeds=(0,))
     assert env.drive(request)[0] == 0

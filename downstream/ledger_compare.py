@@ -517,15 +517,22 @@ def compare(state: dict, a: str, b: str, *, tasks: Optional[list] = None, n_boot
                       "decision": (_decision(diff, boot["ci_low"], boot["ci_high"], stats_a["std"], stats_b["std"],
                                              boot["ci_reason"]) if common else f"no decision: {boot['ci_reason']}")})
 
-    def only(mine, other, name):
+    def only(mine, other, name, absent_model):
         loose = {(k[0], k[2], k[9], k[10], k[11]) for k in other}
-        return [{"task": k[0], "protocol_id": k[2], "pooling": k[3], "data_revision": k[4], "eval_split": k[9],
-                 "subset": k[10], "metric": k[11],
-                 "reason": ("different setting (pooling / data revision / data fingerprint / protocol settings differ)"
-                            if (k[0], k[2], k[9], k[10], k[11]) in loose else f"not in {name}")}
-                for k in sorted(set(mine) - set(other), key=str)]
-    return {"a": a, "b": b, "pairs": pairs, "only_a": only(cells_a, cells_b, "B"), "only_b": only(cells_b, cells_a, "A"),
-            "n_boot": n_boot, "rng_seed": rng_seed}
+
+        def entry(k):
+            if (k[0], k[2], k[9], k[10], k[11]) in loose:
+                reason, scope = ("different setting (pooling / data revision / data fingerprint / protocol settings "
+                                 "differ)"), None
+            elif scope := ledger_report.planned_scope(state, k[0], absent_model, k[1]):
+                reason = f"{ledger_report.PLANNED_OUT_OF_SCOPE} in {name}"  # declared, so not a missing result
+            else:
+                reason = f"not in {name}"
+            return {"task": k[0], "protocol_id": k[2], "pooling": k[3], "data_revision": k[4], "eval_split": k[9],
+                    "subset": k[10], "metric": k[11], "reason": reason, "scope_reason": scope}
+        return [entry(k) for k in sorted(set(mine) - set(other), key=str)]
+    return {"a": a, "b": b, "pairs": pairs, "only_a": only(cells_a, cells_b, "B", b),
+            "only_b": only(cells_b, cells_a, "A", a), "n_boot": n_boot, "rng_seed": rng_seed}
 
 
 def _num(value, digits=3) -> str:
@@ -570,6 +577,8 @@ def compare_markdown(state: dict, result: dict) -> str:
         lines += ["", f"## Cells only in {name} ({len(entries)})", ""]
         lines += [f"- {e['task']} / {e['protocol_id']} / {e['pooling']} / {e['data_revision']} / {e['eval_split']} / "
                   f"{e['subset']} / {e['metric']}: {e['reason']}" for e in entries] or ["- none"]
+        planned = {(b if name == "A" else a, e["scope_reason"]) for e in entries if e["scope_reason"]}
+        lines += [""] * bool(planned) + ledger_report.scope_legend(state, planned)
     return "\n".join(lines) + "\n"
 
 

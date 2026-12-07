@@ -560,6 +560,18 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   with a warning, a symlink at that name is unlinked without touching its target, and a symlinked `reports/`,
   `tasks/` or `timeline/` directory is refused. `reports/tasks` and `reports/timeline` are therefore a reserved
   namespace of this tool.
+- Planned scope: `<root>/planned_scope.yaml` (`schema_version: 1`, a `planned_out_of_scope` list of entries with
+  `model`, `protocol_family` (`frozen_probe` or `finetune`), `tasks` and `reason`) declares cells that are absent by design.
+  `reason` is a key of `scope_reasons` in `ledger_catalog.yaml`, where the written reason lives. A declared cell without
+  any result reads `planned out of scope by design` in the task tables, `summary.md` and `ds-compare` ("Cells only in"),
+  with the reason as a legend line; it is listed in its own section of `missing_cells.md` and is neither missing nor
+  expected. Stale (`OLD-REVISION-ONLY`), partial (`MISSING:seeds`), undefined and unavailable cells, and every cell of an
+  undeclared model, task or family, are reported as before; a result always replaces the label. The file is checked on
+  every report: a wrong shape, a family other than the two, an unknown reason key or a repeated (model, family) is an
+  error (a task this checkout does not know is kept without effect). Write it with
+  `python -m downstream.ledger_report declare-scope --model <m> --protocol-family <f> --tasks <t> ... --reason <key>`
+  (replaces the entry of the model and family; no task removes it); the scaling evaluation stage does this for the
+  random-init fine-tunes it leaves out (`Docs/training/SCALING_RUNS.md`).
 - `ledger_compare`: cell-by-cell A vs B with probe-seed std, a paired bootstrap interval over `predictions.npz` (chains
   aligned by id, which must be unique in each file; each seed's predictions must reproduce the ledger value) and the
   unmeasured pretraining-seed noise

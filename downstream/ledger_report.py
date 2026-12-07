@@ -3,6 +3,7 @@
     python -m downstream.ledger_report report  [--models A B ...]   tasks/, timeline/, summary.md, missing_cells.*
     python -m downstream.ledger_report summary [--models A B ...]   summary.md only
     python -m downstream.ledger_report missing [--models A B ...]   missing_cells.md/.csv only
+    python -m downstream.ledger_report declare-scope --model M --protocol-family F --tasks T ... --reason KEY
 
 Reports go to ``$MIND_RESULTS_ROOT/reports/``. A column only ever holds one comparable setting: rows are
 grouped by (task, protocol family, protocol id, pooling, data revision, split tag, representation,
@@ -12,6 +13,12 @@ of its split tags ``seed<k>`` into one setting: they are the repeats of a cell).
 the timeline. No cell is left empty: a missing cell names its category (MISSING:..., UNDEFINED:..., NO-CODE,
 OLD-REVISION-ONLY). Literature numbers (``<root>/literature/literature.csv``) are shown in a
 separate column in their own unit and protocol; they are never mixed into model columns.
+
+A cell with no result that ``<root>/planned_scope.yaml`` declares for its (model, protocol family, task) reads
+"planned out of scope by design" with the written reason of the catalog (``scope_reasons``); it is not a missing cell and
+is not counted in ``missing_cells.md``. Any other absence stays missing, and a result always replaces the label. The
+declaration is a versioned file of the results root, written by ``declare_planned_scope`` (the scaling evaluation stage
+and the ``declare-scope`` command above), and is validated when the state is loaded.
 """
 
 from __future__ import annotations
@@ -45,6 +52,11 @@ PRETRAIN_SEED_WARNING = ("pretraining-seed noise was not measured: every model c
 _SECTION_FIELDS = ("task", "protocol_family", "protocol_id", "pooling", "data_revision", "split_tag", "representation",
                    "protocol_settings_sha256")
 NOT_RUN_YET = "not run yet"
+PLANNED_OUT_OF_SCOPE = "planned out of scope by design"
+SCOPE_FILE = "planned_scope.yaml"
+SCOPE_FAMILIES = ("frozen_probe", "finetune")
+# categories of a cell that has no result at all; a stale (OLD-REVISION-ONLY), partial or undefined cell is never scope
+_ABSENT_CATEGORIES = ("MISSING:not-run", "MISSING:model-not-in-ledger", "MISSING:embedding-only")
 _FAMILY_ORDER = {"frozen_probe": 0, "finetune": 1, "evaluation": 2}
 
 
@@ -126,6 +138,87 @@ def _unknown_task_note(unknown: dict) -> Optional[str]:
             + "; ".join(parts))
 
 
+def load_planned_scope(root: Path, catalog: dict) -> dict:
+    """``{(model, protocol_family, task): reason_key}`` declared in ``<root>/planned_scope.yaml`` (empty without it).
+
+    Every defect is an error: an unreadable file, a wrong shape, a protocol family outside ``SCOPE_FAMILIES``, a reason
+    the catalog (``scope_reasons``) does not write out, a repeated (model, family). A task this checkout's catalog does
+    not know is kept: the file is shared by every checkout, and the entry changes nothing here.
+    """
+    path = Path(root) / SCOPE_FILE
+    if not path.exists():
+        return {}
+    return _parse_scope(yaml.safe_load(path.read_text()), catalog, path)
+
+
+def _parse_scope(content, catalog: dict, path: Path) -> dict:
+    if (not isinstance(content, dict) or content.get("schema_version") != 1
+            or set(content) != {"schema_version", "planned_out_of_scope"}
+            or not isinstance(content["planned_out_of_scope"], list)):
+        raise ValueError(f"{path}: expected a mapping with schema_version: 1 and a planned_out_of_scope list")
+    reasons = catalog.get("scope_reasons") or {}
+    scope: dict = {}
+    declared = set()
+    for entry in content["planned_out_of_scope"]:
+        if not isinstance(entry, dict) or set(entry) != {"model", "protocol_family", "tasks", "reason"}:
+            raise ValueError(f"{path}: every entry needs exactly model, protocol_family, tasks and reason, got {entry!r}")
+        model, family, tasks, reason = entry["model"], entry["protocol_family"], entry["tasks"], entry["reason"]
+        if not isinstance(model, str) or not model:
+            raise ValueError(f"{path}: entry model must be a non-empty string, got {model!r}")
+        if family not in SCOPE_FAMILIES:
+            raise ValueError(f"{path}: entry for {model!r}: protocol_family {family!r} is not one of {SCOPE_FAMILIES}")
+        if not isinstance(tasks, list) or not tasks or not all(isinstance(t, str) and t for t in tasks):
+            raise ValueError(f"{path}: entry for {model!r}: tasks must be a non-empty list of task names, got {tasks!r}")
+        if reason not in reasons:
+            raise ValueError(f"{path}: entry for {model!r}: reason {reason!r} is not a catalog scope_reasons key "
+                             f"({sorted(reasons)})")
+        if (model, family) in declared:
+            raise ValueError(f"{path}: {model!r} is declared twice for protocol_family {family!r}")
+        declared.add((model, family))
+        for task in tasks:
+            scope[model, family, task] = reason
+    return scope
+
+
+def declare_planned_scope(root: Optional[Path], model: str, protocol_family: str, tasks: list, reason: str,
+                          catalog: Optional[dict] = None) -> bool:
+    """Record that ``model`` is planned out of scope for ``tasks`` of ``protocol_family``; True when the file changed.
+
+    The entry of (model, protocol_family) is replaced, so the file always holds the latest scope; no tasks removes it.
+    The existing file and the new content are both validated before anything is written; the file is replaced
+    atomically. Without a file one is created.
+    """
+    root = ledger.results_root(root)
+    catalog = catalog or ledger.load_catalog()
+    load_planned_scope(root, catalog)
+    path = root / SCOPE_FILE
+    content = yaml.safe_load(path.read_text()) if path.exists() else {"schema_version": 1, "planned_out_of_scope": []}
+    entries = [e for e in content["planned_out_of_scope"] if (e["model"], e["protocol_family"]) != (model, protocol_family)]
+    if tasks:
+        entries.append({"model": model, "protocol_family": protocol_family, "tasks": list(dict.fromkeys(tasks)),
+                        "reason": reason})
+    updated = {"schema_version": 1, "planned_out_of_scope": entries}
+    _parse_scope(updated, catalog, path)
+    if updated == content:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(yaml.safe_dump(updated, sort_keys=False))
+    partial.replace(path)
+    return True
+
+
+def planned_scope(state: dict, task: str, model: str, protocol_family: Optional[str]) -> Optional[str]:
+    """Reason key when the results root declares this (model, family, task) planned out of scope, else None."""
+    return state["planned_scope"].get((model, protocol_family, task))
+
+
+def scope_legend(state: dict, used: set) -> list:
+    """One legend line per (model, reason) shown as planned out of scope: ``planned out of scope by design, <model>: <reason>``."""
+    reasons = state["catalog"]["scope_reasons"]
+    return [f"{PLANNED_OUT_OF_SCOPE}, {model}: {reasons[reason]}" for model, reason in sorted(used)]
+
+
 def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -> dict:
     """Verified ledger with annotations applied, plus the header every report prints.
 
@@ -183,7 +276,7 @@ def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -
                       for entry in ingest.get("embedding_sets", [])}
     return {"root": root, "rows": rows, "models": records["models"], "annotations": records["annotations"],
             "catalog": catalog, "header": header, "literature": literature, "unknown_tasks": unknown,
-            "embedding_sets": embedding_sets}
+            "embedding_sets": embedding_sets, "planned_scope": load_planned_scope(root, catalog)}
 
 
 def header_lines(state: dict, title: str) -> list:
@@ -402,6 +495,7 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                      f"setting beside the encoder probes (the ledger keeps pooling {r['input_pooling']})"
                      for m, r in sorted(features.items())]
         notes = _cell_notes(spec)
+        scope_used: set = set()
         for cell in _cell_order(spec, section["rows"]):
             info = ledger.metric_info(state["catalog"], task, cell[2])
             if cell in notes:
@@ -412,7 +506,10 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                 if cell in code_missing:
                     text, stats = "NO-CODE", None
                 elif model in not_run:
-                    text, stats = NOT_RUN_YET, None
+                    reason = planned_scope(state, task, model, section["protocol_family"])
+                    text, stats = (PLANNED_OUT_OF_SCOPE, None) if reason else (NOT_RUN_YET, None)
+                    if reason:
+                        scope_used.add((model, reason))
                 elif not cell_rows:
                     text, stats = "MISSING:metric-not-in-file", None
                 else:
@@ -449,6 +546,7 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
             lines.append(f"| {cell[0]} | {cell[1]} | {cell[2]} | {label} | {info['unit'] or '-'} | "
                          + " | ".join(texts) + f" | {_literature_cell(state, task, *cell, split_tag=section['split_tag'])} |")
         lines.append("")
+        footnotes += scope_legend(state, scope_used)
         lines += sorted(set(footnotes)) + ([""] if footnotes else [])
     return "\n".join(lines) + "\n", out_rows
 
@@ -538,7 +636,9 @@ def _hint(task: str, model: str, protocol: str, category: str, baseline_command:
 
 
 def lookup(state: dict, task: str, model: str, protocol: str, cell: dict) -> dict:
-    """State of one expected cell: ``category`` None when complete, else the missing category."""
+    """State of one expected cell: ``category`` None when complete, else the missing category. A cell without any
+    result that the results root declares planned out of scope has category None, ``filled`` False and ``planned`` set
+    to its reason key."""
     key = (cell["eval_split"], cell["subset"], cell["metric"])
     if cell.get("code", "present") == "missing":
         return {"category": "NO-CODE", "text": "NO-CODE", "filled": False}
@@ -571,7 +671,15 @@ def lookup(state: dict, task: str, model: str, protocol: str, cell: dict) -> dic
         category = "MISSING:model-not-in-ledger"
     else:
         category = "MISSING:not-run"
+    reason = (planned_scope(state, task, model, _protocol_family(protocol)) if category in _ABSENT_CATEGORIES else None)
+    if reason:  # declared by the results root: a planned absence, neither missing nor counted as expected
+        return {"category": None, "text": PLANNED_OUT_OF_SCOPE, "filled": False, "planned": reason}
     return {"category": category, "text": category, "filled": False}
+
+
+def _protocol_family(protocol: str) -> Optional[str]:
+    """Protocol family of a required protocol id; only probe heads are required protocols of the catalog."""
+    return "frozen_probe" if protocol.split(".")[0] in ledger.PROBE_HEADS else None
 
 
 def _known_model(state: dict, model: str) -> bool:
@@ -597,7 +705,9 @@ def summary_protocol(catalog: dict, task: str, model: str) -> str:
     return protocol or catalog["tasks"][task]["summary_protocol"]
 
 
-def missing_cells(state: dict, models: list, tasks: Optional[list] = None) -> list:
+def missing_cells(state: dict, models: list, tasks: Optional[list] = None, planned: Optional[list] = None) -> list:
+    """Expected cells without a complete result; cells planned out of scope are left out and, when ``planned`` is a
+    list, appended to it as ``{task, model_key, protocol_id, eval_split, subset, metric, reason}``."""
     out = []
     for task in tasks or summary_tasks(state["catalog"]):
         spec = state["catalog"]["tasks"][task]
@@ -608,6 +718,10 @@ def missing_cells(state: dict, models: list, tasks: Optional[list] = None) -> li
             for protocol in model_protocols(state["catalog"], task, model):
                 for cell in spec["required"]:
                     found = lookup(state, task, model, protocol, cell)
+                    if found.get("planned") and planned is not None:
+                        planned.append({"task": task, "model_key": model, "protocol_id": protocol,
+                                        "eval_split": cell["eval_split"], "subset": cell["subset"],
+                                        "metric": cell["metric"], "reason": found["planned"]})
                     if found["category"] is not None:
                         out.append({"task": task, "model_key": model, "protocol_id": protocol,
                                     "eval_split": cell["eval_split"], "subset": cell["subset"], "metric": cell["metric"],
@@ -635,14 +749,22 @@ def summary_page(state: dict, models: list) -> str:
               + " | literature (best; separate protocol) |",
               "|" + "---|" * (3 + len(models))]
     notes = []
+    scope_used: set = set()
+
+    def shown_text(task, model, cell):
+        found = lookup(state, task, model, summary_protocol(catalog, task, model), cell)
+        if found.get("planned"):
+            scope_used.add((model, found["planned"]))
+        return found["text"]
+
     for task in tasks:
         spec = catalog["tasks"][task]
         primary = spec["primary"]
-        cells = [lookup(state, task, model, summary_protocol(catalog, task, model), primary)["text"]
+        cells = [shown_text(task, model, primary)
                  if applicable(catalog, task, model) else "n/a (no baseline for this family)" for model in models]
         label = f"{primary['metric']} ({primary['eval_split']}/{primary['subset']}, {spec['summary_protocol']})"
         for context in spec.get("summary_context") or []:   # e.g. the prior baselines a headline must be read against
-            shown = [lookup(state, task, model, summary_protocol(catalog, task, model), context)["text"]
+            shown = [shown_text(task, model, context)
                      if applicable(catalog, task, model) else "n/a" for model in models]
             cells = [f"{cell} [{context['label']}: {text}]" for cell, text in zip(cells, shown)]
         if spec.get("summary_context"):
@@ -655,6 +777,9 @@ def summary_page(state: dict, models: list) -> str:
                                         split_tag=_summary_split_tag(spec)) + " |")
     if notes:
         lines += [""] + notes
+    legend = scope_legend(state, scope_used)
+    if legend:
+        lines += [""] + legend
     baselines = catalog.get("fingerprint_baselines") or {}
     own = [(m, baselines[m]["protocol"]) for m in models if m in baselines and baselines[m].get("protocol")]
     if own:
@@ -662,7 +787,7 @@ def summary_page(state: dict, models: list) -> str:
                          "the probe protocol of the other columns." for m, p in own]
     required = sum(len(catalog["tasks"][t]["required"]) for t in tasks)
     coded = sum(1 for t in tasks for c in catalog["tasks"][t]["required"] if c.get("code", "present") == "present")
-    expected = filled = 0
+    expected = filled = planned = 0
     for task in tasks:
         spec = catalog["tasks"][task]
         for model in models:
@@ -671,18 +796,23 @@ def summary_page(state: dict, models: list) -> str:
             for protocol in model_protocols(catalog, task, model):
                 for cell in spec["required"]:
                     if cell.get("code", "present") == "present":
+                        found = lookup(state, task, model, protocol, cell)
+                        if found.get("planned"):
+                            planned += 1  # a planned absence is not an expected result
+                            continue
                         expected += 1
-                        filled += lookup(state, task, model, protocol, cell)["filled"]
+                        filled += found["filled"]
     lines += ["", "## Counts", "",
               f"- Catalog: {required} required metric cells over {len(tasks)} tasks (task x split x subset x metric; "
               f"required when a paper reports it). Our code computes {coded} of them, {required - coded} NO-CODE.",
               f"- For the {len(models)} selected models (required protocols included): expected {expected} cells, "
-              f"filled {filled}, missing {expected - filled}. List: missing_cells.md.",
+              f"filled {filled}, missing {expected - filled}. List: missing_cells.md."
+              + (f" Not counted: {planned} cell(s) planned out of scope by design." if planned else ""),
               f"- Total measurement rows in the ledger (seed x metric x split, all statuses): {state['header']['n_rows']}.", ""]
     return "\n".join(lines) + "\n"
 
 
-def missing_markdown(state: dict, models: list, missing: list) -> str:
+def missing_markdown(state: dict, models: list, missing: list, planned: Optional[list] = None) -> str:
     lines = header_lines(state, "Missing cells")
     counts = defaultdict(int)
     for entry in missing:
@@ -693,6 +823,12 @@ def missing_markdown(state: dict, models: list, missing: list) -> str:
     for entry in missing:
         lines.append(f"| {entry['task']} | {entry['model_key']} | {entry['protocol_id']} | {entry['eval_split']} | "
                      f"{entry['subset']} | {entry['metric']} | {entry['category']} | {entry['hint']} |")
+    if planned:
+        lines += ["", f"## Planned out of scope by design ({len(planned)}; not missing, not counted above)", ""]
+        lines += scope_legend(state, {(entry["model_key"], entry["reason"]) for entry in planned}) + [""]
+        lines += ["| task | model | protocol | eval_split | subset | metric |", "|---|---|---|---|---|---|"]
+        lines += [f"| {e['task']} | {e['model_key']} | {e['protocol_id']} | {e['eval_split']} | {e['subset']} | "
+                  f"{e['metric']} |" for e in planned]
     return "\n".join(lines) + "\n"
 
 
@@ -864,19 +1000,32 @@ def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None,
         if "summary" in which:
             _write(reports / "summary.md", summary_page(state, selected), written)
         if "missing" in which:
-            missing = missing_cells(state, selected)
-            _write(reports / "missing_cells.md", missing_markdown(state, selected, missing), written)
+            planned: list = []
+            missing = missing_cells(state, selected, planned=planned)
+            _write(reports / "missing_cells.md", missing_markdown(state, selected, missing, planned), written)
             _write(reports / "missing_cells.csv", _csv_text(missing), written)
     return written
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=("report", "summary", "missing"))
+    parser.add_argument("command", choices=("report", "summary", "missing", "declare-scope"))
     parser.add_argument("--results-root", type=Path, default=None, help=f"default: ${ledger.ENV_VAR}")
     parser.add_argument("--models", nargs="*", default=None,
                         help="default: summary_models in <root>/comparisons.yaml, else every model of the ledger")
+    parser.add_argument("--model", help="declare-scope: the model (for example <snapshot>.random_init)")
+    parser.add_argument("--protocol-family", choices=SCOPE_FAMILIES, help="declare-scope: protocol family of the cells")
+    parser.add_argument("--tasks", nargs="*", default=None,
+                        help="declare-scope: tasks planned out of scope (replaces the entry of the model and family; "
+                             "no task removes it)")
+    parser.add_argument("--reason", help="declare-scope: a scope_reasons key of the catalog")
     args = parser.parse_args(argv)
+    if args.command == "declare-scope":
+        if not (args.model and args.protocol_family and args.tasks is not None and args.reason):
+            parser.error("declare-scope needs --model, --protocol-family, --tasks and --reason")
+        changed = declare_planned_scope(args.results_root, args.model, args.protocol_family, args.tasks, args.reason)
+        print(json.dumps({"file": str(ledger.results_root(args.results_root) / SCOPE_FILE), "changed": changed}))
+        return 0
     which = {"report": ("tasks", "timeline", "summary", "missing"), "summary": ("summary",),
              "missing": ("missing",)}[args.command]
     written = write_reports(args.results_root, models=args.models, which=which)

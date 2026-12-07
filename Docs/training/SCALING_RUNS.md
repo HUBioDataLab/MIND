@@ -163,9 +163,22 @@ and in the eval stage marker. The remaining random-init fine-tunes are added lat
 `RUN`, by `make ds-run MODELS=<final>.random_init TASKS=<the tasks listed as not run yet> HEADS=finetune SEEDS="<seeds>"
 GPU=<ids>` (`PLAN=1` prints that command with the task list and the seeds of the eval filled in; the seeds are always
 written out, because `make ds-run` defaults to three). `EVAL_RI_FINETUNE_TASKS=none` leaves every random-init
-fine-tune for that later command; the final snapshot is still fine-tuned and the control still probed on every task. The per-task tables of the ledger report show such a
-random-init fine-tune column as `not run yet` beside its snapshot. The report's expected-cell list covers the probe
-protocols only, so these cells are not listed in `missing_cells.md`.
+fine-tune for that later command; the final snapshot is still fine-tuned and the control still probed on every task.
+
+The eval stage declares the left-out fine-tunes of the control as planned out of scope by design: it writes the tasks
+of `skipped_out_of_scope` to `planned_scope.yaml` in the ledger root (entry of `<final>.random_init`, protocol family
+`finetune`, reason `random_init_finetune_not_scheduled`; the latest eval scope replaces the entry, an empty scope removes
+it). The per-task tables of the ledger report then show such a cell as `planned out of scope by design`, with the
+written reason of the catalog (`scope_reasons`) as a legend line, instead of `not run yet`; `ds-compare` lists it under
+"Cells only in" with the same wording. A control column without a declaration still reads `not run yet`, and a result
+of the cell always replaces the label. The report's expected-cell list covers the probe protocols only, so the
+fine-tune cells are not listed in `missing_cells.md`; a declared probe cell is listed there under "Planned out of
+scope by design" and counted neither as expected nor as missing. The reason states what was measured (a random-init
+fine-tune that keeps the fixed feature standardisation collapsed on protein tasks, so the frozen probes are the
+comparison to read) and what is not established (that the default task list is sufficient or was chosen independently
+of the test splits, and whether the protein controls become sound at a lower encoder learning rate). A run whose
+evaluation did not declare its scope is declared with
+`python -m downstream.ledger_report declare-scope --model <final>.random_init --protocol-family finetune --tasks <tasks> --reason random_init_finetune_not_scheduled`.
 
 **Summary report.** When the ledger root has a `comparisons.yaml`, the eval stage appends `<final>` and
 `<final>.random_init` to its `summary_models` (once, other entries and keys kept, comments dropped) before the first job,

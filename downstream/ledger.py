@@ -113,6 +113,9 @@ def load_catalog(path: Path = CATALOG_PATH) -> dict:
     if catalog.get("schema_version") != 1:
         raise ValueError(f"{path}: unsupported catalog schema_version {catalog.get('schema_version')!r}")
     metrics, tasks = catalog["metrics"], catalog["tasks"]
+    for key, text in (catalog.get("scope_reasons") or {}).items():
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"{path}: scope_reasons.{key} must be a non-empty string")
     families = {spec.get("family") for spec in tasks.values()}
     for model, entry in (catalog.get("fingerprint_baselines") or {}).items():
         unknown = sorted(set(entry.get("families") or ()) - families)

@@ -2058,10 +2058,20 @@ class Driver:
         added = ledger_report.add_summary_models(None, [final, f"{final}.random_init"])
         if added:
             self.say(f"summary_models of comparisons.yaml: added {', '.join(added)}")
+        # the control's fine-tunes this evaluation leaves out are a planned absence, not a missing result
+        try:
+            scope_changed = ledger_report.declare_planned_scope(None, f"{final}.random_init", "finetune",
+                                                                matrix["skipped_out_of_scope"],
+                                                                "random_init_finetune_not_scheduled")
+        except ValueError as exc:
+            return [f"planned_scope.yaml: {exc}"], {}
+        if scope_changed:
+            self.say(f"planned_scope.yaml: {final}.random_init fine-tune planned out of scope for "
+                     f"{', '.join(matrix['skipped_out_of_scope']) or 'no task'}")
         details = {"evaluated_snapshots": evaluated, "eval_snapshots": self.request.eval_snapshots,
                    "eval_seeds": list(self.request.eval_seeds or RUN_ALL_SEEDS),
                    "eval_seeds_source": "EVAL_SEEDS" if self.request.eval_seeds else "run_all default",
-                   "random_init_matrix": matrix, "summary_models_added": added,
+                   "random_init_matrix": matrix, "summary_models_added": added, "planned_scope_changed": scope_changed,
                    "recorded_ri_finetune_tasks": params.ri_finetune_tasks,
                    "eval_ri_finetune_tasks": self.request.eval_ri_finetune_tasks}
         gpus = self._reserve(self.request.eval_gpus, "eval", wait=True)
