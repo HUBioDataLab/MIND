@@ -315,10 +315,11 @@ def report_sources(state: dict, task: str, models: list) -> list:
                         "row_ids": {(r["subset"], r["metric"]): r["row_id"] for r in rows}})
     seen = {}
     for source in sources:  # one run per seed in a setting: two files would be averaged as two seeds
-        key = (source["split_tag"], source["protocol"], *source["setting"].values(), source["model"], source["seed"])
+        key = (source["split_tag"], setting_key(source), source["model"], source["seed"])
         if key in seen:
             raise SubsetError(f"model {source['model']!r} seed {source['seed']} has two valid test sources in one setting "
-                              f"{source['setting']}: {seen[key]} and {source['path']}; mark the older one superseded")
+                              f"(settings hash {source['settings']}, {source['setting']}): {seen[key]} and "
+                              f"{source['path']}; mark the older one superseded")
         seen[key] = source["path"]
     missing = sorted(set(models) - {s["model"] for s in sources})
     if missing:
@@ -529,7 +530,8 @@ def summarize(kind: str, members: list, boot: dict, mask: np.ndarray, control: O
 
     A cell is one (setting, model); the setting is the full report setting (``setting_key``), so runs of two data
     revisions or poolings never share a cell. The control of a cell is the control model's cell with the same protocol,
-    data revision, pooling, representation and data fingerprint (settings hash may differ and is flagged).
+    data revision, pooling, representation and data fingerprint; among several such cells, the one with the same settings
+    hash. If none has it, a single control cell of other settings is used and flagged; several are refused.
     """
     cells = []
     for key in sorted({setting_key(s) for s in members}, key=str):
@@ -564,6 +566,9 @@ def summarize(kind: str, members: list, boot: dict, mask: np.ndarray, control: O
         for cell in [c for c in cells if c["model"] != control]:
             matches = [c for c in cells if c["model"] == control and
                        tuple(c[f] for f in match_fields) == tuple(cell[f] for f in match_fields)]
+            exact = [c for c in matches if c["settings_sha256"] == cell["settings_sha256"]]
+            if exact:  # the control cell of the very same probe or fine-tune settings is the one to compare with
+                matches = exact
             if len(matches) > 1:
                 raise SubsetError(f"control {control!r} has {len(matches)} cells for the setting of {cell['model']!r} "
                                   f"{tuple(cell[f] for f in match_fields)}")

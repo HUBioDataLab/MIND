@@ -305,6 +305,29 @@ def test_two_data_revisions_of_one_seed_stay_two_cells(rsr, tmp_path):
     assert controls == {"rev_v2": [0, 1, 2], "rev_v3": [0]}
 
 
+def test_two_probe_settings_of_one_seed_stay_two_cells_with_their_own_control(rsr, tmp_path):
+    root, _, audit = rsr
+    second = tmp_path / "outputs_lr"                    # same model, protocol, data and seed 0, another probe learning rate
+    for model, sha, quality in (("model_a", SHA_A, 0.5), ("model_b", SHA_B, 0.2)):
+        card(second, model, sha)
+        folder = _rsr_run(second, model, 0, sha, quality * 1.5)
+        config = json.loads((folder / "config.json").read_text())
+        config["probe"]["lr"] = config["probe"]["lr"] * 2
+        (folder / "config.json").write_text(json.dumps(config))
+    ledger.ingest(root, outputs_root=second, command="test")
+    settings = ledger_report.sections(ledger_report.load_state(root), "rsr")
+    assert len({s["protocol_settings_sha256"] for s in settings}) == 2
+    assert len({s["data_fingerprint"] for s in settings}) == 1
+    assert _run(root, audit, tmp_path / "out", "--dry-run") == 0
+    cells = json.loads((tmp_path / "out" / "summary.json").read_text())["splits"]["None"]["cells"]
+    wanted = [c for c in cells if (c["model"], c["block"], c["metric"]) == ("model_a", "mean_per_puzzle", "spearman_rho")]
+    assert sorted(c["seeds"] for c in wanted) == [[0], [0, 1, 2]]
+    assert len({c["settings_sha256"] for c in wanted}) == 2
+    for cell in wanted:                                  # each cell is compared with the control of its own setting
+        assert cell["minus_control"]["same_settings"] is True
+        assert cell["minus_control"]["common_seeds"] == cell["seeds"]
+
+
 def test_a_duplicate_seed_inside_one_setting_is_refused(rsr, monkeypatch):
     root, _, _ = rsr
     real = ledger_report.sections
