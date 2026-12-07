@@ -124,7 +124,7 @@ class DriverTerminated(Exception):
 
 
 class NotStarted(ScalingError):
-    """A stage could not begin (nothing was started or written for it); a re-run may try again."""
+    """A stage could not begin (no child was started; only the failed state is written); a re-run may try again."""
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1273,6 +1273,10 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
                 return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": params.epochs,
                         "global_step": params.epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
                         "notes": [], "rng_state": False}, []
+            # the terminal checkpoint holds every planned epoch, so no resume can follow it: say why the stage
+            # cannot be completed from it instead of letting the resume checks report "EPOCHS is the total target"
+            return None, [f"the terminal checkpoint {terminal} exists but the train stage cannot be completed from "
+                          f"it: {'; '.join(problems)}; start a new RUN"]
         candidates = boundary_candidates(files.train_dir) if files.train_dir.is_dir() else []
         if candidates:
             newest = candidates[0]

@@ -257,7 +257,7 @@ If the newest one fails, the resume is refused and an older checkpoint is not us
 epoch-boundary checkpoint the preflight says so; `RUN=<new id>` then starts from scratch (an existing run directory
 is never overwritten). A train stage that failed on non-finite values is not resumed (it would replay the same
 steps). The driver takes the run lock and resolves the resume plan again (a newer checkpoint written since the
-preflight changes the plan, and a start from the old plan is refused with nothing written), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
+preflight changes the plan, and a start from the old plan is refused: the driver writes the failed stage marker `stages/train.json` and `state.json` with the reason (and `driver.json` and `driver.lock` from taking the run lock), but no checkpoint is moved, `manifest.json` stays unchanged, no GPU is reserved and no trainer starts), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
 `last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted
 attempt to `train/superseded/attempt-<n>/`, appends the resume to the manifest and starts the trainer with
 `--ckpt-path`. The CSV log of the new attempt is a new `version_<n>`; the manifest, with `csv_first_version`, is
@@ -328,6 +328,10 @@ inventory besides the learning rate), ranks them with `core.scale_pilot_summary`
 final validation loss, then the lower learning rate, so ties go to the lower learning rate) and prints
 `CHOSEN_LR <lr>`. It exits 1 when a run is unfinished or every run is flagged, and 3 when the chosen learning rate is
 the smallest or largest of a grid of three or more (extend the grid).
+A pilot run whose `manifest.json` lacks `csv_first_version` (a record written before the validation was tied to its
+attempt) is refused by `scale-pilot-pick`, and a train stage cut after its terminal checkpoint is refused with the
+same cause; such old pilot records cannot be used and are not migrated (guessing the attempt binding could accept a
+validation of an earlier attempt), so run the pilot again under a new `RUN`.
 
 ## GPU rules
 

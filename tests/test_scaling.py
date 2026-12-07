@@ -1817,7 +1817,7 @@ def test_a_driver_crash_right_after_the_trainer_start_never_accepts_the_earlier_
     assert scaling.attempt_csv_version(second.files) == 1
     fresh = env.preflight(env.request(epochs=2, resume_every=1, stages="train"))
     assert not fresh.ok and (fresh.resume is None or fresh.resume["kind"] != "complete"), fresh.text()
-    assert "completed 2 epochs already" in _failed(fresh, "resume")[0].detail
+    assert "no validation loss" in _failed(fresh, "resume")[0].detail
     assert not second.files.done("train")
 
 
@@ -1904,3 +1904,17 @@ def test_the_driver_verifies_the_inventory_itself_under_the_lock(env):
     changed = env.request(epochs=1, stages="train", run="other", expected=inventory)
     assert scaling.Driver(changed, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
     assert "bound to the data inventory" in scaling.read_json(changed.files.state_json)["reason"]
+
+
+def test_a_record_without_the_attempt_binding_names_the_real_cause_on_terminal_recovery(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()                 # cut after the terminal checkpoint
+    manifest = scaling.read_json(request.files.manifest_json)
+    del manifest["csv_first_version"]                           # a record written before the field existed
+    scaling.write_json_atomic(request.files.manifest_json, manifest)
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert not check.ok
+    detail = _failed(check, "resume")[0].detail
+    assert "csv_first_version" in detail and "terminal checkpoint" in detail
+    assert "total target" not in detail and "completed 2 epochs already" not in detail
