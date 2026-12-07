@@ -291,7 +291,7 @@ def test_metrics_outside_the_catalog_are_kept_and_marked(tmp_path):
 
 # -- T6b: a task of another checkout in the shared outputs root must not block the ingest of the others ------------
 
-def _foreign_task_file(outputs, task="thermostability", model_id="model_a"):
+def _foreign_task_file(outputs, task="futuretask", model_id="model_a"):
     metrics = {**ec_metrics(model_id, 0, 0.5), "task": task}
     return write_probe(outputs, metrics) / "metrics.json"
 
@@ -327,18 +327,18 @@ def test_file_of_an_unknown_task_is_ingested_once_the_catalog_knows_it(tmp_path)
     _foreign_task_file(outputs)
     ledger.ingest(root, outputs_root=outputs, command="test")
     catalog = ledger.load_catalog()
-    catalog["tasks"]["thermostability"] = catalog["tasks"]["ec"]
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
     record = ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
     assert record["files_unknown_task"] == [] and record["rows_added"] > 0
-    assert {row["task"] for row in _rows(root)} == {"ec", "thermostability"}
+    assert {row["task"] for row in _rows(root)} == {"ec", "futuretask"}
 
 
 def test_metrics_naming_an_unknown_task_in_a_known_task_folder_stay_an_error_naming_the_file(tmp_path):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     card(outputs, "model_a", SHA_A)
     path = write_probe(outputs, ec_metrics("model_a", 0, 0.5)) / "metrics.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "task": "thermostability"}))
-    with pytest.raises(ValueError, match=r"thermostability.*not in the ledger catalog") as error:
+    path.write_text(json.dumps({**json.loads(path.read_text()), "task": "futuretask"}))
+    with pytest.raises(ValueError, match=r"futuretask.*not in the ledger catalog") as error:
         ledger.ingest(root, outputs_root=outputs, command="test")
     assert str(path) in str(error.value)
 

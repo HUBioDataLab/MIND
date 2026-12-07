@@ -473,12 +473,12 @@ def test_comparison_skips_ledger_rows_of_a_task_outside_the_catalog(tmp_path, ca
         _ec_run(outputs, "A", seed, predictions, SHA_A)
         _ec_run(outputs, "B", seed, predictions, SHA_B)
     for model, sha in (("A", SHA_A), ("B", SHA_B)):
-        write_probe(outputs, {**ec_metrics(model, 0, 0.5), "task": "thermostability"}, sha=sha)
+        write_probe(outputs, {**ec_metrics(model, 0, 0.5), "task": "futuretask"}, sha=sha)
     catalog = ledger.load_catalog()
-    catalog["tasks"]["thermostability"] = catalog["tasks"]["ec"]
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
     ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
     written = ledger_compare.write_compare(root, "A", "B", n_boot=20)  # this checkout's catalog lacks the task
     text = written[0].read_text()
-    assert "Not shown: unknown task" in text and "thermostability" in text
-    assert "| ec |" in text and "| thermostability |" not in text
+    assert "Not shown: unknown task" in text and "futuretask" in text
+    assert "| ec |" in text and "| futuretask |" not in text
     assert "WARNING" in capsys.readouterr().err
