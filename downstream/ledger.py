@@ -841,12 +841,21 @@ def _embedding_sets(outputs_root: Path) -> list:
 
 def ingest(root: Optional[Path] = None, *, outputs_root: Optional[Path] = None, eval_dirs: Iterable[Path] = (),
            command: Optional[str] = None, catalog: Optional[dict] = None) -> dict:
-    """Add every new result file under ``outputs_root`` and each evaluation directory; re-running is safe."""
+    """Add every new result file under ``outputs_root`` and each evaluation directory; re-running is safe.
+
+    The outputs root is shared by every checkout, so it can hold results of a task this checkout's catalog does not
+    know (a task added on another branch). Those files are not ingested and not lost: they are listed in the ingest
+    record (``files_unknown_task``) and by the command line, and a later ingest with a catalog that knows the task
+    adds them. Every other problem with a file stays an error.
+    """
     root = results_root(root)
     catalog = catalog or load_catalog()
     started = now_utc()
     eval_dirs = [Path(d) for d in eval_dirs]
     metric_files = sorted(Path(outputs_root).glob("downstream/*/*/*/seed*/metrics.json")) if outputs_root else []
+    # downstream/<task>/<model>/<protocol>/seed<k>/metrics.json
+    unknown_task_files = [path for path in metric_files if path.parents[3].name not in catalog["tasks"]]
+    metric_files = [path for path in metric_files if path.parents[3].name in catalog["tasks"]]
     if outputs_root is not None and not Path(outputs_root).is_dir():
         raise LedgerError(f"outputs root {outputs_root} does not exist")
     with _locked(root):
@@ -879,6 +888,7 @@ def ingest(root: Optional[Path] = None, *, outputs_root: Optional[Path] = None, 
                   "eval_dirs": [str(d.resolve()) for d in eval_dirs], "files_seen": len(sources),
                   "rows_added": len(new_rows), "models_added": sorted(new_models),
                   "files_skipped_same_sha": skipped,
+                  "files_unknown_task": [str(path) for path in unknown_task_files],
                   "embedding_sets": _embedding_sets(outputs_root) if outputs_root else [],
                   "catalog_sha256": catalog["sha256"]}
         _append_locked(root, "measurements", new_rows)
@@ -1118,6 +1128,8 @@ def main(argv=None) -> int:
             parser.error("add needs --outputs-root and/or --eval-dir")
         result = ingest(args.results_root, outputs_root=args.outputs_root, eval_dirs=args.eval_dir,
                         command=" ".join(sys.argv))
+        for path in result["files_unknown_task"]:
+            print(f"WARNING: not ingested, its task is not in the ledger catalog {CATALOG_PATH}: {path}", file=sys.stderr)
         result = {k: v for k, v in result.items() if k != "embedding_sets"} | {
             "embedding_sets": len(result["embedding_sets"])}
     elif args.command == "annotate":

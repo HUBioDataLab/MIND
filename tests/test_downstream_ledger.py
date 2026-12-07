@@ -289,6 +289,50 @@ def test_metrics_outside_the_catalog_are_kept_and_marked(tmp_path):
     assert extra["is_catalog_metric"] is False and extra["value"] == 0.1
 
 
+# -- T6b: a task of another checkout in the shared outputs root must not block the ingest of the others ------------
+
+def _foreign_task_file(outputs, task="thermostability", model_id="model_a"):
+    metrics = {**ec_metrics(model_id, 0, 0.5), "task": task}
+    return write_probe(outputs, metrics) / "metrics.json"
+
+
+def test_result_of_a_task_outside_the_catalog_is_listed_and_the_known_files_are_ingested(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    foreign = _foreign_task_file(outputs)
+    record = ledger.ingest(root, outputs_root=outputs, command="test")
+    assert record["files_seen"] == 1 and record["rows_added"] > 0
+    assert record["files_unknown_task"] == [str(foreign)]
+    assert {row["task"] for row in _rows(root)} == {"ec"}
+    again = ledger.ingest(root, outputs_root=outputs, command="test")  # still visible, still nothing added
+    assert again["rows_added"] == 0 and again["files_unknown_task"] == [str(foreign)]
+
+
+def test_command_line_warns_for_each_file_of_an_unknown_task(tmp_path, capsys):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    foreign = _foreign_task_file(outputs)
+    assert ledger.main(["--results-root", str(root), "add", "--outputs-root", str(outputs)]) == 0
+    captured = capsys.readouterr()
+    assert "not in the ledger catalog" in captured.err and str(foreign) in captured.err
+    assert json.loads(captured.out)["files_unknown_task"] == [str(foreign)]
+
+
+def test_file_of_an_unknown_task_is_ingested_once_the_catalog_knows_it(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    _foreign_task_file(outputs)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["thermostability"] = catalog["tasks"]["ec"]
+    record = ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
+    assert record["files_unknown_task"] == [] and record["rows_added"] > 0
+    assert {row["task"] for row in _rows(root)} == {"ec", "thermostability"}
+
+
 # -- T7: concurrent writers never interleave or lose lines ---------------------------------------------------
 
 def _append_many(root, worker):
