@@ -212,7 +212,6 @@ class Env:
         assert check.ok, check.text()
         scaling.create_run(request, check)
         request.resume_source = check.resume
-        request.data_sha256 = check.data_sha256
         messages = []
         driver = scaling.Driver(request, self.commands, self.host, self.locks, poll=0.05, gpu_wait_poll=0.01,
                                 out=messages.append, **kwargs)
@@ -1849,11 +1848,59 @@ def test_the_driver_checks_the_inventory_binding_under_the_lock(env):
     check = env.preflight(request)
     scaling.create_run(request, check)
     stale = env.request(epochs=1, stages="train")                    # a preflight of a command without EXPECTED
-    stale.resume_source, stale.data_sha256 = None, None              # (it ran before the run was bound)
+    stale.resume_source = None                                       # (it ran before the run was bound)
     messages = []
     assert scaling.Driver(stale, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
     assert any("no EXPECTED was given" in m for m in messages) and not stale.files.train_dir.exists()
     assert "no EXPECTED" in scaling.read_json(stale.files.state_json)["reason"]
-    request.data_sha256 = check.data_sha256
-    assert "--data-sha256" in scaling.driver_argv(env.commands, request)
+    argv = scaling.driver_argv(env.commands, request)
+    assert argv[argv.index("--expected") + 1] == str(one.resolve()) and "--data-sha256" not in argv
     assert scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 0
+
+
+def test_a_digest_handed_to_the_driver_is_no_proof_that_expected_was_checked(env):
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory)
+    check = env.preflight(request)
+    assert check.ok
+    scaling.create_run(request, check)
+    bypass = env.request(epochs=1, stages="train")                   # a hand-run driver: no EXPECTED
+    bypass.data_sha256 = check.data_sha256                            # a self-asserted digest changes nothing
+    messages = []
+    assert scaling.Driver(bypass, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert any("no EXPECTED was given" in m for m in messages) and not bypass.files.train_dir.exists()
+    assert scaling.read_json(bypass.files.state_json)["state"] == "failed"
+    assert not scaling.read_json(bypass.files.driver_json).get("ended_utc") is None
+    parser = scaling.build_parser()
+    with pytest.raises(SystemExit):                                   # the digest option no longer exists
+        parser.parse_args(["drive", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "1",
+                           "--data-sha256", check.data_sha256])
+
+
+def test_the_driver_verifies_the_inventory_itself_under_the_lock(env):
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    calls = env.tmp / "verify_calls.txt"
+    env.commands.verify_data = [sys.executable, "-c", f"import sys; open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) "
+                                                     "+ chr(10)); raise SystemExit(0)"]
+    messages = []
+    driver = scaling.Driver(env.request(epochs=1, stages="train", expected=inventory), env.commands, env.host,
+                            env.locks, poll=0.05, out=messages.append)
+    assert driver.run() == 0, messages
+    assert str(inventory) in calls.read_text()                         # the driver ran verify_data on EXPECTED
+    # a failing verification and a changed file both refuse the run before anything is started
+    scaling.create_run(env.request(epochs=1, stages="train", run="other", expected=inventory),
+                       env.preflight(env.request(epochs=1, stages="train", run="other", expected=inventory)))
+    env.commands.verify_data = [sys.executable, "-c", "print('bad inventory'); raise SystemExit(3)"]
+    failing = env.request(epochs=1, stages="train", run="other", expected=inventory)
+    assert scaling.Driver(failing, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert "verify_data" in scaling.read_json(failing.files.state_json)["reason"] and not failing.files.train_dir.exists()
+    env.commands.verify_data = env.env_ok
+    inventory.write_text("a: 2\n")
+    changed = env.request(epochs=1, stages="train", run="other", expected=inventory)
+    assert scaling.Driver(changed, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert "bound to the data inventory" in scaling.read_json(changed.files.state_json)["reason"]

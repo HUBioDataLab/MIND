@@ -55,7 +55,7 @@ another one.
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
-| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it | no data check |
+| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it; the driver runs `verify_data` on it again under the run lock, so `EXPECTED` is passed on to it (no digest argument counts as proof) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
 | `ALLOW_CODE_CHANGE` | `1` lets a snapshot or eval stage continue on a commit other than the one it first started on (the stage is re-pinned and the change is recorded in `stages/<stage>.pin.json`) | refused |

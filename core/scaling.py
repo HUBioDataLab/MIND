@@ -1161,7 +1161,6 @@ class Request:
     milestone_heads: Optional[str] = None   # heads of those snapshots; None: the probe heads of the run
     from_record: tuple = ()                 # parameters taken from run.json because they were not given
     resume_source: Optional[dict] = None    # set by launch from the preflight result; the driver reads it
-    data_sha256: Optional[str] = None       # likewise: sha256 of the verified EXPECTED inventory (None: not given)
 
     @property
     def files(self) -> RunFiles:
@@ -1736,6 +1735,27 @@ class Driver:
             self._lock_handle.close()
             self._lock_handle = None
 
+    def _data_problems(self) -> list:
+        """Why the data of a run bound to an inventory is not proven to match it; checked by this driver itself.
+
+        A digest handed in by the caller is no proof: the driver runs ``verify_data`` against ``EXPECTED`` under
+        the lock and hashes that file, as the preflight does, so a hand-run driver cannot skip the check.
+        """
+        record, request, params = self.record, self.request, self.params
+        train_pending = "train" in request.stages and not self.files.done("train")
+        if not record.get("data_inventory_sha256"):
+            return []
+        if request.expected is None:
+            return data_binding_problems(record, None, False, params.run, train_pending=train_pending)
+        code, tail = _run_check(self.commands.verify_data + ["--config-yaml-path", self.config.path, "--expected",
+                                                             str(request.expected), "--seed", str(params.seed),
+                                                             "--epochs", str(params.epochs)],
+                                {"CUDA_VISIBLE_DEVICES": ""})
+        if code != 0:
+            return [f"verify_data of {request.expected} exited {code}: {tail}"]
+        return data_binding_problems(record, sha256_file(Path(request.expected)), True, params.run,
+                                     train_pending=train_pending)
+
     def run(self) -> int:
         if self.record is None or recorded_params(self.record) != self.params.fingerprint:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
@@ -1750,9 +1770,7 @@ class Driver:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
             self._unlock()
             return 2
-        problems = data_binding_problems(self.record, self.request.data_sha256, self.request.data_sha256 is not None,
-                                         self.params.run, train_pending="train" in self.request.stages
-                                         and not self.files.done("train"))
+        problems = self._data_problems()
         if problems:                                        # checked under the lock, as the run may have changed
             reason = "; ".join(problems)
             self.files.set_state("failed", reason=reason)
@@ -2150,7 +2168,7 @@ def driver_argv(commands: Commands, request: Request) -> list:
     argv += ["--force"] if request.force else []
     argv += ["--allow-code-change"] if request.allow_code_change else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
-    argv += ["--data-sha256", request.data_sha256] if request.data_sha256 else []
+    argv += ["--expected", str(Path(request.expected).resolve())] if request.expected is not None else []
     return argv + (["--pilot"] if params.pilot else [])
 
 
@@ -2183,7 +2201,6 @@ def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spaw
     files, params = request.files, request.params
     create_run(request, check)
     request.resume_source = check.resume
-    request.data_sha256 = check.data_sha256
     log = new_log(request.layout.log_dir, f"scale_{params.run}")
     pid = spawn(driver_argv(commands, request), log)
     print(f"Run {params.run}: driver pid {pid}, log {log}", flush=True)
@@ -2576,7 +2593,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(drive)
     drive.add_argument("--allow-code-change", action="store_true", help=argparse.SUPPRESS)
     drive.add_argument("--resume-source", type=json.loads, default=None, help=argparse.SUPPRESS)
-    drive.add_argument("--data-sha256", default=None, help=argparse.SUPPRESS)
+    drive.add_argument("--expected", type=Path, default=None, help=argparse.SUPPRESS)
     status = commands.add_parser("status")
     status.add_argument("--run", required=True)
     status.add_argument("--interval", type=float, default=5.0, help="seconds between the two log observations")
@@ -2648,8 +2665,7 @@ def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
                    resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
                    eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None
                                                             and args.command == "run" else None),
-                   from_record=taken, resume_source=getattr(args, "resume_source", None),
-                   data_sha256=getattr(args, "data_sha256", None))
+                   from_record=taken, resume_source=getattr(args, "resume_source", None))
 
 
 def run_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *, spawn=spawn_driver) -> int:
