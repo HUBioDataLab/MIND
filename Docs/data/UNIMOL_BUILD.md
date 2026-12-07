@@ -170,10 +170,16 @@ What this comparison shows, for these four chunks only:
   different partition. Fragment counts for chunk 1: its samples store 275 distinct fragment
   strings; 264 of them are multi-atom when parsed with RDKit `sanitize=False` (49 of these 264 cannot be
   parsed standalone with sanitization, so a count made with sanitization gives a different number), and 56
-  of the 264 are not strings of the vendored PS_300 vocabulary. 69,094 of the 93,641 samples (73.8%)
-  contain at least one such string, whereas the builder only produces PS_300 fragments. Among the 56,458
-  samples with a different partition, 9,727 have only PS_300 strings, so a different vocabulary does not
-  account for all differences. The tokenizer configuration that produced the stored chunks is not available.
+  of the 264 are not strings of the vendored PS_300 vocabulary (the first column of `ps_vocab_300.txt`,
+  compared as exact strings). Single-atom strings are not counted here; 10 of the 11 single-atom strings
+  of chunk 1 (for example `[Br]`, `[C]`) are also absent from PS_300, and a looser rule that counts every
+  string of more than two characters that is not in PS_300 gives larger numbers (69,094 samples with such a
+  string; 9,727 samples with a different partition without one). With the definition above, 30,160 of
+  the 93,643 stored samples of chunk 1 (32.2% of the 93,641 that could be re-tokenized; the same 30,160
+  samples) contain at least one multi-atom string outside PS_300, whereas the builder only produces PS_300
+  fragments. Among the 56,458 samples with a different partition, 26,298 contain no multi-atom string
+  outside PS_300, so a different vocabulary does not account for all differences. The tokenizer
+  configuration that produced the stored chunks is not available.
   A different vocabulary is therefore a likely contributor, not an established single cause.
 
 The builder thus reproduces the molecules, the compared geometry and the counts for the measured chunks, but
