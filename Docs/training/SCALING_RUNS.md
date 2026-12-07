@@ -122,9 +122,11 @@ evaluation. Extra seeds, extra milestone snapshots and the later random-init fin
 seed whose `metrics.json` exists, so `make ds-run MODELS=<final> SEEDS="0 1 2" GPU=<ids>` trains seeds 1 and 2 only.
 What such a repeat still does is cheap and CPU only: it re-reads the plan, adds the outputs to the ledger (idempotent),
 and rewrites the comparison and the report. For the `npass_*` tasks, whose split is redrawn per seed, every new seed
-also needs its own embeddings. The ledger records the seeds each run was asked for, so a cell from seed 0 alone is not
-reported as missing seeds. `PLAN=1` prints the number of fine-tune jobs of the final snapshot and their estimated
-hours: one `run_all` job per task, except that each `npass_*` task has one job per seed (33 jobs at one seed, 49 at
+also needs its own embeddings. For most tasks the ledger records the seeds each run was asked for, so a cell from seed 0
+alone is not reported as missing seeds. The `npass_*` tasks differ: their expected seeds come from the protocol
+settings, which always list seeds 0, 1 and 2, so a run of seed 0 alone shows `MISSING:seeds 1/3` in the cells of
+those tasks (8 tasks x RMSE and MAE of the mlp probe = 16 cells). `PLAN=1` prints the number of fine-tune jobs of
+the final snapshot and their estimated hours: one `run_all` job per task, except that each `npass_*` task has one job per seed (33 jobs at one seed, 49 at
 three, on the full task list).
 
 **Random-init scope.** The requested and resolved scope (tasks probed, tasks fine-tuned, tasks whose random-init
