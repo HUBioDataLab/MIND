@@ -665,6 +665,8 @@ def flatten_run(metrics_path: Path, catalog: dict, outputs_root: Optional[Path])
     if unknown:
         raise ValueError(f"{where}: unexpected top-level keys {sorted(unknown)}")
     task = metrics.get("task")
+    if task not in catalog["tasks"]:
+        raise ValueError(f"{where}: task {task!r} is not in the ledger catalog {CATALOG_PATH}")
     spec = task_spec(catalog, task)
     missing: list = []
     if "kind" not in metrics:  # EC probes written before the kind field existed; listed, not hidden

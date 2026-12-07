@@ -333,6 +333,16 @@ def test_file_of_an_unknown_task_is_ingested_once_the_catalog_knows_it(tmp_path)
     assert {row["task"] for row in _rows(root)} == {"ec", "thermostability"}
 
 
+def test_metrics_naming_an_unknown_task_in_a_known_task_folder_stay_an_error_naming_the_file(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    path = write_probe(outputs, ec_metrics("model_a", 0, 0.5)) / "metrics.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "task": "thermostability"}))
+    with pytest.raises(ValueError, match=r"thermostability.*not in the ledger catalog") as error:
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    assert str(path) in str(error.value)
+
+
 # -- T7: concurrent writers never interleave or lose lines ---------------------------------------------------
 
 def _append_many(root, worker):
