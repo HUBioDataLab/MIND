@@ -514,8 +514,37 @@ def test_a_pretrained_model_named_like_a_random_init_control_is_refused(tmp_path
     card(outputs, "model_a.random_init", SHA_A)
     write_probe(outputs, ec_metrics("model_a.random_init", 0, 0.2))                      # pretrained, named like a control
     write_probe(outputs, ec_metrics("model_a.random_init", 1, 0.8), random_init=True)    # the control of model_a
-    with pytest.raises(ledger.LedgerError, match="model kind"):
+    with pytest.raises(ledger.LedgerError, match="recorded as both"):
         ledger.ingest(root, outputs_root=outputs, command="test")
+
+
+def test_the_refusal_of_a_shared_key_names_the_colliding_files_of_both_kinds(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    card(outputs, "model_a.random_init", SHA_A)
+    pretrained = [write_probe(outputs, ec_metrics("model_a.random_init", seed, 0.2)) for seed in (0, 1)]
+    controls = [write_probe(outputs, ec_metrics("model_a.random_init", seed, 0.8), random_init=True)
+                for seed in (2, 3, 4, 5, 6)]
+    with pytest.raises(ledger.LedgerError) as caught:
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    text = str(caught.value)
+    assert "recorded as both 'mind'" in text and "'mind_random_init'" in text
+    for folder in pretrained:  # every file of the two-file side
+        assert str((folder / "metrics.json").resolve()) in text
+    assert sum(str((folder / "metrics.json").resolve()) in text for folder in controls) == 3  # the first three, sorted
+    assert "and 2 more" in text
+    assert ledger.read_records(root, "measurements") == []  # still refused, nothing appended
+
+
+def test_metrics_files_lists_the_files_of_one_model_and_kind():
+    rows = [{"model_key": "m", "model_kind": "mind", "source_metrics_path": "/x/b.json"},
+            {"model_key": "m", "model_kind": "mind", "source_metrics_path": "/x/a.json"},
+            {"model_key": "m", "model_kind": "mind_random_init", "source_metrics_path": "/y/c.json"},
+            {"model_key": "n", "model_kind": "mind", "source_metrics_path": "/z/d.json"}]
+    assert ledger.metrics_files(rows, "m", "mind") == "/x/a.json, /x/b.json"
+    assert ledger.metrics_files(rows, "m") == "/x/a.json, /x/b.json, /y/c.json"
+    assert ledger.metrics_files(rows, "m", "mind", limit=1) == "/x/a.json and 1 more"
+    assert ledger.metrics_files(rows, "none") == "no file recorded"
 
 
 def test_the_pretraining_seed_comes_from_the_saved_config_before_the_logged_command(tmp_path):

@@ -276,9 +276,22 @@ def read_records(root: Path, name: str) -> list:
         return _read_locked(root, name)
 
 
+def metrics_files(rows: Iterable[dict], model_key: str, model_kind: Optional[str] = None, limit: int = 3) -> str:
+    """Source metrics files of the rows of ``model_key`` (of one ``model_kind`` when given), for an identity error.
+
+    The ``limit`` first paths in sorted order, then the count of the others; ``no file recorded`` when a row names none.
+    """
+    paths = sorted({str(row.get("source_metrics_path")) for row in rows if row["model_key"] == model_key
+                    and (model_kind is None or row["model_kind"] == model_kind)})
+    if not paths:
+        return "no file recorded"
+    return ", ".join(paths[:limit]) + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
+
+
 def _check_identities(measurements: Iterable[dict], models: Iterable[dict]) -> None:
     """One model key names one checkpoint (or one HF revision) everywhere in the ledger."""
     seen = {}
+    measurements = list(measurements)
     for row in measurements:
         identity = (row["model_kind"], row["model_sha256"], row.get("hf_revision"))
         previous = seen.setdefault(row["model_key"], (identity, row.get("source_metrics_path")))
@@ -287,10 +300,12 @@ def _check_identities(measurements: Iterable[dict], models: Iterable[dict]) -> N
                 f"model {row['model_key']!r}: sha256/revision {previous[0][1:]} from {previous[1]} but "
                 f"{identity[1:]} from {row.get('source_metrics_path')}; one model name must name one checkpoint")
         if previous[0][0] != identity[0]:
+            key = row["model_key"]
             raise LedgerError(
-                f"model {row['model_key']!r}: model kind {previous[0][0]!r} from {previous[1]} but {identity[0]!r} "
-                f"from {row.get('source_metrics_path')}; a pretrained model and a random-init control cannot share "
-                "one key; give the pretrained snapshot another name")
+                f"model {key!r} is recorded as both {previous[0][0]!r} (files: "
+                f"{metrics_files(measurements, key, previous[0][0])}) and {identity[0]!r} (files: "
+                f"{metrics_files(measurements, key, identity[0])}); a pretrained model and a random-init control "
+                "cannot share one key; give the pretrained snapshot another name")
     cards = {}
     for model in models:
         if cards.setdefault(model["model_key"], model["sha256"]) != model["sha256"]:

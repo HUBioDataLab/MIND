@@ -548,7 +548,9 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   `models.jsonl`, `annotations.jsonl` (superseded / invalid / caveat / smoke / valid), `ingests.jsonl`.
 - Append-only: `MANIFEST.json` holds each file's line count and sha256; an edit outside the module stops every
   write and `verify`. Writes hold an exclusive `flock`. Re-ingesting a file (same metrics and config sha256) adds nothing.
-  One model name with two checkpoint hashes is an error.
+  One model name with two checkpoint hashes is an error; so is one name recorded as both a pretrained model and a
+  random-init control. Both refusals (ingest and report, and the `ds-run` plan) are global and name the source metrics
+  files of each side, the first three of each in sorted order and the count of the others.
 - Reports (`reports/`, regenerated): `tasks/<task>.md|csv` (one "Setting" section per comparable setting: protocol,
   pooling, data revision and fingerprint, settings hash; superseded rows excluded), `timeline/<task>.md|csv` (all
   statuses), `summary.md` (primary metric per task, counts of required / computed / missing cells),

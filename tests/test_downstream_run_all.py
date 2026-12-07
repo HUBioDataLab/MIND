@@ -895,13 +895,15 @@ def test_a_pretrained_snapshot_and_a_control_cannot_share_one_model_id_in_the_le
                                 results_root=None).sha256
 
     def rows(kind):
-        return [{"model_key": name, "model_kind": kind, "model_sha256": sha}]
+        return [{"model_key": name, "model_kind": kind, "model_sha256": sha,
+                 "source_metrics_path": f"/results/{seed}/metrics.json"} for seed in ("seed1", "seed0")]
 
     monkeypatch.setattr(ledger, "ledger_dir", lambda root: world.tmp)
     # the ledger holds the control of "snap" under this id: a pretrained snapshot of that name is refused
     monkeypatch.setattr(ledger, "read_records", lambda root, table: rows("mind_random_init") if table == "measurements" else [])
-    with pytest.raises(run_all.PlanError, match="cannot share one model id"):
+    with pytest.raises(run_all.PlanError, match="cannot share one model id") as caught:
         run_all.resolve_model(str(ckpt), name, random_init=False, outputs_root=world.outputs, results_root=world.results)
+    assert "(files: /results/seed0/metrics.json, /results/seed1/metrics.json)" in str(caught.value)  # the ledger's files
     assert run_all.resolve_model(str(ckpt), "snap", random_init=True, outputs_root=world.outputs,
                                  results_root=world.results).random_init
     # and the reverse: the ledger holds a pretrained snapshot of that name, the control of "snap" is refused

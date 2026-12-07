@@ -250,10 +250,12 @@ def resolve_model(model: str, name: Optional[str], *, random_init: bool, outputs
     plan.random_init = random_init
     wanted = "mind_random_init" if random_init else "mind"
     if results_root is not None and ledger.ledger_dir(results_root).exists():
-        for row in ledger.read_records(results_root, "measurements"):
+        rows = ledger.read_records(results_root, "measurements")
+        for row in rows:
             if row["model_key"] == plan.model_id and row["model_kind"] in ("mind", "mind_random_init") \
                     and row["model_kind"] != wanted:
-                raise PlanError(f"the results ledger holds {plan.model_id!r} as {row['model_kind']!r}, this run is "
+                raise PlanError(f"the results ledger holds {plan.model_id!r} as {row['model_kind']!r} (files: "
+                                f"{ledger.metrics_files(rows, plan.model_id, row['model_kind'])}), this run is "
                                 f"{wanted!r}: a pretrained snapshot named like a random-init control and that "
                                 "control cannot share one model id; choose another snapshot NAME")
     return plan
