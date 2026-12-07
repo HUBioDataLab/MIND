@@ -1936,7 +1936,6 @@ class Driver:
         files.mark("train", "running", resumed_from=source["path"] if source else None)
         from core import scale_pilot_summary as pilot
         first_csv_version = pilot.next_version(files.train_dir)    # the CSV log directory this trainer start creates
-        process = self._start(argv, env, log, "train", [gpu])
         manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
                     "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
                     "run_git_commit": self.record["git_commit"], "run_git_dirty": self.record["git_dirty"],
@@ -1951,9 +1950,13 @@ class Driver:
                         if source and source["kind"] == "checkpoint" else None),
                     "resumes": resumes,
                     "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
-                    "log_path": str(log), "worker": read_json(files.active_json), "driver": self.owner,
-                    "start_utc": utc_now()}
+                    "log_path": str(log), "worker": None, "driver": self.owner, "start_utc": utc_now()}
+        # the attempt binding (csv_first_version) is written before the trainer starts: a driver that dies right
+        # after the start leaves a manifest that already names the CSV log directory of this attempt, so no later
+        # start can take the validation of an earlier attempt for it; a failed write starts no trainer
         write_json_atomic(files.manifest_json, manifest)
+        process = self._start(argv, env, log, "train", [gpu])
+        write_json_atomic(files.manifest_json, {**manifest, "worker": read_json(files.active_json)})
         files.set_state("training", pid=process.pid, log=str(log), gpu=gpu.index)
         code = self._wait(process)
         self._release()

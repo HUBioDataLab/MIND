@@ -259,9 +259,10 @@ is never overwritten). A train stage that failed on non-finite values is not res
 steps). The driver takes the run lock and resolves the resume plan again (a newer checkpoint written since the
 preflight changes the plan, and a start from the old plan is refused with nothing written), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
 `last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted
-attempt to `train/superseded/attempt-<n>/`, starts the trainer with `--ckpt-path`, and appends the resume to the
-manifest. The CSV log of the new attempt is a new `version_<n>` (recorded as `csv_first_version` before the trainer
-starts); rows that the interrupted attempt logged after the resume point stay in its version. The last step and the
+attempt to `train/superseded/attempt-<n>/`, appends the resume to the manifest and starts the trainer with
+`--ckpt-path`. The CSV log of the new attempt is a new `version_<n>`; the manifest, with `csv_first_version`, is
+written before the trainer starts (a driver that dies right after the start has still bound the attempt, and the
+manifest names the worker only once the start returned); rows that the interrupted attempt logged after the resume point stay in its version. The last step and the
 terminal validation are read from the versions of the current attempt only: a validation of an earlier attempt does
 not pass this one. `RESUME=no` refuses the interrupted run instead.
 

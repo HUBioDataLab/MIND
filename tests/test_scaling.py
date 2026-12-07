@@ -1791,6 +1791,37 @@ def test_complete_from_disk_reads_the_validation_of_the_last_attempt(env):
     assert check.resume is None or check.resume["kind"] != "complete"
 
 
+def test_a_driver_crash_right_after_the_trainer_start_never_accepts_the_earlier_attempts_validation(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "nockpt")          # attempt 1: version_0 holds the terminal validation
+    first = env.request(epochs=2, resume_every=1, stages="train")
+    assert env.drive(first)[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    second = env.request(epochs=2, resume_every=1, stages="train")
+    check = env.preflight(second)
+    assert check.ok and check.resume["completed_epochs"] == 1
+    second.resume_source = check.resume
+    driver = scaling.Driver(second, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+
+    def start_then_die(argv, child_env, log, label, gpus, model=None):
+        # the trainer is running (its CSV directory exists, it writes train rows only and ends with the terminal
+        # checkpoint) and the driver dies before _start returns
+        assert scaling.attempt_csv_version(second.files) == 1, "the attempt binding is not durable before the start"
+        version = second.files.train_dir / "csv_logs/version_1"
+        version.mkdir()
+        (version / "metrics.csv").write_text("epoch,step,train_total_loss_step,val_total_loss\n1,7,0.1,\n")
+        (second.files.train_dir / "epoch-002.ckpt").write_text(json.dumps({"epoch": 1, "global_step": 8,
+                                                                            "completed": 2}))
+        raise scaling.ScalingError("simulated driver failure after the trainer start")
+
+    monkeypatch.setattr(driver, "_start", start_then_die)
+    assert driver.run() == 1
+    assert scaling.attempt_csv_version(second.files) == 1
+    fresh = env.preflight(env.request(epochs=2, resume_every=1, stages="train"))
+    assert not fresh.ok and (fresh.resume is None or fresh.resume["kind"] != "complete"), fresh.text()
+    assert "completed 2 epochs already" in _failed(fresh, "resume")[0].detail
+    assert not second.files.done("train")
+
+
 # -- the recorded inventory link survives an omitted EXPECTED ----------------------------------------------------
 
 
