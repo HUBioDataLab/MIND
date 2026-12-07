@@ -420,3 +420,59 @@ def test_summary_models_gain_the_scaling_models_once_and_only_with_a_comparisons
     assert ledger_report.add_summary_models(root, ["m", "m.random_init"]) == []
     import yaml
     assert yaml.safe_load((root / "comparisons.yaml").read_text())["summary_models"] == ["a", "m", "m.random_init"]
+
+
+# -- rows of a task another checkout added are left out of the reports, loudly -----------------------------
+
+def _ingest_with_foreign_task(tmp_path, task="thermostability"):
+    """Ledger of one ``ec`` probe seed plus the same run under ``task``, ingested with a catalog that knows both."""
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    write_probe(outputs, {**ec_metrics("model_a", 0, 0.5), "task": task})
+    catalog = ledger.load_catalog()
+    catalog["tasks"][task] = catalog["tasks"]["ec"]
+    ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
+    foreign = sum(row["task"] == task for row in ledger.read_records(root, "measurements"))
+    assert foreign > 0
+    return root, foreign
+
+
+def test_ledger_rows_of_a_task_outside_the_catalog_are_skipped_with_a_warning(tmp_path, capsys):
+    root, foreign = _ingest_with_foreign_task(tmp_path)
+    state = ledger_report.load_state(root)  # this checkout's catalog does not know the task
+    assert {row["task"] for row in state["rows"]} == {"ec"}
+    assert state["unknown_tasks"] == {"rows": {"thermostability": foreign}, "literature": {}}
+    assert state["header"]["n_rows"] == len(ledger.read_records(root, "measurements"))  # the ledger file, not the view
+    warning = capsys.readouterr().err
+    assert "WARNING" in warning and f"thermostability ({foreign})" in warning
+    written = ledger_report.write_reports(root)
+    names = {path.name for path in written}
+    assert "ec.md" in names and "thermostability.md" not in names
+    note = "Not shown: unknown task"
+    assert all(note in path.read_text() for path in written if path.suffix == ".md")
+    assert f"thermostability ({foreign})" in (root / "reports" / "summary.md").read_text()
+
+
+def test_the_report_command_exits_zero_when_the_ledger_holds_a_task_outside_the_catalog(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    assert ledger_report.main(["report", "--results-root", str(root)]) == 0
+    assert (root / "reports" / "tasks" / "ec.md").is_file()
+
+
+def test_literature_rows_of_a_task_outside_the_catalog_are_skipped_other_defects_stay_errors(tmp_path, capsys):
+    root = _ingest(tmp_path, lambda outputs: write_probe(outputs, ec_metrics("model_a", 0, 0.5)))
+    (root / "literature").mkdir()
+    literature = root / "literature" / "literature.csv"
+    good = "ec,SaProt,SaProt,fmax,test,all,88.2,,percent,full fine-tune,1,,saprot.pdf,7,T2\n"
+    literature.write_text(LITERATURE_HEADER + good
+                          + "thermostability,P,M,spearman,test,all,0.5,,ratio,probe,1,,p.pdf,1,T1\n"
+                          + "thermostability,P,M,spearman,val,all,0.4,,ratio,probe,1,,p.pdf,1,T1\n")
+    state = ledger_report.load_state(root)
+    assert [row["task"] for row in state["literature"]] == ["ec"]
+    assert state["unknown_tasks"]["literature"] == {"thermostability": 2}
+    assert "literature rows: thermostability (2)" in capsys.readouterr().err
+    assert "literature rows: thermostability (2)" in "\n".join(ledger_report.header_lines(state, "t"))
+    literature.write_text(LITERATURE_HEADER + good.replace(",fmax,", ",no_such_metric,"))
+    with pytest.raises(ValueError, match="no_such_metric"):
+        ledger_report.load_state(root)
