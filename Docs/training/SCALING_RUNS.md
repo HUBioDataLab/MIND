@@ -124,8 +124,8 @@ What such a repeat still does is cheap and CPU only: it re-reads the plan, adds 
 and rewrites the comparison and the report. For the `npass_*` tasks, whose split is redrawn per seed, every new seed
 also needs its own embeddings. The ledger records the seeds each run was asked for, so a cell from seed 0 alone is not
 reported as missing seeds. `PLAN=1` prints the number of fine-tune jobs of the final snapshot and their estimated
-hours: one `run_all` job per task, except that each `npass_*` task has one job per seed (33 jobs at one seed, 49 at
-three, on the full task list).
+hours: one job per fine-tune unit: LBA has two fixed split jobs and each `npass_*` task one per seed (34 jobs at one
+seed, 50 at three, on the full task list).
 
 **Random-init scope.** The requested and resolved scope (tasks probed, tasks fine-tuned, tasks whose random-init
 fine-tune is not run yet) is printed by `PLAN=1` and by the driver, and recorded as `random_init_matrix` in `run.json`
