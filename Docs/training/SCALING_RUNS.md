@@ -174,7 +174,7 @@ written reason of the catalog (`scope_reasons`) as a legend line, instead of `no
 of the cell always replaces the label. The report's expected-cell list covers the probe protocols only, so the
 fine-tune cells are not listed in `missing_cells.md`; a declared probe cell is listed there under "Planned out of
 scope by design" and counted neither as expected nor as missing. The reason states what was measured (a random-init
-fine-tune that keeps the fixed feature standardisation collapsed on protein tasks, so the frozen probes are the
+fine-tune that keeps the fixed feature standardisation can collapse on protein tasks, so the frozen probes are the
 comparison to read) and what is not established (that the default task list is sufficient or was chosen independently
 of the test splits, and whether the protein controls become sound at a lower encoder learning rate). A run whose
 evaluation did not declare its scope is declared with

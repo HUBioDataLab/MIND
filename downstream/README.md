@@ -568,7 +568,7 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   any result reads `planned out of scope by design` in the task tables, `summary.md` and `ds-compare` ("Cells only in"),
   with the reason as a legend line; it is listed in its own section of `missing_cells.md` and is neither missing nor
   expected. Stale (`OLD-REVISION-ONLY`), partial (`MISSING:seeds`), undefined and unavailable cells, and every cell of an
-  undeclared model, task or family, are reported as before; a result always replaces the label. The file is checked on
+  undeclared model, task or family, are reported with their own status; a result always replaces the label. The file is checked on
   every report: a wrong shape, a family other than the two, an unknown reason key or a repeated (model, family) is an
   error (a task this checkout does not know is kept without effect). Write it with
   `python -m downstream.ledger_report declare-scope --model <m> --protocol-family <f> --tasks <t> ... --reason <key>`

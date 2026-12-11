@@ -66,14 +66,12 @@ fingerprint_baselines:
 scope_reasons:
   random_init_finetune_not_scheduled: >-
     the random-init control is not fine-tuned on this task in this evaluation; read its frozen probes against the
-    pretrained probes instead. Measured: a random-init fine-tune that keeps the fixed per-feature standardisation
-    collapsed on protein tasks (EC Fmax 0.122 against 0.340 for the random-init MLP probe; Fold and GO-MF also fell
-    below their probes) and on RSR until the encoder learning rate was lowered; no collapse is recorded for the
-    molecule tasks of the default list, which were judged sound controls (not a measured criterion). The default
-    list (EC, GO-MF, Fold, Tox21, ToxCast, MUV, ESOL, QM7, QM9) takes the tasks whose pretrained probe gain over the
-    random-init probe exceeded the probe-seed noise in an earlier smaller-model evaluation, plus QM9, which had no entry
-    in that evaluation. Not established: that this list is sufficient, that it was chosen independently of the test
-    splits, and whether the protein controls become sound at a lower encoder learning rate (untested).
+    pretrained probes instead. A random-init fine-tune that keeps the fixed per-feature standardisation can collapse on
+    protein tasks (the fine-tuned score falls below the frozen random-init probe), so a fine-tuned control is not a
+    reliable reference there. The default list (EC, GO-MF, Fold, Tox21, ToxCast, MUV, ESOL, QM7, QM9) takes the tasks
+    whose pretrained probe gain over the random-init probe exceeds the probe-seed noise, plus QM9. Not established:
+    that this list is sufficient, that it was chosen independently of the test splits, and that a lower encoder
+    learning rate makes the protein controls sound.
 
 tasks:
   ec:

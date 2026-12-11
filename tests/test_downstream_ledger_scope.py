@@ -61,7 +61,8 @@ def test_a_declared_cell_reads_planned_out_of_scope_with_its_reason_and_an_undec
                for r in rows)
     reason = state["catalog"]["scope_reasons"][REASON]
     assert f"planned out of scope by design, {CONTROL}: {reason}" in markdown
-    assert "Not established" in reason and "untested" in reason  # the unmeasured parts are named as such
+    # the unmeasured parts are named as such
+    assert "Not established" in reason and "lower encoder learning rate makes the protein controls sound" in reason
     probe_part = markdown.split("frozen_probe /")[1].split("finetune /")[0]
     assert "planned out of scope" not in probe_part
 
