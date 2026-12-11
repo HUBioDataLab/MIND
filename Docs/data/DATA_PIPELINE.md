@@ -275,7 +275,8 @@ Two epoch policies exist, selected by `multi_domain.atom_sampling`:
   a fixed `epoch_atom_budget` is split by `domain_weights` (for example protein 55 /
   RNA 15 / UniMol 20 / COCONUT 10), the plan has a fixed `epoch_num_batches`, and
   `cycle_to_quota: true` repeats a short domain to reach its quota. An epoch is not a
-  pass over the corpus.
+  pass over the corpus. Whether the fixed 6,400-batch plan covers the whole corpus is not measured by the
+  trainer-consumption check.
 
 Validation and test are single-pass and unshuffled. A full-pass claim requires log
 verification: compare each epoch plan's batch count and per-domain selected/unique
@@ -303,8 +304,9 @@ or pipeline change, the focused checks are:
 pytest -v tests/test_adapters.py tests/test_build_edge_free_chunks.py tests/test_build_coconut.py tests/test_rna_baseline_subset.py
 ```
 
-To prove that a whole config's data is complete and equals a recorded inventory, run
-`make verify-data` ([data verification](VERIFY_DATA.md)).
+To compare a whole config's data against a recorded inventory (chunk completeness and metadata counts, relative to
+the builder records and the `EXPECTED` file), run `make verify-data` ([data verification](VERIFY_DATA.md)). It does not
+prove the full payload, schema or chemistry of every graph.
 
 Then inspect one generated graph with `torch.load` and confirm `pos` has shape
 `[N, 3]`, all node-aligned fields have length `N`, and a protein residue still
