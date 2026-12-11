@@ -78,7 +78,7 @@ dataset_download_dir: "${MIND_DATA_ROOT}/proteins/processed_14atom"  # single-do
 # -------------------------
 # Data Loading Settings
 # -------------------------
-num_workers: 8  # Measured 16 Oct: loader 6.2 -> 21 batch/s vs 0 workers; batch content is identical, only the random Tier-3 protein edges are drawn per worker. 0 was an old 'hanging' precaution.
+num_workers: 8  # worker count does not change batch content; only the random Tier-3 protein edges are drawn per worker
 max_samples: null  # null = use all available samples
 
 # -------------------------
