@@ -1918,3 +1918,156 @@ def test_a_record_without_the_attempt_binding_names_the_real_cause_on_terminal_r
     detail = _failed(check, "resume")[0].detail
     assert "csv_first_version" in detail and "terminal checkpoint" in detail
     assert "total target" not in detail and "completed 2 epochs already" not in detail
+
+
+# -- the data verification phase of the driver -----------------------------------------------------------------
+
+def _bound_run(env, **options):
+    """A created run bound to an inventory file; returns the request."""
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory, **options)
+    scaling.create_run(request, env.preflight(request))
+    return request
+
+
+def _driver(env, request, messages=None):
+    return scaling.Driver(request, env.commands, env.host, env.locks, poll=0.02,
+                          out=(messages if messages is not None else []).append)
+
+
+def _lock_is_free(files):
+    import fcntl
+
+    with open(files.lock_path, "a+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+_OLD_STATES = [None, "done", "failed"]
+
+
+def _write_old_state(request, old_state):
+    if old_state:
+        scaling.write_json_atomic(request.files.state_json, {"state": old_state, "driver_pid": 987654321})
+
+
+@pytest.mark.parametrize("old_state", _OLD_STATES)
+def test_a_live_driver_that_verifies_the_data_records_and_reports_that_phase(env, monkeypatch, old_state):
+    request = _bound_run(env)
+    _write_old_state(request, old_state)
+    seen = {}
+
+    def blocking_checker(argv, extra_env):
+        state = scaling.read_json(request.files.state_json)
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0)
+        seen.update(state=state, text=text, verdict=verdict, locked=not _lock_is_free(request.files),
+                    ready=scaling.wait_ready(request.files, os.getpid(), timeout=0.01, poll=0.005))
+        return 0, ""
+
+    monkeypatch.setattr(scaling, "_run_check", blocking_checker)
+    assert _driver(env, request).run() == 0
+    assert seen["state"]["state"] == "verifying_data" and seen["state"]["driver_pid"] == os.getpid()
+    assert seen["locked"] and "Driver: alive" in seen["text"] and "verifying_data" in seen["text"]
+    assert seen["verdict"] == "DRIVER_ALIVE", seen["text"]
+    assert seen["ready"] == {}                                   # verification is not "ready"
+    assert scaling.read_json(request.files.state_json)["state"] == "done"
+
+
+@pytest.mark.parametrize("old_state", _OLD_STATES)
+def test_status_never_reports_a_stale_end_state_of_an_earlier_driver_while_this_driver_is_alive(env, old_state):
+    request = _bound_run(env)
+    _write_old_state(request, old_state)
+    driver = _driver(env, request)
+    driver._claim_driver()          # the lock is held and the owner recorded; no state of this driver yet
+    try:
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0)
+        assert "Driver: alive" in text and verdict == "DRIVER_ALIVE", text
+        if old_state:
+            assert "earlier driver" in text
+    finally:
+        scaling.write_json_atomic(request.files.driver_json, {**driver.owner, "ended_utc": scaling.utc_now()})
+        driver._unlock()
+
+
+def _raise_keyboard_interrupt(argv, extra_env):
+    raise KeyboardInterrupt
+
+
+def _vanishing_inventory(request):
+    def checker(argv, extra_env):
+        Path(request.expected).unlink()      # the verifier "succeeds" and EXPECTED can no longer be read
+        return 0, ""
+    return checker
+
+
+def _sigterm_checker(argv, extra_env):
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)                            # the handler raises before this returns
+    return 0, ""
+
+
+@pytest.mark.parametrize("case,exit_code,reason", [
+    ("nonzero", 2, "verify_data of"),
+    ("oserror", 2, "exited 127"),
+    ("hash", 1, "FileNotFoundError"),
+    ("sigint", 130, "SIGINT"),
+    ("sigterm", 143, "SIGTERM")])
+def test_every_way_the_data_verification_ends_records_a_failure_ends_the_owner_and_unlocks(
+        env, monkeypatch, case, exit_code, reason):
+    request = _bound_run(env)
+    if case == "nonzero":
+        env.commands.verify_data = [sys.executable, "-c", "raise SystemExit(7)"]
+    elif case == "oserror":
+        env.commands.verify_data = ["/this-path-does-not-exist/verify-data"]
+    elif case == "hash":
+        monkeypatch.setattr(scaling, "_run_check", _vanishing_inventory(request))
+    elif case == "sigint":
+        monkeypatch.setattr(scaling, "_run_check", _raise_keyboard_interrupt)
+    else:
+        monkeypatch.setattr(scaling, "_run_check", _sigterm_checker)
+
+    def default_handler_reached(signum, frame):      # what an unprotected driver would run (kills the process)
+        raise RuntimeError("SIGTERM reached the default handler: the verification is outside the signal scope")
+
+    previous = signal.signal(signal.SIGTERM, default_handler_reached)
+    try:
+        try:
+            code = _driver(env, request).run()
+        except BaseException as exc:                 # the old code lets these escape without any cleanup
+            code = f"escaped {type(exc).__name__}: {exc}"
+    finally:
+        restored = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, previous)
+    assert code == exit_code
+    assert restored is default_handler_reached                 # the driver put the process handler back
+    state = scaling.read_json(request.files.state_json)
+    assert state["state"] == "failed" and reason in state["reason"], state
+    assert scaling.read_json(request.files.driver_json)["ended_utc"] and _lock_is_free(request.files)
+    assert not request.files.train_dir.exists()
+
+
+def test_wait_ready_ignores_the_state_of_another_driver_when_the_driver_is_gone(env):
+    request = _bound_run(env)
+    scaling.write_json_atomic(request.files.state_json, {"state": "done", "driver_pid": 987654321})
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    state = scaling.wait_ready(request.files, gone.pid, timeout=5, poll=0.01)
+    assert state["state"] == "failed" and "exited before it recorded a state" in state["reason"]
+
+
+def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(env, capsys):
+    request = _bound_run(env)
+    check = env.preflight(request)
+
+    def spawn(argv, log):
+        scaling.write_json_atomic(request.files.state_json, {"state": "verifying_data", "driver_pid": os.getpid()})
+        return os.getpid()
+
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=0.05) == 0
+    out = capsys.readouterr().out
+    assert "verif" in out and "not reported a stage" not in out
+    assert "Running:" not in out and "no stage has started" in out and "not verified yet" in out

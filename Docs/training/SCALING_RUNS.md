@@ -100,6 +100,17 @@ from a separate clean worktree of one commit.
 it) and returns when the driver reports its first stage. The driver log is
 `logs/<MonthYear>/scale_<run>_<datetime>.log`. The stages run in order; a failed stage never starts the next one.
 
+**Data verification phase.** A driver of a run bound to a data inventory first takes the run lock, writes the state
+`verifying_data` (bound to its pid), and runs `data_loading.verify_data` on `EXPECTED` before it writes `starting` and
+any stage. This can take minutes on large corpora; the verification has no time limit. While it runs, `scale-status`
+shows the state `verifying_data`, the live driver and the verdict `DRIVER_ALIVE`; a state file written by an earlier
+driver of the same run is never taken for the live driver's state. The verification sits inside the same cleanup scope
+as the stages: a failing or missing `verify_data`, an unreadable `EXPECTED`, `SIGTERM` (`make scale-stop`) and `SIGINT`
+all end as `state.json` `failed` with the reason, an ended-driver record and a released run lock, and nothing is
+started. `make scale-run` waits up to `--ready-timeout` (300 s) for the first state beyond `verifying_data` and
+`starting`; if the driver is still verifying then, the command exits 0 and says that the data is not verified yet and
+no stage has started (it does not report a verified inventory or a started training), and the driver keeps running.
+
 | Stage | What it does | Failed when |
 |---|---|---|
 | `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another epoch or `global_step` than the completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, no validation loss, a CSV log that ends before the planned steps, or a last validation row older than the last planned step, in the CSV log |
@@ -164,7 +175,7 @@ random-init control uses the existing `RANDOM_INIT` mechanism and has no separat
     run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit,
                           sha256 of the EXPECTED data inventory (a later launch with another inventory, or a train stage without one, is refused)
     driver.lock           held (flock) by the one live driver of the run; a second driver exits at once
-    state.json            driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
+    state.json            driver state: verifying_data, starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
     driver.json           driver identity (pid, pgid, session, start time, boot id, PID namespace, host, uid, argv)
     manifest.json         run manifest: run id, command, config sha256, git commit of this attempt (run_git_commit:
                           of the creation), seed, lr, epochs, milestones,
@@ -202,8 +213,9 @@ process group are listed with their state (`D` is alive, waiting for I/O); `nvid
 holds a GPU (a member on a GPU other than the reserved one is flagged; data loading and CPU probes hold none); the log (and the CSV metrics, or the `run_all` job logs) must grow between two observations
 `INTERVAL` seconds apart. It also prints the epoch, step and last validation loss from the CSV log and the remaining
 time at the observed rate (and from `core.scale_eta` with `BENCH`). The verdict is one of `RUNNING`,
-`ALIVE_NO_PROGRESS` (alive, no log growth in the interval), `NOT_RUNNING`, `FINISHED`, `FAILED` or
-`UNVERIFIED` (the record comes from another host, boot or PID namespace, so liveness cannot be checked from here). <!-- main-ready: allow status verdict name -->
+`ALIVE_NO_PROGRESS` (alive, no log growth in the interval), `DRIVER_ALIVE` (the driver is alive and has no child
+process: it verifies the data, takes a snapshot or waits for GPUs; the state line says which), `NOT_RUNNING`, `FINISHED`,
+`FAILED` or `UNVERIFIED` (the record comes from another host, boot or PID namespace, so liveness cannot be checked from here). <!-- main-ready: allow status verdict name -->
 A reused pid is reported as another process, never as the run.
 
 `scale-stop` is for the user to run. It re-verifies the identity of the active process group and of the driver,

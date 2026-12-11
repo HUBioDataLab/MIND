@@ -37,7 +37,7 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
 
     scaling/runs/<run>/          one run (pilot runs: scaling/pilot/<run>/)
         run.json                 parameter set, config identity and git commit, fixed when the run is created
-        state.json               driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed
+        state.json               driver state: verifying_data, starting, training, snapshot, waiting_for_gpus, eval, done, failed
         driver.json              identity of the driver process
         manifest.json            run manifest of the training process
         active.json              identity of the process the driver waits for (training or evaluation)
@@ -107,7 +107,7 @@ READY_TIMEOUT_SECONDS = 300.0
 POLL_SECONDS = 15.0
 GPU_WAIT_POLL_SECONDS = 60.0
 STOP_TIMEOUT_SECONDS = 120.0
-STATUS_VERDICTS = ("RUNNING", "ALIVE_NO_PROGRESS", "NOT_RUNNING", "FINISHED", "FAILED",
+STATUS_VERDICTS = ("RUNNING", "ALIVE_NO_PROGRESS", "DRIVER_ALIVE", "NOT_RUNNING", "FINISHED", "FAILED",
                    "UNVERIFIED")  # main-ready: allow status verdict required by the process-verification rules
 
 
@@ -1774,19 +1774,18 @@ class Driver:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
             self._unlock()
             return 2
-        problems = self._data_problems()
-        if problems:                                        # checked under the lock, as the run may have changed
-            reason = "; ".join(problems)
-            self.files.set_state("failed", reason=reason)
-            self.say(f"ERROR: {reason}")
-            write_json_atomic(self.files.driver_json, {**self.owner, "ended_utc": utc_now()})
-            self._unlock()
-            return 2
-        self.files.set_state("starting")
         previous = {signal.SIGTERM: signal.signal(signal.SIGTERM, _raise_terminated),
                     signal.SIGHUP: signal.signal(signal.SIGHUP, signal.SIG_IGN)}
         current = None
         try:
+            self.files.set_state("verifying_data")         # bound to this driver's pid: no earlier state stands in
+            problems = self._data_problems()               # inside the cleanup scope: SIGTERM, errors and failures end
+            if problems:                                   # the run as recorded failures; checked under the lock
+                reason = "; ".join(problems)
+                self.files.set_state("failed", reason=reason)
+                self.say(f"ERROR: {reason}")
+                return 2
+            self.files.set_state("starting")
             for stage in self.request.stages:
                 if self.files.done(stage):
                     self.say(f"stage {stage}: done earlier, skipped ({self.files.marker_path(stage)})")
@@ -1810,14 +1809,15 @@ class Driver:
             self.files.set_state("failed", stage=current, reason=f"not started: {exc}")
             self.say(f"stage {current}: NOT STARTED: {exc}")
             return 1
-        except DriverTerminated:
-            reason = "driver terminated by SIGTERM"
+        except (DriverTerminated, KeyboardInterrupt) as signalled:
+            reason = ("driver terminated by SIGTERM" if isinstance(signalled, DriverTerminated)
+                      else "driver interrupted by SIGINT")
             self._terminate_child()
             if current:
                 self.files.mark(current, "failed", reason)
             self.files.set_state("failed", stage=current, reason=reason)
             self.say(f"FAILED: {reason}")
-            return 143
+            return 143 if isinstance(signalled, DriverTerminated) else 130
         except Exception as exc:  # noqa: BLE001 - every driver error ends as a recorded failure
             reason = f"{type(exc).__name__}: {exc}"
             self._terminate_child()
@@ -2186,16 +2186,20 @@ def spawn_driver(argv: list, log: Path) -> int:
 
 
 def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) -> dict:
-    """The driver's first state beyond ``starting`` (or its failure), or {} when the timeout passes first."""
+    """The driver's first state beyond ``verifying_data`` and ``starting`` (or its failure), or {} when the timeout
+    passes first. Only a state written by this driver counts: the state of an earlier driver never does."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = read_json(files.state_json) or {}
-        if state.get("driver_pid") == pid and state.get("state") not in (None, "starting"):
+        bound = state.get("driver_pid") == pid
+        if bound and state.get("state") not in (None, "starting", "verifying_data"):
             return state
         info = read_proc(pid)
         if info is None or info.state == "Z":
-            return read_json(files.state_json) or {"state": "failed", "reason": "the driver exited before it "
-                                                                                "recorded a state"}
+            state = read_json(files.state_json) or {}          # the final state may have been written just now
+            if state.get("driver_pid") == pid:
+                return state
+            return {"state": "failed", "reason": "the driver exited before it recorded a state"}
         time.sleep(poll)
     return {}
 
@@ -2210,8 +2214,14 @@ def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spaw
     print(f"Run {params.run}: driver pid {pid}, log {log}", flush=True)
     state = wait_ready(files, pid, timeout=ready_timeout)
     if not state:
-        print(f"The driver has not reported a stage within {ready_timeout:.0f} s; check "
-              f"`make scale-status RUN={params.run}` and {log}")
+        phase = read_json(files.state_json) or {}
+        if phase.get("driver_pid") == pid and phase.get("state") == "verifying_data":
+            print(f"The driver is still verifying the data inventory after {ready_timeout:.0f} s (no time limit): the "
+                  f"data is not verified yet and no stage has started. It keeps running; follow "
+                  f"`make scale-status RUN={params.run}` and {log}")
+        else:
+            print(f"The driver has not reported a stage within {ready_timeout:.0f} s; check "
+                  f"`make scale-status RUN={params.run}` and {log}")
         return 0
     if state.get("state") == "failed":
         print(f"FAILED: {state.get('reason')} (log {log})")
@@ -2257,16 +2267,20 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
     files = RunFiles(layout.find_run(run))
     record = read_json(files.run_json)
     state = read_json(files.state_json) or {"state": "unknown"}
+    driver_record = read_json(files.driver_json) or {}
+    driver = (Verdict("gone", f"ended at {driver_record['ended_utc']}") if driver_record.get("ended_utc")
+              else check_process(driver_record or None))
+    # a live driver owns the run: a state it did not write (it may not have written one yet) is an earlier driver's
+    foreign = driver.kind == "alive" and state.get("driver_pid") != driver_record.get("pid")
     lines = [f"Run {run}: {files.dir}", f"Parameters: {json.dumps(record['params'], sort_keys=True)}",
              f"State: {state.get('state')}" + (f" ({state.get('reason')})" if state.get("reason") else "")
-             + f", updated {state.get('updated_utc')}"]
+             + f", updated {state.get('updated_utc')}"
+             + ("; this is the record of an earlier driver, the live driver has not recorded a state yet"
+                if foreign else "")]
     for stage in STAGES:
         marker = files.marker(stage)
         lines.append(f"  {stage:8s} {marker['status'] if marker else '-'}"
                      + (f": {marker['reason']}" if marker and marker.get("reason") else ""))
-    driver_record = read_json(files.driver_json) or {}
-    driver = (Verdict("gone", f"ended at {driver_record['ended_utc']}") if driver_record.get("ended_utc")
-              else check_process(driver_record or None))
     active_record = read_json(files.active_json)
     active = check_process(active_record)
     lines.append(f"Driver: {driver.kind} ({driver.detail})")
@@ -2314,10 +2328,16 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
                                         start_step=manifest.get("start_step") or 0))
     lines += lineage_lines(files, record)
     if verdict is None:
-        if state.get("state") == "done":
+        if foreign:
+            verdict = "DRIVER_ALIVE"
+        elif state.get("state") == "done":
             verdict = "FINISHED"
         elif state.get("state") == "failed":
             verdict = "FAILED"
+        elif driver.kind == "alive":
+            verdict = "DRIVER_ALIVE"
+            lines.append("The driver is alive and has no child process: it is in the in-process phase named by the "
+                         "state above (for example verifying_data, snapshot or waiting_for_gpus).")
         else:
             verdict = "NOT_RUNNING"
             if driver.kind != "alive":
