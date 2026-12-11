@@ -93,7 +93,8 @@ else
   LOG_FILE := $(LOG_MONTH_DIR)/$(_LOG_BASE)_$(_LOG_DATETIME).log
 endif
 
-# Every run gets its own checkpoint directory, so concurrent runs never overwrite each other's last.ckpt.
+# The directory name carries the second-resolution timestamp; this launcher has no lock or disk check, so concurrent
+# launches need distinct LOG names (the scaling pipeline is the guarded path).
 # Single-domain configs (pretraining_config_<domain>_only) write under outputs/<domain>_only/.
 RUN_GROUP := $(if $(filter pretraining_config_%_only,$(CONFIG)),$(patsubst pretraining_config_%,%,$(CONFIG))/,)
 OUTPUT_DIR ?= outputs/$(RUN_GROUP)$(_LOG_BASE)_$(_LOG_DATETIME)
