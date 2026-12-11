@@ -1045,7 +1045,7 @@ def test_keep_free_zero_takes_the_last_idle_gpu_and_warns_about_other_runs(env, 
             "--log-dir", str(env.layout.log_dir), "--lock-dir", str(env.layout.lock_dir),
             "--nvidia-smi", str(env.smi_dir / "nvidia-smi")]
     scaling.main(argv, commands=env.commands)
-    assert "AGENTS.md, GPU rules" in capsys.readouterr().out
+    assert "KEEP_FREE=0 lets the run take the last idle GPU" in capsys.readouterr().out
 
 
 def test_keep_free_zero_drives_a_run_on_the_last_idle_gpu(env):
