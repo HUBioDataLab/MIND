@@ -743,8 +743,8 @@ def _remove_stale_task_reports(directory: Path, unknown_tasks) -> None:
     """Delete the task reports (``<task>.md|.csv``) an earlier run wrote for tasks this checkout's catalog lacks.
 
     The reports root is shared by every checkout. A checkout that knows a task writes its task and timeline files;
-    a later run of a checkout that does not know it leaves the rows out, and the old files would stay in place with
-    the numbers of the earlier run and without the "Not shown" note. Only the two files this tool names after a
+    a checkout that does not know it leaves the rows out, so files written by a checkout that knows the task would
+    stay in place with their numbers and without the "Not shown" note. Only the two files this tool names after a
     task are removed, and only when the task name is a plain file name inside ``directory``.
     """
     for task in sorted(unknown_tasks):
