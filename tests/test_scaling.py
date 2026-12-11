@@ -2037,7 +2037,7 @@ def test_every_way_the_data_verification_ends_records_a_failure_ends_the_owner_a
     try:
         try:
             code = _driver(env, request).run()
-        except BaseException as exc:                 # the old code lets these escape without any cleanup
+        except BaseException as exc:                 # an escaping exception means no cleanup ran
             code = f"escaped {type(exc).__name__}: {exc}"
     finally:
         restored = signal.getsignal(signal.SIGTERM)
