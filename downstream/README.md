@@ -515,7 +515,9 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   `missing_cells.md|csv` (each missing cell with its category and the command that fills it). Literature comes from
   `<root>/literature/literature.csv` (local) and is shown in its own column, unit and protocol.
 - `ledger_compare`: cell-by-cell A vs B with probe-seed std, a paired bootstrap interval over `predictions.npz` (chains
-  aligned by id; each seed's predictions must reproduce the ledger value) and the unmeasured pretraining-seed noise
+  aligned by id; the per-residue tasks `ss_q3` and `ss_q8` repeat a chain id once per residue, so their rows must have
+  the identical id sequence in both models and the bootstrap resamples residues, not chains; each seed's predictions
+  must reproduce the ledger value) and the unmeasured pretraining-seed noise
   stated in a warning box, plus the expected number of chance "differences". Every row of a compared cell must be in
   the catalog unit; `LEGACY_UNIT_LABELS` in `ledger_compare.py` lists the stored labels read as a catalog unit
   (`mn_qm9` MAE/RMSE rows labelled `native` hold Hartree values), in the comparison only.

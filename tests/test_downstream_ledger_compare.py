@@ -462,3 +462,96 @@ def test_the_legacy_label_is_mapped_only_for_its_task_and_metrics():
     assert ledger_compare.effective_unit({**row, "task": "mn_qm9", "metric": "pearson_r"}) == "native"
     with pytest.raises(ValueError, match="units differ"):
         ledger_compare.check_units("cell", [{**row, "task": "mn_qm9"}], "native")
+
+
+# -- Per-residue tasks (ss_q3, ss_q8): one row per residue, so chain ids repeat ---------------------------------
+
+def _residue_predictions(path, chains, scores, labels):
+    np.savez_compressed(path, test_chains=np.array(chains), test_scores=scores, test_labels=labels)
+    return path
+
+
+def _residue_rows(tmp_path, scores_a, scores_b, chains, labels, chains_b=None, labels_b=None):
+    """paired_bootstrap rows (one seed) for two models with per-residue predictions."""
+    rows = []
+    for name, scores, ids, truth in (("a", scores_a, chains, labels),
+                                     ("b", scores_b, chains if chains_b is None else chains_b,
+                                      labels if labels_b is None else labels_b)):
+        folder = tmp_path / name
+        folder.mkdir()
+        _residue_predictions(folder / "predictions.npz", ids, scores, truth)
+        accuracy = float((scores.argmax(axis=1) == truth).mean())
+        rows.append([{"run_seed": 0, "value": accuracy, "kind": "multiclass", "metric": "accuracy", "eval_split": "test",
+                      "subset": "all", "derived_from": None, "source_metrics_path": str(folder / "metrics.json")}])
+    return rows
+
+
+def _residues(n_chains=6, length=7, seed=0):
+    rng = np.random.default_rng(seed)
+    chains = np.repeat([f"C{i}" for i in range(n_chains)], length)
+    labels = rng.integers(0, 3, len(chains))
+    return chains, labels, np.eye(3)[labels] * 2 + rng.normal(0, 1, (len(chains), 3))
+
+
+def test_repeated_ids_of_per_residue_rows_are_aligned(tmp_path):
+    chains, labels, scores = _residues()
+    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels)
+    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", chains.copy())
+    assert np.array_equal(order, chains) and np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[:, ::-1], chains, labels)
+    spec = {"kind": "multiclass"}
+    result = ledger_compare.paired_bootstrap(rows_a, rows_b, spec, sign=1.0, n_boot=50, rng_seed=0)
+    assert result["ci_reason"] is None and result["ci_low"] is not None
+
+
+def test_unique_ids_are_still_permuted_into_place(tmp_path):
+    chains = np.array([f"C{i}" for i in range(5)])
+    scores, labels = np.arange(10.0).reshape(5, 2), np.arange(5)
+    shuffled = np.array([3, 0, 4, 1, 2])
+    path = _residue_predictions(tmp_path / "p.npz", chains[shuffled], scores[shuffled], labels[shuffled])
+    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", chains)
+    assert np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
+
+
+def test_a_different_row_count_per_id_is_an_error_that_names_it(tmp_path):
+    chains, labels, scores = _residues()
+    path = _residue_predictions(tmp_path / "p.npz", chains[:-1], scores[:-1], labels[:-1])  # C5 loses a residue
+    with pytest.raises(ValueError, match=r"0 ids only here, 0 only in the other, 1 shared ids with a different row count; "
+                                          r"e\.g\. 'C5': 6 rows vs 7"):
+        ledger_compare._aligned(path, "test", chains)
+
+
+def test_ids_missing_on_one_side_are_counted(tmp_path):
+    chains, labels, scores = _residues()
+    renamed = np.where(chains == "C0", "X0", chains)
+    path = _residue_predictions(tmp_path / "p.npz", renamed, scores, labels)
+    with pytest.raises(ValueError, match="1 ids only here, 1 only in the other, 0 shared ids"):
+        ledger_compare._aligned(path, "test", chains)
+
+
+def test_repeated_ids_in_a_different_row_order_are_an_error(tmp_path):
+    chains, labels, scores = _residues()
+    swapped = np.arange(len(chains))
+    swapped[[0, 7]] = swapped[[7, 0]]  # residues of two chains exchanged: same ids and counts, different order
+    path = _residue_predictions(tmp_path / "p.npz", chains[swapped], scores[swapped], labels[swapped])
+    with pytest.raises(ValueError, match="repeat ids .* order differs"):
+        ledger_compare._aligned(path, "test", chains)
+
+
+def test_per_residue_labels_that_differ_are_an_error(tmp_path):
+    chains, labels, scores = _residues()
+    other = labels.copy()
+    other[3] = (other[3] + 1) % 3
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels, labels_b=other)
+    with pytest.raises(ValueError, match="labels of test differ"):
+        ledger_compare.paired_bootstrap(rows_a, rows_b, {"kind": "multiclass"}, sign=1.0, n_boot=20, rng_seed=0)
+
+
+def test_residues_swapped_inside_one_chain_are_caught_by_the_label_check(tmp_path):
+    chains, labels, scores = _residues()
+    labels[1] = (labels[0] + 1) % 3  # the two swapped residues carry different labels
+    swapped = np.arange(len(chains))
+    swapped[[0, 1]] = swapped[[1, 0]]  # the id sequence cannot show this; the labels can
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[swapped], chains, labels, labels_b=labels[swapped])
+    with pytest.raises(ValueError, match="labels of test differ"):
+        ledger_compare.paired_bootstrap(rows_a, rows_b, {"kind": "multiclass"}, sign=1.0, n_boot=20, rng_seed=0)

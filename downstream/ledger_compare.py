@@ -12,8 +12,9 @@ Three noise sources are reported separately:
 1. probe seed: std over run seeds of each model (``ledger_report.STD_DDOF``);
 2. test sample: paired bootstrap 95 % interval of the difference. Each replicate draws one set of test-sample
    indices, applies it to A and B and to every common run seed, and averages the signed difference over seeds.
-   Chains are aligned by id; a different test-chain set or labels is an error, and each seed's predictions must
-   reproduce the ledger value before they are used;
+   Chains are aligned by id (per-residue tasks repeat an id once per residue: both models must then list the same id
+   sequence, and residues are the resampled units); a different test-chain set, id counts, row order or labels is an
+   error, and each seed's predictions must reproduce the ledger value before they are used;
 3. pretraining run: not measured (one pretraining seed per model); the report says so in a warning box.
 
 Sign: ``diff_b_better`` = B - A for higher-is-better metrics and A - B for lower-is-better ones, so + always
@@ -28,7 +29,7 @@ import argparse
 import hashlib
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
@@ -258,10 +259,22 @@ def _aligned(path: Path, eval_split: str, order: Optional[np.ndarray]):
     chains, scores, labels = _split_arrays(path, eval_split)
     if order is None:
         return chains, scores, labels
+    here, other = Counter(chains.tolist()), Counter(order.tolist())
+    if here != other:
+        only_here, only_other = sorted(here.keys() - other.keys()), sorted(other.keys() - here.keys())
+        recounted = sorted(c for c in here.keys() & other.keys() if here[c] != other[c])
+        example = f"; e.g. {recounted[0]!r}: {here[recounted[0]]} rows vs {other[recounted[0]]}" if recounted else ""
+        raise ValueError(f"{path}: test chains differ from the other model's ({len(chains)} rows / {len(here)} ids vs "
+                         f"{len(order)} rows / {len(other)} ids; {len(only_here)} ids only here, {len(only_other)} only "
+                         f"in the other, {len(recounted)} shared ids with a different row count{example}); "
+                         f"paired comparison is impossible")
+    if len(here) != len(chains):  # repeated ids (per-residue tasks): rows of one id cannot be told apart by id
+        if not np.array_equal(chains, order):
+            raise ValueError(f"{path}: test chains repeat ids (per-residue rows) and their order differs from the "
+                             f"other model's; rows of a repeated id cannot be paired by id, so paired comparison is "
+                             f"impossible")
+        return order, scores, labels
     position = {chain: i for i, chain in enumerate(chains)}
-    if len(position) != len(chains) or set(position) != set(order.tolist()):
-        raise ValueError(f"{path}: test chains differ from the other model's ({len(chains)} vs {len(order)} ids, "
-                         f"{len(set(position) ^ set(order.tolist()))} not shared); paired comparison is impossible")
     index = np.array([position[chain] for chain in order])
     return order, scores[index], labels[index]
 
