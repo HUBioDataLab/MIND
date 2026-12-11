@@ -425,6 +425,8 @@ def compare(state: dict, a: str, b: str, *, tasks: Optional[list] = None, n_boot
             rng_seed: int = 0, workers: int = 1) -> dict:
     if a == b:
         raise ValueError("A and B must be different models")
+    for task in tasks or ():  # rows of a task outside the catalog are filtered out, so a typo would pass silently
+        ledger.task_spec(state["catalog"], task)
     cells_a, cells_b = _cells(state, a, tasks), _cells(state, b, tasks)
     if not cells_a and not cells_b:
         raise ValueError(f"no valid ledger rows for {a!r} or {b!r}" + (f" in tasks {tasks}" if tasks else ""))

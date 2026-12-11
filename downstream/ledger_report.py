@@ -739,6 +739,23 @@ def _write(path: Path, text: str, written: list) -> None:
     written.append(path)
 
 
+def _remove_stale_task_reports(directory: Path, unknown_tasks) -> None:
+    """Delete the task reports (``<task>.md|.csv``) an earlier run wrote for tasks this checkout's catalog lacks.
+
+    The reports root is shared by every checkout. A checkout that knows a task writes its task and timeline files;
+    a later run of a checkout that does not know it leaves the rows out, and the old files would stay in place with
+    the numbers of the earlier run and without the "Not shown" note. Only the two files this tool names after a
+    task are removed, and only when the task name is a plain file name inside ``directory``.
+    """
+    for task in sorted(unknown_tasks):
+        if not task or task != Path(task).name or task.startswith("."):
+            continue
+        for extension in ("md", "csv"):
+            stale = directory / f"{task}.{extension}"
+            if stale.is_file():
+                stale.unlink()
+
+
 def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None, which=("tasks", "timeline", "summary",
                                                                                        "missing"),
                   state: Optional[dict] = None) -> list:
@@ -748,11 +765,13 @@ def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None,
     written: list = []
     tasks = sorted({row["task"] for row in state["rows"]})
     if "tasks" in which:
+        _remove_stale_task_reports(reports / "tasks", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = task_report(state, task)
             _write(reports / "tasks" / f"{task}.md", markdown, written)
             _write(reports / "tasks" / f"{task}.csv", _csv_text(rows), written)
     if "timeline" in which:
+        _remove_stale_task_reports(reports / "timeline", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = timeline_report(state, task)
             _write(reports / "timeline" / f"{task}.md", markdown, written)

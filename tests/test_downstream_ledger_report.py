@@ -476,3 +476,43 @@ def test_literature_rows_of_a_task_outside_the_catalog_are_skipped_other_defects
     literature.write_text(LITERATURE_HEADER + good.replace(",fmax,", ",no_such_metric,"))
     with pytest.raises(ValueError, match="no_such_metric"):
         ledger_report.load_state(root)
+
+
+def test_a_task_that_became_unknown_loses_its_stale_generated_task_and_timeline_files(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    known = ledger_report.write_reports(root, state=ledger_report.load_state(root, catalog=catalog))
+    stale = [root / "reports" / kind / f"futuretask.{ext}" for kind in ("tasks", "timeline") for ext in ("md", "csv")]
+    assert set(stale) <= set(known) and all(path.is_file() for path in stale)
+    bystander = root / "reports" / "tasks" / "notes.md"  # not generated for any task of the ledger
+    bystander.write_text("kept")
+    ledger_report.write_reports(root)  # this checkout's catalog lacks the task
+    assert not any(path.exists() for path in stale), "a report of a task this checkout cannot read stays in place"
+    assert (root / "reports" / "tasks" / "ec.md").is_file() and (root / "reports" / "timeline" / "ec.csv").is_file()
+    assert bystander.read_text() == "kept"
+    assert "futuretask (" in (root / "reports" / "summary.md").read_text()  # the note still names the task
+    ledger_report.write_reports(root)  # nothing left to remove: no error
+
+
+def test_stale_task_reports_are_removed_only_by_the_report_kinds_that_regenerate_them(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    ledger_report.write_reports(root, state=ledger_report.load_state(root, catalog=catalog))
+    ledger_report.write_reports(root, which=("summary",))
+    assert (root / "reports" / "tasks" / "futuretask.md").is_file()
+    ledger_report.write_reports(root, which=("timeline",))
+    assert not (root / "reports" / "timeline" / "futuretask.md").exists()
+    assert (root / "reports" / "tasks" / "futuretask.md").is_file()
+
+
+def test_an_unknown_task_name_that_is_not_a_plain_file_name_never_reaches_outside_the_reports_tree(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    ledger_report.write_reports(root)
+    outside = root / "reports" / "tasks" / ".." / "outside.md"
+    outside.write_text("keep")
+    state = ledger_report.load_state(root)
+    state["unknown_tasks"]["rows"]["../outside"] = 1
+    ledger_report.write_reports(root, state=state)
+    assert outside.read_text() == "keep"
