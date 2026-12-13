@@ -667,7 +667,10 @@ def test_ds_jobs_survive_the_terminal_hangup_and_log_their_exit_code(tmp_path, t
            "FAKE_SLEEP": "2", "FAKE_EXIT": str(exit_code)}
     # the "terminal": a shell in its own session running make, then lingering like an interactive login would
     make = " ".join(["make", "--no-print-directory", *target, "CONDA_RUN=", f"LOG_MONTH_DIR={logs}"])
+    # SIGHUP goes back to its default in the terminal: under nohup pytest inherits "ignored", and the terminal would
+    # then survive the hangup; the detached job must survive it through its own setsid and nohup alone
     terminal = subprocess.Popen(["bash", "-c", f"{make}; sleep 60"], cwd=REPO, env=env, start_new_session=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         _wait_for(info)
