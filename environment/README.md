@@ -78,7 +78,9 @@ minor version that differs from the lock header. Imports inside functions and op
 `try`/`except ImportError` imports are not reported; the lock still contains their packages.
 In a Git work tree only the tracked files are scanned, so untracked local scripts are ignored;
 in an exported tree without Git metadata (`git archive`) every `.py` file is scanned except
-hidden and local output directories.
+hidden and local output directories. Import classification treats every module or package name found in the directory of a
+scanned file, or in a parent directory up to the scan root, as local, whether or not it is tracked; an untracked
+sibling file can therefore change how an import is classified. Optional imports are not verified.
 
 `bitsandbytes` prints a notice that it was compiled without GPU support when no GPU is
 visible; this is expected on a CPU-only machine and is not a mismatch.

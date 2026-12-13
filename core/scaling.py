@@ -515,9 +515,8 @@ def own_gpu_use(locks: GpuLocks, gpus: dict, apps: list) -> list:
     return found
 
 
-KEEP_FREE_WARNING = ("WARNING: KEEP_FREE=0 lets the run take the last idle GPU. The repository GPU rule (AGENTS.md, "
-                     "GPU rules) allows this only for a single remaining free GPU while no other run of ours is "
-                     "active; the launch continues and the operator is responsible for the choice.")
+KEEP_FREE_WARNING = ("WARNING: KEEP_FREE=0 lets the run take the last idle GPU on a shared machine; the launch "
+                     "continues and the operator is responsible for the choice.")
 
 
 # ---------------------------------------------------------------------------------------------------------------

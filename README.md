@@ -98,10 +98,12 @@ pip install -r requirements.txt
 pip install flash-attn==2.8.0.post2 --no-build-isolation
 ```
 
-`environment/lock.txt` pins every package (including transitive ones and the FlashAttention
-wheel). Install from it to reproduce the reported results and to keep every model size of a
-scaling series on identical software; see [environment/README.md](environment/README.md), and
-check an installation with `make env-check`. `requirements.txt` lists the direct dependencies
+`environment/lock.txt` records the packages of the reference environment (including transitive ones and the
+FlashAttention wheel). Installing from it recreates that software set and keeps every model size of a scaling
+series on identical software; see [environment/README.md](environment/README.md). `make env-check` compares an
+installation with the lock and reports missing or differing locked packages, module-level third-party imports
+absent from the lock and a differing Python minor version; it does not verify imports inside functions, optional
+imports or every code path. `requirements.txt` lists the direct dependencies
 only and pins newer patched releases for six of them.
 
 `pip install -r requirements-dev.txt` additionally installs `pytest`. Versions are pinned
