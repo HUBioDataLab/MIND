@@ -128,6 +128,7 @@ def test_resumed_run_saves_later_milestones(tmp_path):
         warnings.simplefilter("error", UserWarning)
         warnings.filterwarnings("ignore", message=".*does not have many workers.*")
         warnings.filterwarnings("ignore", message=".*exists and is not empty.*")
+        warnings.filterwarnings("ignore", message=".*GPU available but not used.*")   # CPU test: Lightning warns when a CUDA device is visible
         _fit(tmp_path, [_production_best_and_last(tmp_path), resumed], epochs=3,
              ckpt_path=str(tmp_path / "last.ckpt"))
     assert resumed.saved == ["epoch-003.ckpt"]

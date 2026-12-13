@@ -71,6 +71,7 @@ def runs(tmp_path_factory):
     patch.setenv("MIND_INDEX_MAP_CACHE_DIR", str(tmp / "index_maps"))
     patch.setattr(flash_module, "flash_attn_varlen_func", sdpa_varlen)
     patch.setattr(pretraining_model.bnb.optim, "AdamW8bit", torch.optim.AdamW)   # the 8-bit optimizer needs CUDA
+    patch.setattr(torch.cuda, "is_available", lambda: False)   # CPU test: train_pretrain picks the GPU when visible, and GPU training is not bit-reproducible
     threads = torch.get_num_threads()
     torch.set_num_threads(4)
     data = tmp / "data"
