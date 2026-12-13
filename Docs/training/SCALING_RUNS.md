@@ -107,9 +107,16 @@ shows the state `verifying_data`, the live driver and the verdict `DRIVER_ALIVE`
 driver of the same run is never taken for the live driver's state. The verification sits inside the same cleanup scope
 as the stages: a failing or missing `verify_data`, an unreadable `EXPECTED`, `SIGTERM` (`make scale-stop`) and `SIGINT`
 all end as `state.json` `failed` with the reason, an ended-driver record and a released run lock, and nothing is
-started. `make scale-run` waits up to `--ready-timeout` (300 s) for the first state beyond `verifying_data` and
-`starting`; if the driver is still verifying then, the command exits 0 and says that the data is not verified yet and
-no stage has started (it does not report a verified inventory or a started training), and the driver keeps running.
+started. This holds for those events when they arrive once and after the driver has installed its handlers; four
+limits are not repaired: the re-read of `run.json` after the run is claimed happens before the handler and the cleanup
+scope, so a `KeyboardInterrupt` there leaves no ended-driver record (and the lock until the process exits); a second
+`SIGTERM` during the lock release or while the training child is being terminated can cut the cleanup short; and a
+`SIGINT` that the parent process set to ignore (`SIG_IGN`) is inherited and not changed by the driver. `make scale-run`
+waits up to `--ready-timeout` (300 s) for the first state beyond `verifying_data` and `starting`; if the driver is
+still verifying then, the command exits 0 and says that the data is not verified yet and no stage has started (it does
+not report a verified inventory or a started training), and the driver keeps running. If the driver process has
+already exited while the state is still non-terminal (`starting`, `verifying_data`, ...), the command fails with exit 1
+and names that state; only a terminal `done` or `failed` written by that driver is reported as its outcome.
 
 | Stage | What it does | Failed when |
 |---|---|---|

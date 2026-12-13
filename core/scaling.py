@@ -2197,8 +2197,11 @@ def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) 
         info = read_proc(pid)
         if info is None or info.state == "Z":
             state = read_json(files.state_json) or {}          # the final state may have been written just now
-            if state.get("driver_pid") == pid:
-                return state
+            if state.get("driver_pid") == pid and state.get("state") in ("done", "failed"):
+                return state                                   # a terminal state it wrote is its own outcome
+            if state.get("driver_pid") == pid:                 # dead driver whose state stayed at a non-terminal phase
+                return {"state": "failed", "reason": f"the driver exited while the run state was "
+                                                     f"{state.get('state')!r}, before it finished"}
             return {"state": "failed", "reason": "the driver exited before it recorded a state"}
         time.sleep(poll)
     return {}

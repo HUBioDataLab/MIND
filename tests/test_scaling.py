@@ -2059,6 +2059,32 @@ def test_wait_ready_ignores_the_state_of_another_driver_when_the_driver_is_gone(
     assert state["state"] == "failed" and "exited before it recorded a state" in state["reason"]
 
 
+@pytest.mark.parametrize("phase", ["starting", "verifying_data"])
+def test_launch_fails_when_the_driver_died_in_a_non_terminal_state(env, capsys, phase):
+    request = _bound_run(env)
+    check = env.preflight(request)
+
+    def spawn(argv, log):
+        process = subprocess.Popen([sys.executable, "-c", "pass"])      # a real process that has really exited
+        process.wait(timeout=10)
+        assert scaling.read_proc(process.pid) is None
+        scaling.write_json_atomic(request.files.state_json, {"state": phase, "driver_pid": process.pid})
+        return process.pid
+
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=0.2) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and repr(phase) in out and "Running:" not in out
+
+
+@pytest.mark.parametrize("final", ["done", "failed"])
+def test_wait_ready_still_returns_the_terminal_state_of_a_dead_driver(env, final):
+    request = _bound_run(env)
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=10)
+    scaling.write_json_atomic(request.files.state_json, {"state": final, "driver_pid": gone.pid})
+    assert scaling.wait_ready(request.files, gone.pid, timeout=5, poll=0.01)["state"] == final
+
+
 def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(env, capsys):
     request = _bound_run(env)
     check = env.preflight(request)
