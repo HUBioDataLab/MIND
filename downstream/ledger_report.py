@@ -20,7 +20,9 @@ import argparse
 import csv
 import io
 import json
+import os
 import re
+import stat
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -739,21 +741,90 @@ def _write(path: Path, text: str, written: list) -> None:
     written.append(path)
 
 
-def _remove_stale_task_reports(directory: Path, unknown_tasks) -> None:
+# What the generator writes first in each stale-removable file, per report kind: the markdown title line and the first
+# CSV header cells. Only a regular file that starts this way (or an empty CSV, written for a task without rows) is
+# proven to be this tool's output and may be removed.
+_GENERATED_MARKERS = {"tasks": ("# Task table: {task}", "task,section,"),
+                      "timeline": ("# Timeline: {task}", "model_key,model_created_utc,")}
+
+
+def _open_directory_below(parent_fd: int, name: str) -> Optional[int]:
+    """Open ``name`` below ``parent_fd`` without following a symlink; None when absent or not a real directory."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:  # a symlink (ELOOP) or a non-directory (ENOTDIR)
+        print(f"WARNING: {name!r} below the results root is not a plain directory (symlink or file); the stale task "
+              "reports in it are not touched.", file=sys.stderr)
+        return None
+
+
+def _is_generated_report(directory_fd: int, name: str, kind: str, task: str) -> bool:
+    markdown_title, csv_header = _GENERATED_MARKERS[kind]
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        head = os.read(fd, 4096).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+    first_line = head.split("\n", 1)[0]
+    if name.endswith(".md"):
+        return first_line == markdown_title.format(task=task)
+    return head == "" or first_line.startswith(csv_header)
+
+
+def _remove_stale_task_reports(root: Path, kind: str, unknown_tasks) -> None:
     """Delete the task reports (``<task>.md|.csv``) an earlier run wrote for tasks this checkout's catalog lacks.
 
     The reports root is shared by every checkout. A checkout that knows a task writes its task and timeline files;
     a checkout that does not know it leaves the rows out, so files written by a checkout that knows the task would
-    stay in place with their numbers and without the "Not shown" note. Only the two files this tool names after a
-    task are removed, and only when the task name is a plain file name inside ``directory``.
+    stay in place with their numbers and without the "Not shown" note.
+
+    Ownership contract: ``<root>/reports/<kind>/`` (kind ``tasks`` or ``timeline``) is a namespace this tool
+    generates, but a file is removed only when it is proven to be its output: a regular file that starts with the
+    generated title line (markdown) or header cells (CSV), or an empty CSV. A symlink at such a name is not a
+    generated file; only the link is removed, never its target. Any other file, even with a matching name, stays.
+    Nothing is deleted outside the namespace: the task name must be a plain file name, ``reports`` and ``<kind>``
+    must be real directories (a symlink there is refused with a warning), and every access is relative to the opened
+    directory (no path is resolved again between the check and the unlink).
     """
-    for task in sorted(unknown_tasks):
-        if not task or task != Path(task).name or task.startswith("."):
-            continue
-        for extension in ("md", "csv"):
-            stale = directory / f"{task}.{extension}"
-            if stale.is_file():
-                stale.unlink()
+    names = [(task, extension) for task in sorted(unknown_tasks)
+             if task and task == Path(task).name and not task.startswith(".") for extension in ("md", "csv")]
+    if not names:
+        return
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return
+    opened = [root_fd]
+    try:
+        reports_fd = _open_directory_below(root_fd, "reports")
+        if reports_fd is None:
+            return
+        opened.append(reports_fd)
+        directory_fd = _open_directory_below(reports_fd, kind)
+        if directory_fd is None:
+            return
+        opened.append(directory_fd)
+        for task, extension in names:
+            name = f"{task}.{extension}"
+            try:
+                mode = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode) or _is_generated_report(directory_fd, name, kind, task):
+                os.unlink(name, dir_fd=directory_fd)
+            else:
+                print(f"WARNING: reports/{kind}/{name} has the name of a stale task report but was not generated by "
+                      "this tool; it is kept.", file=sys.stderr)
+    finally:
+        for fd in opened:
+            os.close(fd)
 
 
 def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None, which=("tasks", "timeline", "summary",
@@ -765,13 +836,13 @@ def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None,
     written: list = []
     tasks = sorted({row["task"] for row in state["rows"]})
     if "tasks" in which:
-        _remove_stale_task_reports(reports / "tasks", state["unknown_tasks"]["rows"])
+        _remove_stale_task_reports(root, "tasks", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = task_report(state, task)
             _write(reports / "tasks" / f"{task}.md", markdown, written)
             _write(reports / "tasks" / f"{task}.csv", _csv_text(rows), written)
     if "timeline" in which:
-        _remove_stale_task_reports(reports / "timeline", state["unknown_tasks"]["rows"])
+        _remove_stale_task_reports(root, "timeline", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = timeline_report(state, task)
             _write(reports / "timeline" / f"{task}.md", markdown, written)
