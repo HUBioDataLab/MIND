@@ -156,10 +156,24 @@ class ResumeCheckpoint(Callback):
         self._prune()
 
     def _prune(self) -> None:
-        ready = sorted(ready_resume_checkpoints(self.dirpath), key=lambda item: item["completed_epochs"])
-        for item in ready[:-self.keep]:
+        """Delete ready pairs older than the newest ``keep`` intact ones; a pair whose file no longer matches its
+        marker (size or sha256) does not count, so a damaged newest file never costs the last intact older one."""
+        ready = sorted(ready_resume_checkpoints(self.dirpath), key=lambda item: item["completed_epochs"],
+                       reverse=True)
+        intact = 0
+        for item in ready:
+            if intact < self.keep:
+                intact += resume_pair_intact(item)
+                continue
             (self.dirpath / ready_name(item["completed_epochs"])).unlink()
             (self.dirpath / item["checkpoint"]).unlink(missing_ok=True)
+
+
+def resume_pair_intact(item: dict) -> bool:
+    """The checkpoint file of a ready marker has the recorded size and sha256."""
+    path = Path(item["path"])
+    return (path.is_file() and path.stat().st_size == item.get("bytes")
+            and sha256_file(path) == item.get("sha256"))
 
 
 def ready_resume_checkpoints(directory) -> list[dict]:
@@ -367,13 +381,16 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
     # soft checks
     if found.seed != seed:
         source.soft["seed"] = (f"the checkpoint was trained with seed {found.seed}, the run uses {seed}: later epochs "
-                               "follow the data order and random draws of the new seed")
+                               "follow the data order of the new seed, while the restored random state (when the "
+                               "checkpoint holds one) continues the checkpoint's own random stream for masking, dropout and "
+                               "random edges")
     if found.max_epochs != epochs and source.completed_epochs is not None and not source.hard:
         before = _next_lr(found, source.global_step, found.max_epochs, batches_per_epoch)
         after = _next_lr(expected, source.global_step, epochs, batches_per_epoch)
         source.soft["schedule_length"] = (
             f"the checkpoint's schedule spans {found.max_epochs} epochs, EPOCHS={epochs}: the schedule is rebuilt for "
-            f"the new length and the next LR changes from {before:.6g} to {after:.6g}")
+            f"the new length; the first update after the resume still uses the LR stored in the checkpoint "
+            f"({before:.6g}) and the new schedule ({after:.6g} at this step) applies from the second update")
     differing = sorted(name for name, value in vars(expected).items()
                        if name not in OPERATIONAL_FIELDS and name not in ARCHITECTURE_FIELDS
                        and getattr(found, name, None) != value)

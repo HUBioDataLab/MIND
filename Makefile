@@ -238,8 +238,8 @@ scale-eta:
 #        [EVAL_SNAPSHOTS=final|all|<epochs>] [EVAL_SEEDS=0,1,2] [EVAL_RI_FINETUNE_TASKS=none|<tasks>|all]
 #        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>]
 #        [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
-#        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
-#        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
+#        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [ALLOW_CODE_CHANGE=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
+#        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1 (advisory: warns, never refuses)] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
 #   make scale-status RUN=<id> [BENCH=<json>] [INTERVAL=<s>]   make scale-stop RUN=<id>
 #   make scale-pilot SIZE=30m LRS="<lr> <lr> <lr>" GPUS="<id> <id> <id>" EPOCHS=10 SEED=42 [PLAN=1]
 #   make scale-pilot-pick SIZE=30m [SEED=42]
@@ -250,7 +250,8 @@ SCALE_HEADS = $(if $(filter file undefined,$(origin HEADS)),,--heads $(HEADS))
 SCALE_COMMON = --log-dir $(LOG_MONTH_DIR) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) \
 	$(if $(strip $(MIND_GPU_LOCK_DIR)),--lock-dir "$(MIND_GPU_LOCK_DIR)",)
 SCALE_LAUNCH_ARGS = $(if $(strip $(EXPECTED)),--expected "$(EXPECTED)",) $(if $(strip $(BENCH)),--bench "$(BENCH)",) \
-	$(if $(filter 1,$(ALLOW_DIRTY)),--allow-dirty,) $(if $(filter 1,$(PLAN)),--plan,) \
+	$(if $(filter 1,$(ALLOW_DIRTY)),--allow-dirty,) $(if $(filter 1,$(ALLOW_CODE_CHANGE)),--allow-code-change,) \
+	$(if $(filter 1,$(PLAN)),--plan,) \
 	$(if $(strip $(KEEP_FREE)),--keep-free $(KEEP_FREE),)
 # CKPT continues training from a full checkpoint (EPOCHS = total target); RESUME=auto continues an interrupted run.
 SCALE_RESUME_ARGS = $(if $(strip $(CKPT)),--ckpt "$(CKPT)",) $(if $(filter 1,$(FORCE)),--force,) \

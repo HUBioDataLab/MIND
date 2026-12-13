@@ -597,6 +597,26 @@ def test_failure_fraction_aborts_the_build(shard, tmp_path):
         bu.run_build(_args(tmp_path, [shard], max_failure_fraction=0.0))
 
 
+def test_a_row_changed_between_scan_and_conversion_aborts_the_build(shard, tmp_path, monkeypatch):
+    source = tmp_path / "src.lmdb"
+    shutil.copy(shard, source)
+    real_scan = bu.scan_shards
+
+    def scan_then_edit(*args, **kwargs):
+        result = real_scan(*args, **kwargs)
+        env = lmdb.open(str(source), subdir=False, map_size=1 << 28)
+        with env.begin(write=True) as txn:
+            record = pickle.loads(txn.get(b"0"))
+            record["coordinates"] = [coords + 0.5 for coords in record["coordinates"]]
+            txn.put(b"0", pickle.dumps(record))
+        env.close()
+        return result
+
+    monkeypatch.setattr(bu, "scan_shards", scan_then_edit)
+    with pytest.raises(RuntimeError, match="changed between the scan and the conversion"):
+        bu.run_build(_args(tmp_path, [source]))
+
+
 def test_two_shard_build_reconciles(shard, tmp_path):
     valid = tmp_path / "valid.lmdb"
     _write_lmdb(valid, [RECORDS[3], RECORDS[len(GOOD) + 1]])

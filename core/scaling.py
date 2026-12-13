@@ -3,6 +3,7 @@
     python -m core.scaling run --size 30m --seed 42 --lr 0.00025 --epochs 100 --train-gpu 3 --eval-gpus 4
         [--milestones 25,50,75] [--eval-tasks all] [--heads linear,mlp,finetune] [--run ID]
         [--stages train,snapshot,eval] [--expected INVENTORY.yaml] [--bench REPORT.json] [--plan] [--allow-dirty]
+        [--allow-code-change]
         [--ckpt CHECKPOINT] [--resume auto|no] [--force] [--resume-every 5] [--resume-keep 2] [--keep-free 1]
         [--eval-snapshots final|all|<epochs>] [--eval-seeds 0,1,2]
         [--eval-ri-finetune-tasks none|<tasks>|all]
@@ -36,11 +37,12 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
 
     scaling/runs/<run>/          one run (pilot runs: scaling/pilot/<run>/)
         run.json                 parameter set, config identity and git commit, fixed when the run is created
-        state.json               driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed
+        state.json               driver state: verifying_data, starting, training, snapshot, waiting_for_gpus, eval, done, failed
         driver.json              identity of the driver process
         manifest.json            run manifest of the training process
         active.json              identity of the process the driver waits for (training or evaluation)
         stages/<stage>.json      completion markers (done or failed, with the reason)
+        stages/<stage>.pin.json  commit a snapshot or eval stage first started on (see ``--allow-code-change``)
         train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt,
                                  resume-epoch-NNN.ckpt + .ready.json, superseded/attempt-<n>/)
     scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
@@ -105,7 +107,7 @@ READY_TIMEOUT_SECONDS = 300.0
 POLL_SECONDS = 15.0
 GPU_WAIT_POLL_SECONDS = 60.0
 STOP_TIMEOUT_SECONDS = 120.0
-STATUS_VERDICTS = ("RUNNING", "ALIVE_NO_PROGRESS", "NOT_RUNNING", "FINISHED", "FAILED",
+STATUS_VERDICTS = ("RUNNING", "ALIVE_NO_PROGRESS", "DRIVER_ALIVE", "NOT_RUNNING", "FINISHED", "FAILED",
                    "UNVERIFIED")  # main-ready: allow status verdict required by the process-verification rules
 
 
@@ -122,7 +124,7 @@ class DriverTerminated(Exception):
 
 
 class NotStarted(ScalingError):
-    """A stage could not begin (nothing was started or written for it); a re-run may try again."""
+    """A stage could not begin (no child was started; only the failed state is written); a re-run may try again."""
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -161,6 +163,9 @@ def sha256_file(path: Path) -> str:
 
 def sha256_json(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+PINNED_STAGES = ("snapshot", "eval")    # stages that import code at several moments and so keep one commit
 
 
 def git_state(repo: Path = REPO_ROOT) -> tuple[str, bool]:
@@ -1012,6 +1017,7 @@ class RunFiles:
     manifest_json = property(lambda self: self.dir / "manifest.json")
     active_json = property(lambda self: self.dir / "active.json")
     train_dir = property(lambda self: self.dir / "train")
+    lock_path = property(lambda self: self.dir / "driver.lock")
 
     def marker_path(self, stage: str) -> Path:
         return self.dir / "stages" / f"{stage}.json"
@@ -1021,6 +1027,12 @@ class RunFiles:
 
     def done(self, stage: str) -> bool:
         return (self.marker(stage) or {}).get("status") == "done"
+
+    def pin_path(self, stage: str) -> Path:
+        return self.dir / "stages" / f"{stage}.pin.json"
+
+    def pin(self, stage: str) -> Optional[dict]:
+        return read_json(self.pin_path(stage))
 
     def mark(self, stage: str, status: str, reason: str = "", **details) -> None:
         write_json_atomic(self.marker_path(stage), {"stage": stage, "status": status, "reason": reason,
@@ -1032,13 +1044,25 @@ class RunFiles:
 
 
 def run_record(params: Params, config: ConfigInfo, commit: str, dirty: bool,
-               source: Optional[dict] = None) -> dict:
+               source: Optional[dict] = None, data_sha256: Optional[str] = None) -> dict:
     record = {"params": params.fingerprint, "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
               "random_init_matrix": random_init_matrix(params), "created_utc": utc_now()}
+    if data_sha256 is not None:
+        record["data_inventory_sha256"] = data_sha256
     if source is not None:
         record["source_checkpoint"] = {key: source[key] for key in ("path", "sha256", "completed_epochs",
                                                                      "global_step", "forced")}
     return record
+
+
+def train_dir_busy(files: RunFiles) -> list:
+    """Why the training directory may have a live writer (empty: none seen)."""
+    problems = [f"process {info.pid} already writes {files.train_dir}"
+                for info in processes_with_argument(str(files.train_dir))]
+    active = read_json(files.active_json)
+    if active and active.get("label") == "train" and check_process(active).kind in ("alive", "mismatch", "no_view"):
+        problems.append(f"the recorded trainer (pid {active.get('pid')}) may still be running")
+    return problems
 
 
 def train_interrupted(files: RunFiles) -> bool:
@@ -1068,6 +1092,12 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
     driver = check_process(None if (previous or {}).get("ended_utc") else previous)
     if driver.kind in ("alive", "mismatch", "no_view"):
         problems.append(f"a driver of run {params.run} may still be running ({driver.kind}: {driver.detail})")
+    if files.lock_path.is_file():
+        with open(files.lock_path, "a+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                problems.append(f"a driver of run {params.run} holds {files.lock_path}")
     train = files.marker("train") or {}
     if "train" in stages and train_interrupted(files):
         if resume == "no":
@@ -1094,6 +1124,19 @@ class Check:
     detail: str
 
 
+def pin_problems(files: RunFiles, stages: list, commit: str, allow_change: bool) -> Optional[list]:
+    """Commit-pin problems of the requested snapshot/eval stages; ``None`` when no pending stage holds a pin."""
+    pins = {stage: files.pin(stage) for stage in stages if stage in PINNED_STAGES and not files.done(stage)}
+    pins = {stage: pin for stage, pin in pins.items() if pin is not None}
+    if not pins:
+        return None
+    if allow_change:
+        return []
+    return [f"stage {stage} started on commit {pin['git_commit']}, the checkout is {commit}; continue from the "
+            "pinned commit, or pass ALLOW_CODE_CHANGE=1 (--allow-code-change) to re-pin the stage deliberately"
+            for stage, pin in pins.items() if pin["git_commit"] != commit]
+
+
 @dataclass
 class Request:
     params: Params
@@ -1104,6 +1147,7 @@ class Request:
     expected: Optional[Path] = None
     bench: Optional[Path] = None
     allow_dirty: bool = False
+    allow_code_change: bool = False         # continue a pinned snapshot/eval stage on another commit (re-pins it)
     nvidia_smi: str = "nvidia-smi"
     resume: str = "auto"
     force: bool = False
@@ -1138,6 +1182,7 @@ class Preflight:
     dirty: bool = False
     gpus: dict = field(default_factory=dict)
     resume: Optional[dict] = None      # where the train stage continues from (None: from scratch)
+    data_sha256: Optional[str] = None  # sha256 of the EXPECTED data inventory file, bound to the run
 
     @property
     def ok(self) -> bool:
@@ -1149,6 +1194,25 @@ class Preflight:
 
     def text(self) -> str:
         return "\n".join(f"  [{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}" for c in self.checks)
+
+
+def data_binding_problems(record: Optional[dict], data_sha256: Optional[str], expected_given: bool, run: str, *,
+                          train_pending: bool) -> list:
+    """Why the data inventory of this request does not match the one the run is bound to (empty: it does).
+
+    A run created with an inventory keeps it: a changed inventory is refused, and so is a train stage started
+    without ``EXPECTED``, because the data would not be checked at all.
+    """
+    recorded = (record or {}).get("data_inventory_sha256")
+    if not recorded:
+        return []
+    if data_sha256 is not None and recorded != data_sha256:
+        return [f"run {run} is bound to the data inventory {recorded[:16]}..., EXPECTED is {data_sha256[:16]}...; "
+                "choose another RUN"]
+    if not expected_given and train_pending:
+        return [f"run {run} is bound to the data inventory {recorded[:16]}... but no EXPECTED was given; pass the "
+                "same EXPECTED so the training data is checked again, or choose another RUN"]
+    return []
 
 
 def _run_check(argv: list, env: dict) -> tuple[int, str]:
@@ -1173,6 +1237,16 @@ def _resume_plan(source, kind: str, forced: dict) -> dict:
     return {**source.record(), "kind": kind, "forced": forced, "notes": list(source.notes)}
 
 
+def _plan_identity(plan: Optional[dict]) -> Optional[tuple]:
+    return None if plan is None else tuple(plan.get(key) for key in ("kind", "path", "sha256", "completed_epochs",
+                                                                      "global_step"))
+
+
+def _plan_text(plan: Optional[dict]) -> str:
+    return "a start from scratch" if plan is None else (f"{plan['kind']} {plan['path']} at {plan['completed_epochs']} "
+                                                         "completed epochs")
+
+
 def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tuple[Optional[dict], list]:
     """(plan, problems) of where the train stage continues from; a None plan trains from scratch.
 
@@ -1189,6 +1263,20 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
     if files.run_json.is_file() and train_interrupted(files):
         if request.resume == "no":
             return None, []
+        terminal = files.train_dir / checkpoint_name(params.epochs)
+        if terminal.is_file():
+            # cut after the terminal checkpoint and before the stage was marked done: nothing is left to train
+            problems, _ = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
+                                            returncode=None, commands=commands,
+                                            first_csv_version=attempt_csv_version(files))
+            if not problems:
+                return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": params.epochs,
+                        "global_step": params.epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
+                        "notes": [], "rng_state": False}, []
+            # the terminal checkpoint holds every planned epoch, so no resume can follow it: say why the stage
+            # cannot be completed from it instead of letting the resume checks report "EPOCHS is the total target"
+            return None, [f"the terminal checkpoint {terminal} exists but the train stage cannot be completed from "
+                          f"it: {'; '.join(problems)}; start a new RUN"]
         candidates = boundary_candidates(files.train_dir) if files.train_dir.is_dir() else []
         if candidates:
             newest = candidates[0]
@@ -1199,11 +1287,25 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
             if source.completed_epochs is not None and source.completed_epochs != newest["completed_epochs"]:
                 problems.append(f"it holds {source.completed_epochs} completed epochs, its name says "
                                 f"{newest['completed_epochs']}")
-            missing = [k for k in params.milestones if source.completed_epochs is not None
-                       and k <= source.completed_epochs and not (files.train_dir / checkpoint_name(k)).is_file()]
+            earlier = [k for k in params.milestones
+                       if source.completed_epochs is not None and k <= source.completed_epochs]
+            missing = [k for k in earlier if not (files.train_dir / checkpoint_name(k)).is_file()]
             if missing:
                 problems.append(f"milestone checkpoint(s) {', '.join(checkpoint_name(k) for k in missing)} before "
                                 "the resume point are missing")
+            for k in earlier:
+                if k in missing:
+                    continue
+                try:
+                    saved_epoch, step = commands.checkpoint_progress(files.train_dir / checkpoint_name(k))
+                except Exception as exc:  # noqa: BLE001 - an unreadable milestone is a problem of the resume
+                    problems.append(f"{checkpoint_name(k)} before the resume point is unreadable: "
+                                    f"{type(exc).__name__}: {exc}")
+                    continue
+                if (saved_epoch, step) != (k - 1, k * config.batches_per_epoch):
+                    problems.append(f"{checkpoint_name(k)} before the resume point holds zero-based epoch "
+                                    f"{saved_epoch} and global_step {step}, expected {k - 1} and "
+                                    f"{k * config.batches_per_epoch}")
             if problems:
                 return None, [f"the newest epoch-boundary checkpoint {newest['path']} cannot continue run "
                               f"{params.run}: " + "; ".join(problems) + "; an older checkpoint is not used in its "
@@ -1217,6 +1319,11 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
         return None, []
     source = commands.inspect_checkpoint(Path(params.ckpt), params, config)
     problems, forced = list(source.hard), {}
+    registered = (read_json(files.run_json) or {}).get("source_checkpoint")
+    if registered and registered.get("sha256") != source.sha256:
+        problems.append(f"{params.ckpt} has sha256 {source.sha256[:16]}..., the checkpoint registered for run "
+                        f"{params.run} had {str(registered.get('sha256'))[:16]}...; one RUN continues one source "
+                        "checkpoint, choose another RUN")
     for name, text in source.soft.items():
         if request.force:
             forced[name] = text
@@ -1260,6 +1367,8 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                                                         str(request.expected), "--seed", str(params.seed),
                                                         "--epochs", str(params.epochs)], {"CUDA_VISIBLE_DEVICES": ""})
         result.add("data", [] if code == 0 else f"verify_data exited {code}: {tail}", f"matches {request.expected}")
+        if code == 0:
+            result.data_sha256 = sha256_file(Path(request.expected))
     try:
         result.commit, result.dirty = commands.git_state()
         result.add("git", f"uncommitted changes in {REPO_ROOT} (ALLOW_DIRTY=1 records them as dirty)"
@@ -1267,14 +1376,16 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
                    f"{result.commit}{' (dirty)' if result.dirty else ''}")
     except ScalingError as exc:
         result.add("git", str(exc), "")
+    else:
+        pinned = pin_problems(files, request.stages, result.commit, request.allow_code_change)
+        if pinned is not None:
+            result.add("code", pinned, f"checkout {result.commit} matches the commit pinned by the earlier "
+                                       "snapshot/eval stage start")
     problems = resume_problems(files, params, config, request.stages, request.resume)
+    problems += data_binding_problems(read_json(files.run_json), result.data_sha256, request.expected is not None,
+                                      params.run, train_pending="train" in request.stages and not files.done("train"))
     if "train" in request.stages and not files.done("train"):
-        others = processes_with_argument(str(files.train_dir))
-        problems += [f"process {info.pid} already writes {files.train_dir}" for info in others]
-        active = read_json(files.active_json)
-        if active and active.get("label") == "train" and check_process(active).kind in ("alive", "mismatch",
-                                                                                         "no_view"):
-            problems.append(f"the recorded trainer (pid {active.get('pid')}) may still be running")
+        problems += train_dir_busy(files)
     result.add("run directory", problems, f"{files.dir} ({'existing' if files.run_json.is_file() else 'new'})")
     if "train" in request.stages and not files.done("train") and not problems:
         try:
@@ -1331,6 +1442,9 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
 def resume_detail(plan: Optional[dict], params: Params) -> str:
     if plan is None:
         return "trains from scratch (no checkpoint)"
+    if plan["kind"] == "complete":
+        return (f"the terminal checkpoint {plan['path']} ({plan['completed_epochs']} epochs) and the CSV log pass every "
+                "check: the train stage is completed without starting a trainer")
     text = (f"continues from {plan['path']} ({'own run' if plan['kind'] == 'auto' else 'CKPT'}; sha256 "
             f"{plan['sha256'][:16]}..., {plan['completed_epochs']} completed epochs, step {plan['global_step']}); "
             f"trains epochs {plan['completed_epochs'] + 1}..{params.epochs}; random state "
@@ -1377,7 +1491,9 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
         if files.done(stage):
             lines.append(f"Stage {stage}: SKIP (done: {files.marker_path(stage)})")
             continue
-        if stage == "train":
+        if stage == "train" and check.resume and check.resume["kind"] == "complete":
+            lines.append(f"Stage train: no trainer is started; {resume_detail(check.resume, params)}")
+        elif stage == "train":
             gpu = request.train_gpu[0] if request.train_gpu else "?"
             uuid = check.gpus.get(gpu).uuid if gpu in check.gpus else "?"
             source = check.resume
@@ -1446,9 +1562,20 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
 # Training checks
 # ---------------------------------------------------------------------------------------------------------------
 
+def attempt_csv_version(files: RunFiles) -> Optional[int]:
+    """The first CSV log directory of the latest attempt, recorded in the manifest before its trainer started."""
+    version = (read_json(files.manifest_json) or {}).get("csv_first_version")
+    return version if isinstance(version, int) else None
+
+
 def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, worker_pid: Optional[int],
-                      returncode: Optional[int], commands: Commands) -> tuple[list, list]:
-    """(problems, warnings) of a finished training process."""
+                      returncode: Optional[int], commands: Commands,
+                      first_csv_version: Optional[int]) -> tuple[list, list]:
+    """(problems, warnings) of a finished training process.
+
+    The terminal validation and the last logged step must lie in the CSV logs of the attempt (``first_csv_version``
+    onwards); a validation of an earlier attempt does not count.
+    """
     from core import scale_pilot_summary as pilot
 
     problems, warnings = [], []
@@ -1466,26 +1593,39 @@ def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, wo
             problems.append(f"milestone checkpoint {path} missing")
             continue
         try:
-            _, step = commands.checkpoint_progress(path)
+            saved_epoch, step = commands.checkpoint_progress(path)
         except Exception as exc:  # noqa: BLE001 - an unreadable checkpoint fails the stage
             problems.append(f"{path} unreadable: {type(exc).__name__}: {exc}")
             continue
+        if saved_epoch != epoch - 1:
+            problems.append(f"{path.name} records zero-based epoch {saved_epoch}, expected {epoch - 1} "
+                            f"(the checkpoint of {epoch} completed epochs)")
         planned = epoch * config.batches_per_epoch
         if step != planned:
             problems.append(f"{path.name} holds global_step {step}, planned {planned} ({epoch} epochs x "
                             f"{config.batches_per_epoch} batches)")
-    try:
-        summary = pilot.summarize_run(train_dir, expected=params.epochs * config.batches_per_epoch,
-                                      batches_per_epoch=config.batches_per_epoch)
-    except (pilot.PilotSummaryError, OSError) as exc:
-        problems.append(f"CSV metrics unreadable: {exc}")
+    summary = None
+    if first_csv_version is None:
+        problems.append("manifest.json holds no csv_first_version: the CSV rows of this attempt cannot be told from "
+                        "those of an earlier one")
     else:
+        try:
+            summary = pilot.summarize_run(train_dir, expected=params.epochs * config.batches_per_epoch,
+                                          batches_per_epoch=config.batches_per_epoch, first_version=first_csv_version)
+        except (pilot.PilotSummaryError, OSError) as exc:
+            problems.append(f"CSV metrics unreadable: {exc}")
+    if summary is not None:
         if "NONFINITE" in summary["flags"]:
             problems.append(f"non-finite values in the CSV log: {summary['nonfinite']}")
         if "NO_VAL" in summary["flags"]:
             problems.append("no validation loss in the CSV log")
-        warnings += [f"CSV log flag {flag}" for flag in summary["flags"] if flag in ("UNFINISHED", "VAL_SPIKE",
-                                                                                     "TRAIN_SPIKE")]
+        if "NO_FINAL_VAL" in summary["flags"]:
+            problems.append(f"the last validation row is at step {summary['last_val_step']}, before the last planned "
+                            f"step {summary['expected_steps'] - 1}: the final epoch has no validation of this attempt")
+        if "UNFINISHED" in summary["flags"]:
+            problems.append(f"the CSV log ends at step {summary['last_logged_step']}, fewer than the "
+                            f"{summary['expected_steps']} planned steps")
+        warnings += [f"CSV log flag {flag}" for flag in summary["flags"] if flag in ("VAL_SPIKE", "TRAIN_SPIKE")]
     return problems, warnings
 
 
@@ -1527,6 +1667,8 @@ class Driver:
         self.child: Optional[subprocess.Popen] = None
         self.record = read_json(self.files.run_json)
         self.warned = False     # the keep-free warning is printed once, not at every wait poll
+        self.pinned: dict = {}  # stage -> commit pinned for the running stage
+        self._lock_handle = None
 
     def say(self, message: str) -> None:
         self.out(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}")
@@ -1536,30 +1678,121 @@ class Driver:
         return ConfigInfo(**self.record["config"])
 
     def _claim_driver(self) -> None:
+        """Take the per-run driver lock (``flock`` on ``driver.lock``, held until this process ends), then record the
+        owner. The kernel grants the lock to one process only, so two drivers can never both pass this point."""
+        self.files.dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self.files.lock_path, "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise ScalingError(f"another driver of run {self.params.run} holds {self.files.lock_path}; refusing to "
+                               "start a second one") from exc
+        self._lock_handle = handle
         previous = read_json(self.files.driver_json)
         verdict = check_process(None if (previous or {}).get("ended_utc") else previous)
         if verdict.kind not in ("gone", "reused", "exited"):
+            self._unlock()
             raise ScalingError(f"another driver of run {self.params.run} is recorded ({verdict.kind}: "
                                f"{verdict.detail}); refusing to start a second one")
         self.owner = process_record(os.getpid())
         write_json_atomic(self.files.driver_json, self.owner)
 
+    def _pin_stage(self, stage: str) -> None:
+        """Pin a snapshot/eval stage to the commit it first started on; a later start must run the same commit.
+
+        The stages import code in new processes (every eval job, every snapshot), so a merge or checkout in the
+        source directory between two moments would mix commits under one result. The commit of the checkout is
+        compared at the stage start and before every child process and snapshot. Uncommitted edits are not seen.
+        """
+        self.pinned = {}
+        if stage not in PINNED_STAGES:
+            return
+        commit, dirty = self.commands.git_state()
+        pin = self.files.pin(stage)
+        if pin is not None and pin["git_commit"] != commit:
+            if not self.request.allow_code_change:
+                raise ScalingError(f"stage {stage} started on commit {pin['git_commit']} and the checkout is now "
+                                   f"{commit}; refusing to mix commits (ALLOW_CODE_CHANGE=1 re-pins the stage)")
+            self.say(f"WARNING: stage {stage} re-pinned from commit {pin['git_commit']} to {commit} "
+                     "(ALLOW_CODE_CHANGE=1)")
+            pin = {**pin, "git_commit": commit, "git_dirty": dirty,
+                   "repinned": [*pin.get("repinned", []), {"from": pin["git_commit"], "to": commit,
+                                                           "utc": utc_now()}]}
+            write_json_atomic(self.files.pin_path(stage), pin)
+        elif pin is None:
+            pin = {"stage": stage, "git_commit": commit, "git_dirty": dirty, "pinned_utc": utc_now()}
+            write_json_atomic(self.files.pin_path(stage), pin)
+            self.say(f"stage {stage}: pinned to commit {commit}{' (dirty)' if dirty else ''}")
+        self.pinned = {stage: pin["git_commit"]}
+
+    def _check_pin(self) -> None:
+        """Before a child process or snapshot: the checkout still has the commit of the running stage."""
+        for stage, pinned in self.pinned.items():
+            commit, _ = self.commands.git_state()
+            if commit != pinned:
+                raise ScalingError(f"stage {stage} is pinned to commit {pinned} but the checkout is now {commit}; "
+                                   "nothing more was started (finish from the pinned commit or ALLOW_CODE_CHANGE=1)")
+
+    def _unlock(self) -> None:
+        if self._lock_handle is not None:
+            self._lock_handle.close()
+            self._lock_handle = None
+
+    def _data_problems(self) -> list:
+        """Why the data of a run bound to an inventory is not proven to match it; checked by this driver itself.
+
+        A digest handed in by the caller is no proof: the driver runs ``verify_data`` against ``EXPECTED`` under
+        the lock and hashes that file, as the preflight does, so a hand-run driver cannot skip the check.
+        """
+        record, request, params = self.record, self.request, self.params
+        train_pending = "train" in request.stages and not self.files.done("train")
+        if not record.get("data_inventory_sha256"):
+            return []
+        if request.expected is None:
+            return data_binding_problems(record, None, False, params.run, train_pending=train_pending)
+        code, tail = _run_check(self.commands.verify_data + ["--config-yaml-path", self.config.path, "--expected",
+                                                             str(request.expected), "--seed", str(params.seed),
+                                                             "--epochs", str(params.epochs)],
+                                {"CUDA_VISIBLE_DEVICES": ""})
+        if code != 0:
+            return [f"verify_data of {request.expected} exited {code}: {tail}"]
+        return data_binding_problems(record, sha256_file(Path(request.expected)), True, params.run,
+                                     train_pending=train_pending)
+
     def run(self) -> int:
         if self.record is None or recorded_params(self.record) != self.params.fingerprint:
             self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
             return 2
-        self._claim_driver()
-        self.files.set_state("starting")
+        try:
+            self._claim_driver()
+        except ScalingError as exc:
+            self.say(f"ERROR: {exc}")
+            return 2
+        self.record = read_json(self.files.run_json)        # re-read under the lock
+        if self.record is None or recorded_params(self.record) != self.params.fingerprint:
+            self.say(f"ERROR: {self.files.run_json} is missing or holds another parameter set")
+            self._unlock()
+            return 2
         previous = {signal.SIGTERM: signal.signal(signal.SIGTERM, _raise_terminated),
                     signal.SIGHUP: signal.signal(signal.SIGHUP, signal.SIG_IGN)}
         current = None
         try:
+            self.files.set_state("verifying_data")         # bound to this driver's pid: no earlier state stands in
+            problems = self._data_problems()               # inside the cleanup scope: SIGTERM, errors and failures end
+            if problems:                                   # the run as recorded failures; checked under the lock
+                reason = "; ".join(problems)
+                self.files.set_state("failed", reason=reason)
+                self.say(f"ERROR: {reason}")
+                return 2
+            self.files.set_state("starting")
             for stage in self.request.stages:
                 if self.files.done(stage):
                     self.say(f"stage {stage}: done earlier, skipped ({self.files.marker_path(stage)})")
                     continue
                 current = stage
                 self.say(f"stage {stage}: start")
+                self._pin_stage(stage)
                 problems, details = getattr(self, f"stage_{stage}")()
                 if problems:
                     reason = "; ".join(problems)
@@ -1576,14 +1809,15 @@ class Driver:
             self.files.set_state("failed", stage=current, reason=f"not started: {exc}")
             self.say(f"stage {current}: NOT STARTED: {exc}")
             return 1
-        except DriverTerminated:
-            reason = "driver terminated by SIGTERM"
+        except (DriverTerminated, KeyboardInterrupt) as signalled:
+            reason = ("driver terminated by SIGTERM" if isinstance(signalled, DriverTerminated)
+                      else "driver interrupted by SIGINT")
             self._terminate_child()
             if current:
                 self.files.mark(current, "failed", reason)
             self.files.set_state("failed", stage=current, reason=reason)
             self.say(f"FAILED: {reason}")
-            return 143
+            return 143 if isinstance(signalled, DriverTerminated) else 130
         except Exception as exc:  # noqa: BLE001 - every driver error ends as a recorded failure
             reason = f"{type(exc).__name__}: {exc}"
             self._terminate_child()
@@ -1595,6 +1829,7 @@ class Driver:
         finally:
             self._release()
             write_json_atomic(self.files.driver_json, {**self.owner, "ended_utc": utc_now()})
+            self._unlock()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
@@ -1631,6 +1866,7 @@ class Driver:
 
     def _start(self, argv: list, env: dict, log: Path, label: str, gpus: list,
                model: Optional[str] = None) -> subprocess.Popen:
+        self._check_pin()
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "x") as handle:
             self.child = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -1674,6 +1910,27 @@ class Driver:
             return [f"{files.train_dir} exists before the train stage started"], {}
         if source is not None and sha256_file(Path(source["path"])) != source["sha256"]:
             return [f"{source['path']} changed after the preflight (sha256 differs); nothing was started"], {}
+        busy = train_dir_busy(files)
+        if busy:
+            return busy + ["nothing was started"], {}
+        # the preflight plan may be old: another attempt can have written newer checkpoints since; resolve it again
+        # here, under the driver lock and before any write, and refuse a start from a plan that no longer holds
+        fresh, problems = plan_resume(self.request, config, self.commands)
+        if problems:
+            return problems + ["nothing was started"], {}
+        if _plan_identity(fresh) != _plan_identity(source):
+            return [f"the resume plan changed after the preflight (planned {_plan_text(source)}, now "
+                    f"{_plan_text(fresh)}); nothing was started; run the command again"], {}
+        commit, dirty = self.commands.git_state()           # the commit of this attempt, not only of the creation
+        if commit != self.record["git_commit"]:
+            self.say(f"WARNING: this attempt runs commit {commit}; the run was created on "
+                     f"{self.record['git_commit']}")
+        if source is not None and source["kind"] == "complete":
+            problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
+                                                   returncode=None, commands=self.commands,
+                                                   first_csv_version=attempt_csv_version(files))
+            self.say(f"the terminal checkpoint {source['path']} exists: completing the train stage without a trainer")
+            return problems, {"returncode": None, "completed_from_disk": source["path"], "warnings": warnings}
         try:
             gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
         except ScalingError as exc:
@@ -1694,32 +1951,41 @@ class Driver:
             resumes.append({**{key: source[key] for key in ("kind", "path", "sha256", "completed_epochs",
                                                             "global_step", "rng_state", "forced")},
                             "superseded": superseded, "previous_log": previous.get("log_path"),
+                            "git_commit": commit, "git_dirty": dirty,
                             "previous_worker": previous.get("worker"), "resumed_utc": utc_now()})
             self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
                      f"{source['global_step']})")
         files.mark("train", "running", resumed_from=source["path"] if source else None)
-        process = self._start(argv, env, log, "train", [gpu])
+        from core import scale_pilot_summary as pilot
+        first_csv_version = pilot.next_version(files.train_dir)    # the CSV log directory this trainer start creates
         manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
-                    "config": config.__dict__, "git_commit": self.record["git_commit"],
-                    "git_dirty": self.record["git_dirty"], "seed": params.seed, "lr": lr_text(params.lr),
+                    "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
+                    "run_git_commit": self.record["git_commit"], "run_git_dirty": self.record["git_dirty"],
+                    "seed": params.seed, "lr": lr_text(params.lr),
                     "epochs": params.epochs, "milestones": list(params.milestones),
                     "expected_steps": params.epochs * config.batches_per_epoch,
                     "start_step": source["global_step"] if source else 0,
+                    "csv_first_version": first_csv_version,
                     "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
                     "source_checkpoint": previous.get("source_checkpoint") or (
                         {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
                         if source and source["kind"] == "checkpoint" else None),
                     "resumes": resumes,
                     "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
-                    "log_path": str(log), "worker": read_json(files.active_json), "driver": self.owner,
-                    "start_utc": utc_now()}
+                    "log_path": str(log), "worker": None, "driver": self.owner, "start_utc": utc_now()}
+        # the attempt binding (csv_first_version) is written before the trainer starts: a driver that dies right
+        # after the start leaves a manifest that already names the CSV log directory of this attempt, so no later
+        # start can take the validation of an earlier attempt for it; a failed write starts no trainer
         write_json_atomic(files.manifest_json, manifest)
+        process = self._start(argv, env, log, "train", [gpu])
+        write_json_atomic(files.manifest_json, {**manifest, "worker": read_json(files.active_json)})
         files.set_state("training", pid=process.pid, log=str(log), gpu=gpu.index)
         code = self._wait(process)
         self._release()
         self.say(f"trainer exited with code {code}")
         problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=process.pid,
-                                               returncode=code, commands=self.commands)
+                                               returncode=code, commands=self.commands,
+                                               first_csv_version=first_csv_version)
         for warning in warnings:
             self.say(f"warning: {warning}")
         return problems, {"returncode": code, "log": str(log), "warnings": warnings}
@@ -1735,7 +2001,10 @@ class Driver:
             if not ckpt.is_file():
                 problems.append(f"{ckpt} missing")
                 break
-            _, step = self.commands.checkpoint_progress(ckpt)
+            saved_epoch, step = self.commands.checkpoint_progress(ckpt)
+            if saved_epoch != epoch - 1:
+                problems.append(f"{ckpt.name} records zero-based epoch {saved_epoch}, expected {epoch - 1}")
+                break
             if step != epoch * config.batches_per_epoch:
                 problems.append(f"{ckpt.name} holds global_step {step}, planned {epoch * config.batches_per_epoch}")
                 break
@@ -1751,6 +2020,7 @@ class Driver:
                 problems.append(f"{models / name} exists without card.json; inspect it by hand")
                 break
             else:
+                self._check_pin()
                 destination = self.commands.snapshot(ckpt, name, root=self.request.layout.outputs_root,
                                                      config_path=REPO_ROOT / config.path,
                                                      notes=f"scaling run {params.run}, epoch {epoch}")
@@ -1829,6 +2099,9 @@ class Driver:
 def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
     """Move what an interrupted attempt wrote after the resume point to ``superseded/attempt-<n>/``; nothing is deleted.
 
+    A name that already exists in the archive (the same attempt number again) gets a ``.dup<k>`` suffix; no archived
+    file is overwritten.
+
     Moved: ``last.ckpt``, best checkpoints of epochs at or after the resume point, incomplete ``.partial`` files and
     resume checkpoints without their ready marker (or markers without their checkpoint). Milestones, ready resume
     checkpoints, the CSV logs and earlier best checkpoints stay.
@@ -1853,8 +2126,13 @@ def set_aside(train_dir: Path, completed_epochs: int, attempt: int) -> list:
                      or (best is not None and int(best.group(1)) >= completed_epochs))
         if stale:
             target.mkdir(parents=True, exist_ok=True)
-            os.replace(path, target / name)
-            moved.append(str(target / name))
+            destination = target / name
+            copy = 1
+            while destination.exists():     # the same attempt number again (an interrupted earlier move): keep both
+                destination = target / f"{name}.dup{copy}"
+                copy += 1
+            os.replace(path, destination)
+            moved.append(str(destination))
     return moved
 
 
@@ -1868,7 +2146,8 @@ def create_run(request: Request, check: Preflight) -> None:
         return
     files.dir.mkdir(parents=True, exist_ok=False)
     source = check.resume if check.resume and check.resume["kind"] == "checkpoint" else None
-    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty, source))
+    write_json_atomic(files.run_json, run_record(request.params, check.config, check.commit, check.dirty, source,
+                                                  check.data_sha256))
 
 
 def driver_argv(commands: Commands, request: Request) -> list:
@@ -1891,7 +2170,9 @@ def driver_argv(commands: Commands, request: Request) -> list:
              if request.eval_ri_finetune_tasks is not None else [])
     argv += ["--ckpt", params.ckpt] if params.ckpt else []
     argv += ["--force"] if request.force else []
+    argv += ["--allow-code-change"] if request.allow_code_change else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
+    argv += ["--expected", str(Path(request.expected).resolve())] if request.expected is not None else []
     return argv + (["--pilot"] if params.pilot else [])
 
 
@@ -1905,16 +2186,23 @@ def spawn_driver(argv: list, log: Path) -> int:
 
 
 def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) -> dict:
-    """The driver's first state beyond ``starting`` (or its failure), or {} when the timeout passes first."""
+    """The driver's first state beyond ``verifying_data`` and ``starting`` (or its failure), or {} when the timeout
+    passes first. Only a state written by this driver counts: the state of an earlier driver never does."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = read_json(files.state_json) or {}
-        if state.get("driver_pid") == pid and state.get("state") not in (None, "starting"):
+        bound = state.get("driver_pid") == pid
+        if bound and state.get("state") not in (None, "starting", "verifying_data"):
             return state
         info = read_proc(pid)
         if info is None or info.state == "Z":
-            return read_json(files.state_json) or {"state": "failed", "reason": "the driver exited before it "
-                                                                                "recorded a state"}
+            state = read_json(files.state_json) or {}          # the final state may have been written just now
+            if state.get("driver_pid") == pid and state.get("state") in ("done", "failed"):
+                return state                                   # a terminal state it wrote is its own outcome
+            if state.get("driver_pid") == pid:                 # dead driver whose state stayed at a non-terminal phase
+                return {"state": "failed", "reason": f"the driver exited while the run state was "
+                                                     f"{state.get('state')!r}, before it finished"}
+            return {"state": "failed", "reason": "the driver exited before it recorded a state"}
         time.sleep(poll)
     return {}
 
@@ -1929,8 +2217,14 @@ def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spaw
     print(f"Run {params.run}: driver pid {pid}, log {log}", flush=True)
     state = wait_ready(files, pid, timeout=ready_timeout)
     if not state:
-        print(f"The driver has not reported a stage within {ready_timeout:.0f} s; check "
-              f"`make scale-status RUN={params.run}` and {log}")
+        phase = read_json(files.state_json) or {}
+        if phase.get("driver_pid") == pid and phase.get("state") == "verifying_data":
+            print(f"The driver is still verifying the data inventory after {ready_timeout:.0f} s (no time limit): the "
+                  f"data is not verified yet and no stage has started. It keeps running; follow "
+                  f"`make scale-status RUN={params.run}` and {log}")
+        else:
+            print(f"The driver has not reported a stage within {ready_timeout:.0f} s; check "
+                  f"`make scale-status RUN={params.run}` and {log}")
         return 0
     if state.get("state") == "failed":
         print(f"FAILED: {state.get('reason')} (log {log})")
@@ -1976,16 +2270,20 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
     files = RunFiles(layout.find_run(run))
     record = read_json(files.run_json)
     state = read_json(files.state_json) or {"state": "unknown"}
+    driver_record = read_json(files.driver_json) or {}
+    driver = (Verdict("gone", f"ended at {driver_record['ended_utc']}") if driver_record.get("ended_utc")
+              else check_process(driver_record or None))
+    # a live driver owns the run: a state it did not write (it may not have written one yet) is an earlier driver's
+    foreign = driver.kind == "alive" and state.get("driver_pid") != driver_record.get("pid")
     lines = [f"Run {run}: {files.dir}", f"Parameters: {json.dumps(record['params'], sort_keys=True)}",
              f"State: {state.get('state')}" + (f" ({state.get('reason')})" if state.get("reason") else "")
-             + f", updated {state.get('updated_utc')}"]
+             + f", updated {state.get('updated_utc')}"
+             + ("; this is the record of an earlier driver, the live driver has not recorded a state yet"
+                if foreign else "")]
     for stage in STAGES:
         marker = files.marker(stage)
         lines.append(f"  {stage:8s} {marker['status'] if marker else '-'}"
                      + (f": {marker['reason']}" if marker and marker.get("reason") else ""))
-    driver_record = read_json(files.driver_json) or {}
-    driver = (Verdict("gone", f"ended at {driver_record['ended_utc']}") if driver_record.get("ended_utc")
-              else check_process(driver_record or None))
     active_record = read_json(files.active_json)
     active = check_process(active_record)
     lines.append(f"Driver: {driver.kind} ({driver.detail})")
@@ -2033,10 +2331,16 @@ def status_text(layout: Layout, run: str, host: GpuHost, *, interval: float = 5.
                                         start_step=manifest.get("start_step") or 0))
     lines += lineage_lines(files, record)
     if verdict is None:
-        if state.get("state") == "done":
+        if foreign:
+            verdict = "DRIVER_ALIVE"
+        elif state.get("state") == "done":
             verdict = "FINISHED"
         elif state.get("state") == "failed":
             verdict = "FAILED"
+        elif driver.kind == "alive":
+            verdict = "DRIVER_ALIVE"
+            lines.append("The driver is alive and has no child process: it is in the in-process phase named by the "
+                         "state above (for example verifying_data, snapshot or waiting_for_gpus).")
         else:
             verdict = "NOT_RUNNING"
             if driver.kind != "alive":
@@ -2157,6 +2461,14 @@ def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_T
 # Pilot selection
 # ---------------------------------------------------------------------------------------------------------------
 
+def pilot_grid_identity(record: dict) -> str:
+    """What the runs of one learning-rate grid must share: everything but the learning rate and the run name."""
+    params = {key: value for key, value in recorded_params(record).items() if key not in ("lr", "run")}
+    return sha256_json({"params": params, "resolved_sha256": record["config"]["resolved_sha256"],
+                        "batches_per_epoch": record["config"]["batches_per_epoch"],
+                        "data_inventory_sha256": record.get("data_inventory_sha256")})   # None: no inventory bound
+
+
 def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> int:
     from core import scale_pilot_summary as pilot
 
@@ -2174,6 +2486,10 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
         out("ERROR: the pilot runs differ in epochs or seed: " +
             ", ".join(f"{d.name} (epochs {r['params']['epochs']}, seed {r['params']['seed']})" for d, r in runs))
         return 1
+    if len({pilot_grid_identity(r) for _, r in runs}) != 1:
+        out("ERROR: the pilot runs are not one grid (they differ in the resolved config, batches per epoch, "
+            "data inventory, milestones or other parameters besides the learning rate): " + ", ".join(d.name for d, _ in runs))
+        return 1
     unfinished = [d.name for d, _ in runs
                   if (RunFiles(d).marker("train") or {}).get("status") not in ("done", "failed")]
     if unfinished:
@@ -2182,8 +2498,13 @@ def pilot_pick(layout: Layout, size: str, seed: Optional[int], *, out=print) -> 
     summaries = []
     for directory, record in runs:
         expected = record["params"]["epochs"] * record["config"]["batches_per_epoch"]
+        first = attempt_csv_version(RunFiles(directory))
+        if first is None:
+            out(f"ERROR: {directory.name}: manifest.json holds no csv_first_version; its final validation cannot be "
+                "tied to the last attempt")
+            return 1
         summary = pilot.summarize_run(directory / "train", expected=expected,
-                                      batches_per_epoch=record["config"]["batches_per_epoch"])
+                                      batches_per_epoch=record["config"]["batches_per_epoch"], first_version=first)
         if not RunFiles(directory).done("train"):
             summary["flagged"] = True
             summary["status"] = "TRAIN_FAILED+" + summary["status"]
@@ -2271,6 +2592,10 @@ def _positive(text: str) -> int:
     return value
 
 
+ALLOW_CODE_CHANGE_HELP = ("continue a snapshot or eval stage on a commit other than the one it first started on "
+                          "(the stage is re-pinned and the change is recorded)")
+
+
 def _add_keep_free(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-free", type=int, choices=(0, 1), default=KEEP_FREE_GPUS,
                         help="idle GPUs the repository rule asks to leave free (advisory: a request that leaves "
@@ -2288,11 +2613,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--bench", type=Path, default=None, help="bench-steps report for the ETA")
     run.add_argument("--plan", action="store_true", help="print the stages and commands; start and write nothing")
     run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--allow-code-change", action="store_true", help=ALLOW_CODE_CHANGE_HELP)
     run.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
     drive = commands.add_parser("drive", help="the driver itself (started by run)")
     _add_run_args(drive)
     _add_common(drive)
+    drive.add_argument("--allow-code-change", action="store_true", help=argparse.SUPPRESS)
     drive.add_argument("--resume-source", type=json.loads, default=None, help=argparse.SUPPRESS)
+    drive.add_argument("--expected", type=Path, default=None, help=argparse.SUPPRESS)
     status = commands.add_parser("status")
     status.add_argument("--run", required=True)
     status.add_argument("--interval", type=float, default=5.0, help="seconds between the two log observations")
@@ -2358,7 +2686,8 @@ def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
                    train_gpu=parse_gpus(args.train_gpu, "TRAIN_GPU", single=True),
                    eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
                    expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
-                   allow_dirty=getattr(args, "allow_dirty", False), nvidia_smi=args.nvidia_smi,
+                   allow_dirty=getattr(args, "allow_dirty", False),
+                   allow_code_change=getattr(args, "allow_code_change", False), nvidia_smi=args.nvidia_smi,
                    resume=args.resume, force=args.force, resume_every=args.resume_every,
                    resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
                    eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None

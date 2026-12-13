@@ -32,7 +32,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `LOG` | log name prefix; the file is `logs/<MonthYear>/<LOG>_<datetime>.log` (fast configs add `fast`) |
 | `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`) |
 | `SEED` | overrides the config seed (`--seed`) |
-| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS` |
+| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that validates nothing against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)) |
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
 

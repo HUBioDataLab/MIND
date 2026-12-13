@@ -273,12 +273,17 @@ def _check_identities(measurements: Iterable[dict], models: Iterable[dict]) -> N
     """One model key names one checkpoint (or one HF revision) everywhere in the ledger."""
     seen = {}
     for row in measurements:
-        identity = (row["model_kind"] in ("mind", "mind_random_init"), row["model_sha256"], row.get("hf_revision"))
+        identity = (row["model_kind"], row["model_sha256"], row.get("hf_revision"))
         previous = seen.setdefault(row["model_key"], (identity, row.get("source_metrics_path")))
-        if previous[0] != identity:
+        if previous[0][1:] != identity[1:]:
             raise LedgerError(
                 f"model {row['model_key']!r}: sha256/revision {previous[0][1:]} from {previous[1]} but "
                 f"{identity[1:]} from {row.get('source_metrics_path')}; one model name must name one checkpoint")
+        if previous[0][0] != identity[0]:
+            raise LedgerError(
+                f"model {row['model_key']!r}: model kind {previous[0][0]!r} from {previous[1]} but {identity[0]!r} "
+                f"from {row.get('source_metrics_path')}; a pretrained model and a random-init control cannot share "
+                "one key; give the pretrained snapshot another name")
     cards = {}
     for model in models:
         if cards.setdefault(model["model_key"], model["sha256"]) != model["sha256"]:
@@ -400,7 +405,13 @@ def selection_rule(card: dict) -> Optional[str]:
             f"best by {monitor} was {Path(str(best)).name}")
 
 
-def _train_seed(card: dict) -> Optional[int]:
+def _train_seed(card: dict, card_path: Optional[Path] = None) -> Optional[int]:
+    """Pretraining seed: the resolved config saved with the snapshot first, else the logged training command."""
+    hparams = Path(card_path).parent / "hparams.json" if card_path is not None else None
+    if hparams is not None and hparams.is_file():
+        seed = json.loads(hparams.read_text()).get("seed")
+        if isinstance(seed, int) and not isinstance(seed, bool):
+            return seed
     for run in (card.get("wandb_runs") or {}).values():
         args = run.get("args") or []
         if "--seed" in args and args.index("--seed") + 1 < len(args):
@@ -414,7 +425,7 @@ def _model_record(card_path: Path, card: dict) -> dict:
         "global_step": card.get("global_step"), "source_path": card.get("source_path"),
         "source_mtime_ns": card.get("source_mtime_ns"), "train_git_commits": card.get("training_git_commits"),
         "train_args": next(iter((card.get("wandb_runs") or {}).values()), {}).get("args"),
-        "train_seed": _train_seed(card), "train_config_path": card.get("config_path"),
+        "train_seed": _train_seed(card, card_path), "train_config_path": card.get("config_path"),
         "train_config_sha256": card.get("config_sha256"), "domains": card.get("domains"),
         "created_utc": card.get("created_utc"), "snapshot_repo_commit": card.get("snapshot_repo_commit"),
         "selection_rule": selection_rule(card), "card_path": str(card_path), "card_sha256": sha256_path(card_path),

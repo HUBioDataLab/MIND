@@ -43,6 +43,7 @@ from core.metrics.virtual_slot_diagnostics_callback import (
 from core.metrics.domain_mlm_metrics_callback import DomainMLMMetricsCallback
 from data_loading.cache_to_pyg import OptimizedUniversalQM9Dataset
 from data_loading.pretraining_transforms import MaskAtomTypes, AddRandomNoise
+from data_loading.chunk_names import is_staging_chunk_dir
 from data_loading.chunk_sampler import ChunkAwareSampler
 from data_loading.dynamic_chunk_sampler import DynamicChunkAwareBatchSampler
 from data_loading.pt_schema import edge_free_runtime_contract_from_config
@@ -133,9 +134,19 @@ def _discover_chunk_files(label: str, chunk_dir: str, chunk_range) -> list:
         print(f"⚠️  {label.upper()}: chunk_dir not specified")
         return []
     dataset_dir_path = Path(chunk_dir)
+    if is_staging_chunk_dir(dataset_dir_path):
+        # the same rule as for the globbed siblings: a staging directory is never read as data
+        raise ValueError(f"{label}: chunk_dir {chunk_dir} is a staging directory of an unfinished chunk (a builder "
+                         "is writing, or one was interrupted); name the finished chunk or the prefix")
     parent_dir = dataset_dir_path.parent
     base_name = dataset_dir_path.name
     chunk_dirs = sorted(list(parent_dir.glob(f"{base_name}_chunk_*")))
+    staging = [path for path in chunk_dirs if is_staging_chunk_dir(path)]
+    if staging:
+        print(f"⚠️  {label.upper()}: {len(staging)} unfinished chunk director{'y' if len(staging) == 1 else 'ies'} "
+              f"ignored (a builder is writing, or one was interrupted): {', '.join(p.name for p in staging[:3])}"
+              + (" ..." if len(staging) > 3 else ""))
+        chunk_dirs = [path for path in chunk_dirs if path not in staging]
     if not chunk_dirs:
         if not dataset_dir_path.exists():
             print(f"⚠️  {label.upper()}: chunk_dir not found: {chunk_dir} (and no chunk directories found)")
@@ -161,11 +172,9 @@ def _discover_chunk_files(label: str, chunk_dir: str, chunk_range) -> list:
             return []
         print(f"   📌 {label.upper()}: using chunks {start}..{end} ({len(chunk_dirs)} of {num_chunks_total})")
 
-    # Collect .pt files from chunks; skip in-progress ``.partial`` builder outputs.
+    # Collect .pt files from the finished chunks (staging directories were dropped above).
     dtype_chunks = []
     for chunk_dir_path in chunk_dirs:
-        if chunk_dir_path.name.endswith(".partial"):
-            raise ValueError(f"{chunk_dir_path}: incomplete chunk directory")
         processed_dir = chunk_dir_path / "processed"
         if processed_dir.exists():
             pt_files = [f for f in processed_dir.glob("*.pt")
@@ -1228,7 +1237,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-atoms-per-batch", type=int, default=None, help="Override the dynamic atom budget per batch")
     parser.add_argument("--devices", type=str, default=None, help="Number of GPUs or device IDs (e.g. 2, '0,1,2', or 'auto')")
     parser.add_argument("--strategy", type=str, default=None, help="Multi-GPU strategy (e.g. 'ddp', 'ddp_spawn', 'auto')")
-    parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state")
+    parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state (low-level path: nothing is validated against the run; use core.scaling for the checks)")
     parser.add_argument("--output-dir", type=str, default="./outputs/universal_pretrain", help="Output directory")
     parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
     parser.add_argument("--checkpoint-every-n-epochs", type=_non_negative_int, default=None,

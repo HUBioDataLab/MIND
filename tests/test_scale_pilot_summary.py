@@ -179,3 +179,27 @@ def test_cli_prints_one_row_per_run(tmp_path, capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 3 and lines[1].split()[1] == "b" and lines[2].split()[1] == "a"
     assert "ok" in lines[1].split()
+
+
+def test_a_validation_older_than_the_last_planned_step_is_unfinished(tmp_path):
+    run = _make_run(tmp_path, "stale", steps=20, val=(1.0,), final_step=9, argv=False)   # validated at step 9 of 20
+    summary = pilot.summarize_run(run, expected=20)
+    assert "NO_FINAL_VAL" in summary["flags"] and summary["status"] == "UNFINISHED" and summary["flagged"]
+    assert summary["last_val_step"] == 9
+    done = pilot.summarize_run(_make_run(tmp_path, "full", steps=20, val=(1.0,), final_step=19, argv=False),
+                               expected=20)
+    assert "NO_FINAL_VAL" not in done["flags"] and not done["flagged"]
+
+
+def test_first_version_takes_the_terminal_validation_only_from_the_judged_attempt(tmp_path):
+    run = _make_run(tmp_path, "resumed", steps=20, val=(0.9,), final_step=19)       # version_0: terminal validation
+    _write_version(run, 1, [{"epoch": 0, "step": 19, "train_total_loss_step": 0.5}])  # version_1: a last train row
+    assert _summary(run)["status"] == "ok"                                           # all versions: the old pass
+    summary = _summary(run, first_version=1)
+    assert "NO_VAL" in summary["flags"] and summary["flagged"] and summary["final_val_loss"] is None
+    _write_version(run, 2, [{"epoch": 0, "step": 5, "val_total_loss": 0.7}])
+    summary = _summary(run, first_version=2)
+    assert "NO_FINAL_VAL" in summary["flags"] and summary["last_val_step"] == 5
+    with pytest.raises(pilot.PilotSummaryError, match="no metrics row"):
+        _summary(run, first_version=3)
+    assert pilot.next_version(run) == 3 and pilot.next_version(tmp_path / "none") == 0

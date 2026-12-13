@@ -74,8 +74,9 @@ for epoch in range(start, args.max_epochs):
         step = epoch * batches + batch
         loss = "nan" if mode == "nan" and step == 1 else 1.0 / (step + 1)
         rows.append({"epoch": epoch, "step": step, "train_total_loss_step": loss, "val_total_loss": ""})
-    rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
-                 "val_total_loss": 1.0 / (epoch + 2)})
+    if mode != "trainonly":
+        rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
+                     "val_total_loss": 1.0 / (epoch + 2)})
     completed = epoch + 1
     if completed in milestones and not (mode == "nockpt" and completed == args.max_epochs):
         write_ckpt(os.path.join(out, f"epoch-{completed:03d}.ckpt"), completed,
@@ -692,6 +693,7 @@ def _pilot_run(env, lr, final_val, *, done=True):
                           for s in range(BATCHES)] + [{"epoch": 0, "step": BATCHES - 1, "val_total_loss": final_val}])
     (train / "process.json").write_text(json.dumps({"argv": ["train", "--lr", scaling.lr_text(lr),
                                                              "--max-epochs", "1"]}))
+    scaling.write_json_atomic(request.files.manifest_json, {"csv_first_version": 0})
     if done:
         request.files.mark("train", "done")
     return request
@@ -1459,3 +1461,639 @@ def test_the_final_snapshot_fine_tune_count_depends_on_the_seeds_through_the_npa
     assert "as 33 run_all job(s)" in one and "as 49 run_all job(s)" in three
     assert "no finetune head" in scaling.snapshot_finetune_text(
         scaling.make_params(size="30m", seed=42, lr=0.00025, epochs=100, heads="linear,mlp"))
+
+
+# -- commit pin of the snapshot and eval stages -------------------------------------------------------------------
+
+
+def test_snapshot_and_eval_pin_the_commit_they_start_on_and_train_does_not(env):
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 0
+    for stage in ("snapshot", "eval"):
+        pin = request.files.pin(stage)
+        assert pin["git_commit"] == "c0ffee" and pin["git_dirty"] is False
+    assert request.files.pin("train") is None
+
+
+def test_a_failed_eval_refuses_to_continue_on_another_commit_unless_allowed(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 1
+    monkeypatch.setenv("FAKE_EVAL_CODE", "0")
+    env.commands.git_state = lambda: ("deadbeef", False)
+    # the preflight refuses a stage that was pinned on another commit
+    check = env.preflight(env.request(epochs=1))
+    assert "c0ffee" in _failed(check, "code")[0].detail and "deadbeef" in _failed(check, "code")[0].detail
+    # the driver refuses it as well and starts no new evaluation
+    calls = len(env.eval_calls())
+    driver = scaling.Driver(env.request(epochs=1), env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
+                            out=lambda m: None)
+    assert driver.run() == 1 and len(env.eval_calls()) == calls
+    assert request.files.marker("eval")["status"] == "failed" and "ALLOW_CODE_CHANGE" in request.files.marker(
+        "eval")["reason"]
+    assert request.files.pin("eval")["git_commit"] == "c0ffee"
+    # a deliberate change re-pins the stage and records it
+    allowed = env.request(epochs=1, allow_code_change=True)
+    assert not _failed(env.preflight(allowed), "code")
+    driver = scaling.Driver(allowed, env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
+                            out=lambda m: None)
+    assert driver.run() == 0
+    pin = request.files.pin("eval")
+    assert pin["git_commit"] == "deadbeef" and pin["repinned"][0]["from"] == "c0ffee"
+
+
+def test_a_commit_change_inside_the_eval_stage_stops_before_the_next_job(env):
+    request = env.request(epochs=1)
+    request = scaling.Request(**{**request.__dict__, "params": scaling.make_params(
+        size=SIZE, seed=42, lr=0.00025, epochs=1, eval_tasks="ec,fold,mn_bbbp", heads="linear,finetune")})
+    env.commands.git_state = lambda: ("deadbeef" if env.eval_calls() else "c0ffee", False)
+    code, messages = env.drive(request)
+    assert code == 1 and len(env.eval_calls()) == 1
+    assert "pinned to commit c0ffee" in request.files.marker("eval")["reason"]
+
+
+def test_the_same_commit_continues_a_pinned_stage(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 1
+    monkeypatch.setenv("FAKE_EVAL_CODE", "0")
+    assert env.drive(env.request(epochs=1))[0] == 0
+
+
+def test_the_code_change_flag_reaches_the_driver_command(env):
+    request = env.request(epochs=1, allow_code_change=True)
+    assert "--allow-code-change" in scaling.driver_argv(env.commands, request)
+    assert "--allow-code-change" not in scaling.driver_argv(env.commands, env.request(epochs=1))
+
+
+# -- milestone and terminal validation of a finished training --------------------------------------------------
+
+
+def _finished_training(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    return request, request.files.train_dir
+
+
+def _training_problems(env, request):
+    check = env.preflight(request)
+    config = check.config
+    return scaling.training_problems(request.files.train_dir, params=request.params, config=config, worker_pid=None,
+                                     returncode=0, commands=env.commands,
+                                     first_csv_version=scaling.attempt_csv_version(request.files))
+
+
+def test_a_milestone_checkpoint_of_another_epoch_is_a_problem(env):
+    request, train = _finished_training(env)
+    assert _training_problems(env, request)[0] == []
+    ckpt = train / scaling.checkpoint_name(2)
+    record = json.loads(ckpt.read_text())
+    ckpt.write_text(json.dumps({**record, "epoch": 0}))        # the right step, the wrong internal epoch
+    problems = _training_problems(env, request)[0]
+    assert any("zero-based epoch 0, expected 1" in p for p in problems)
+
+
+def test_a_last_train_row_with_only_an_older_validation_is_a_problem(env):
+    request, train = _finished_training(env)
+    metrics = next((train / "csv_logs").glob("version_*/metrics.csv"))
+    lines = metrics.read_text().splitlines()
+    assert lines[-1].split(",")[3]                              # the last row is the final validation
+    metrics.write_text("\n".join(lines[:-1]) + "\n")
+    problems = _training_problems(env, request)[0]
+    assert any("no validation of this attempt" in p for p in problems)
+
+
+def test_a_csv_that_stops_early_is_a_problem_and_not_only_a_warning(env):
+    request, train = _finished_training(env)
+    metrics = next((train / "csv_logs").glob("version_*/metrics.csv"))
+    lines = metrics.read_text().splitlines()
+    metrics.write_text("\n".join(lines[:4]) + "\n")
+    problems, warnings = _training_problems(env, request)
+    assert any("planned steps" in p for p in problems) and not any("UNFINISHED" in w for w in warnings)
+
+
+def test_the_snapshot_stage_checks_the_checkpoint_epoch(env):
+    request, train = _finished_training(env)
+    ckpt = train / scaling.checkpoint_name(2)
+    ckpt.write_text(json.dumps({**json.loads(ckpt.read_text()), "epoch": 5}))
+    request = env.request(epochs=2, stages="snapshot")
+    code, _ = env.drive(request)
+    assert code == 1 and "zero-based epoch 5" in request.files.marker("snapshot")["reason"]
+
+
+def test_pilot_pick_refuses_runs_that_are_not_one_grid(env):
+    _pilot_run(env, 0.00025, 0.5)
+    _pilot_run(env, 0.0005, 0.4)
+    other = env.layout.run_dir("pilot6m_s42_lr0.0005", pilot=True) / "run.json"
+    record = json.loads(other.read_text())
+    record["config"]["resolved_sha256"] = "9" * 64               # another resolved config
+    other.write_text(json.dumps(record))
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    assert "not one grid" in messages[-1]
+
+
+def test_pilot_pick_refuses_runs_bound_to_different_data_inventories(env):
+    _pilot_run(env, 0.00025, 0.5)
+    _pilot_run(env, 0.0005, 0.4)
+    messages = []
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0       # no inventory on either: one grid
+    for lr, digest in ((0.00025, "a" * 64), (0.0005, "b" * 64)):
+        path = env.layout.run_dir(f"pilot6m_s42_lr{lr}", pilot=True) / "run.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "data_inventory_sha256": digest}))
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    assert "not one grid" in messages[-1] and "data inventory" in messages[-1]
+    path = env.layout.run_dir("pilot6m_s42_lr0.0005", pilot=True) / "run.json"      # one bound, one not bound
+    record = json.loads(path.read_text())
+    del record["data_inventory_sha256"]
+    path.write_text(json.dumps(record))
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 1
+    path.write_text(json.dumps({**record, "data_inventory_sha256": "a" * 64}))      # the same inventory again
+    assert scaling.pilot_pick(env.layout, SIZE, 42, out=messages.append) == 0
+
+
+# -- resume recovery ---------------------------------------------------------------------------------------------
+
+
+def test_set_aside_never_overwrites_an_archived_file_of_the_same_attempt(tmp_path):
+    train = tmp_path / "train"
+    train.mkdir()
+    (train / "last.ckpt").write_text("first")
+    first = scaling.set_aside(train, 1, 1)
+    (train / "last.ckpt").write_text("second")
+    second = scaling.set_aside(train, 1, 1)               # the same attempt number again
+    assert first != second and len(set(first + second)) == 2
+    assert sorted(Path(path).read_text() for path in first + second) == ["first", "second"]
+
+
+def test_a_run_cut_after_the_terminal_checkpoint_is_completed_without_a_trainer(env):
+    request = env.request(epochs=2, stages="train,snapshot")
+    assert env.drive(request)[0] == 0
+    marker = request.files.marker_path("train")
+    marker.unlink()                                       # cut after the last checkpoint, before the done marker
+    check = env.preflight(env.request(epochs=2, stages="train,snapshot"))
+    assert check.ok, check.text()
+    assert check.resume["kind"] == "complete" and "without starting a trainer" in check.text()
+    original = env.commands.train
+    env.commands.train = [sys.executable, "-c", "raise SystemExit(7)"]       # any trainer start would fail the stage
+    code, messages = env.drive(env.request(epochs=2, stages="train,snapshot"))
+    env.commands.train = original
+    assert code == 0, messages
+    assert request.files.marker("train")["completed_from_disk"].endswith("epoch-002.ckpt")
+
+
+def test_an_unfinished_csv_is_not_completed_from_disk(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()
+    metrics = next((request.files.train_dir / "csv_logs").glob("version_*/metrics.csv"))
+    metrics.write_text("\n".join(metrics.read_text().splitlines()[:-1]) + "\n")   # the final validation is missing
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"
+
+
+def test_an_earlier_milestone_of_another_content_blocks_the_resume(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch, epochs=5, crash_after=3, milestones="1,2,3,5", resume_every=2)
+    assert not _failed(env.preflight(env.request(epochs=5, milestones="1,2,3,5", stages="train")), "resume")
+    ckpt = request.files.train_dir / scaling.checkpoint_name(1)
+    ckpt.write_text(json.dumps({**json.loads(ckpt.read_text()), "global_step": 99}))
+    check = env.preflight(env.request(epochs=5, milestones="1,2,3,5", stages="train"))
+    assert "epoch-001.ckpt before the resume point holds" in _failed(check, "resume")[0].detail
+
+
+# -- one driver per run, source and data identity -------------------------------------------------------------
+
+
+def test_a_held_run_lock_refuses_a_second_driver_and_the_preflight(env):
+    import fcntl
+
+    request = env.request(epochs=1, stages="train")
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    with open(request.files.lock_path, "a+") as holder:           # holder of the run lock
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        messages = []
+        driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
+        assert driver.run() == 2 and any("holds" in m for m in messages)
+        assert scaling.read_json(request.files.state_json) is None and not request.files.train_dir.exists()
+        assert "holds" in _failed(env.preflight(env.request(epochs=1, stages="train")), "run directory")[0].detail
+    assert env.preflight(env.request(epochs=1, stages="train")).ok       # released with the holder
+
+
+def test_the_data_inventory_is_bound_to_the_run(env):
+    one, two = env.tmp / "one.yaml", env.tmp / "two.yaml"
+    one.write_text("a: 1\n")
+    two.write_text("a: 2\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    assert check.ok, check.text()
+    scaling.create_run(request, check)
+    assert scaling.read_json(request.files.run_json)["data_inventory_sha256"] == scaling.sha256_file(one)
+    assert env.preflight(env.request(epochs=1, stages="train", expected=one)).ok
+    assert "bound to the data inventory" in _failed(
+        env.preflight(env.request(epochs=1, stages="train", expected=two)), "run directory")[0].detail
+
+
+def test_a_retry_with_changed_checkpoint_content_is_refused_for_the_registered_run(env, monkeypatch):
+    source = _source_checkpoint(env, 2)
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "crash")
+    request = env.request(epochs=4, ckpt=str(source), run="continued", stages="train")
+    assert env.drive(request)[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    assert env.preflight(env.request(epochs=4, ckpt=str(source), run="continued", stages="train")).ok
+    source.write_text(json.dumps({**json.loads(source.read_text()), "other": 1}))      # same name, new content
+    detail = _failed(env.preflight(env.request(epochs=4, ckpt=str(source), run="continued", stages="train")),
+                     "resume")[0].detail
+    assert "registered for run continued" in detail
+
+
+def test_every_attempt_records_its_own_commit_in_the_manifest(env, monkeypatch):
+    monkeypatch.setenv("FAKE_CRASH_AFTER", "1")
+    request = env.request(epochs=3, resume_every=1, stages="train")
+    assert env.drive(request)[0] == 1
+    monkeypatch.delenv("FAKE_CRASH_AFTER")
+    env.commands.git_state = lambda: ("deadbeef", True)
+    again = env.request(epochs=3, resume_every=1, stages="train", allow_dirty=True)
+    check = env.preflight(again)
+    assert check.ok, check.text()
+    again.resume_source = check.resume
+    messages = []
+    assert scaling.Driver(again, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 0
+    manifest = json.loads(request.files.manifest_json.read_text())
+    assert manifest["git_commit"] == "deadbeef" and manifest["git_dirty"] is True
+    assert manifest["run_git_commit"] == "c0ffee"
+    assert manifest["resumes"][0]["git_commit"] == "deadbeef"
+    assert any("WARNING: this attempt runs commit deadbeef" in m for m in messages)
+
+
+# -- the plan is re-resolved under the driver lock --------------------------------------------------------------
+
+
+def _advance_to_epoch(train, completed):
+    """What another attempt leaves behind when it reaches ``completed`` epochs: a resume checkpoint and its marker."""
+    name = train / f"resume-epoch-{completed:03d}"
+    name.with_suffix(".ckpt").write_text(json.dumps({"epoch": completed - 1, "global_step": completed * BATCHES,
+                                                     "completed": completed}))
+    name.with_suffix(".ready.json").write_text(json.dumps({
+        "checkpoint": name.name + ".ckpt", "completed_epochs": completed, "global_step": completed * BATCHES,
+        "sha256": scaling.sha256_file(name.with_suffix(".ckpt"))}))
+
+
+def test_a_driver_with_a_stale_resume_plan_is_refused_under_the_lock(env, monkeypatch):
+    request = _crashed_run(env, monkeypatch, epochs=6, crash_after=3, milestones="1", resume_every=2)
+    train = request.files.train_dir
+    delayed = env.request(epochs=6, milestones="1", resume_every=2)
+    check = env.preflight(delayed)
+    assert check.ok and check.resume["completed_epochs"] == 2, check.text()
+    delayed.resume_source = check.resume                              # the plan of the preflight: epoch 2
+    _advance_to_epoch(train, 4)                                       # another attempt reached epoch 4 meanwhile
+    manifest_before = request.files.manifest_json.read_text()
+    messages = []
+    driver = scaling.Driver(delayed, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
+    assert driver.run() == 1, messages
+    reason = request.files.marker("train")["reason"]
+    assert "resume plan changed" in reason and "nothing was started" in reason
+    assert request.files.manifest_json.read_text() == manifest_before and not (train / "superseded").exists()
+    assert not any("started train" in m for m in messages)
+
+
+# -- the terminal validation must belong to the current attempt ------------------------------------------------
+
+
+def test_a_terminal_validation_of_an_earlier_attempt_does_not_pass_the_current_attempt(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "nockpt")          # the whole CSV incl. the terminal validation, no last ckpt
+    request = env.request(epochs=2, resume_every=1, stages="train")
+    code, _ = env.drive(request)
+    assert code == 1 and "milestone checkpoint" in request.files.marker("train")["reason"]
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "trainonly")       # the resumed attempt logs train rows and no validation
+    again = env.request(epochs=2, resume_every=1, stages="train")
+    code, messages = env.drive(again)
+    assert code == 1, messages
+    assert "no validation loss" in again.files.marker("train")["reason"]
+    assert sorted(p.name for p in (again.files.train_dir / "csv_logs").iterdir()) == ["version_0", "version_1"]
+    assert json.loads(again.files.manifest_json.read_text())["csv_first_version"] == 1
+
+
+def test_complete_from_disk_reads_the_validation_of_the_last_attempt(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()               # cut before the done marker: complete from disk
+    assert env.preflight(env.request(epochs=2, stages="train")).resume["kind"] == "complete"
+    manifest = json.loads(request.files.manifest_json.read_text())
+    scaling.write_json_atomic(request.files.manifest_json, {**manifest, "csv_first_version": 1})   # a later attempt
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"
+    (request.files.train_dir / "csv_logs" / "version_1").mkdir()
+    (request.files.train_dir / "csv_logs" / "version_1" / "metrics.csv").write_text(
+        "epoch,step,train_total_loss_step,val_total_loss\n1,7,0.1,\n")
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert check.resume is None or check.resume["kind"] != "complete"
+
+
+def test_a_driver_crash_right_after_the_trainer_start_never_accepts_the_earlier_attempts_validation(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "nockpt")          # attempt 1: version_0 holds the terminal validation
+    first = env.request(epochs=2, resume_every=1, stages="train")
+    assert env.drive(first)[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    second = env.request(epochs=2, resume_every=1, stages="train")
+    check = env.preflight(second)
+    assert check.ok and check.resume["completed_epochs"] == 1
+    second.resume_source = check.resume
+    driver = scaling.Driver(second, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+
+    def start_then_die(argv, child_env, log, label, gpus, model=None):
+        # the trainer is running (its CSV directory exists, it writes train rows only and ends with the terminal
+        # checkpoint) and the driver dies before _start returns
+        assert scaling.attempt_csv_version(second.files) == 1, "the attempt binding is not durable before the start"
+        version = second.files.train_dir / "csv_logs/version_1"
+        version.mkdir()
+        (version / "metrics.csv").write_text("epoch,step,train_total_loss_step,val_total_loss\n1,7,0.1,\n")
+        (second.files.train_dir / "epoch-002.ckpt").write_text(json.dumps({"epoch": 1, "global_step": 8,
+                                                                            "completed": 2}))
+        raise scaling.ScalingError("simulated driver failure after the trainer start")
+
+    monkeypatch.setattr(driver, "_start", start_then_die)
+    assert driver.run() == 1
+    assert scaling.attempt_csv_version(second.files) == 1
+    fresh = env.preflight(env.request(epochs=2, resume_every=1, stages="train"))
+    assert not fresh.ok and (fresh.resume is None or fresh.resume["kind"] != "complete"), fresh.text()
+    assert "no validation loss" in _failed(fresh, "resume")[0].detail
+    assert not second.files.done("train")
+
+
+# -- the recorded inventory link survives an omitted EXPECTED ----------------------------------------------------
+
+
+def test_an_omitted_expected_is_refused_for_a_run_bound_to_an_inventory(env):
+    one = env.tmp / "one.yaml"
+    one.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    (env.tmp / "one.yaml").write_text("a: 2\n")                      # the inventory changed since
+    check = env.preflight(env.request(epochs=1, stages="train"))
+    assert not check.ok and check.data_sha256 is None
+    assert "no EXPECTED was given" in _failed(check, "run directory")[0].detail
+    one.write_text("a: 1\n")
+    assert env.preflight(env.request(epochs=1, stages="train", expected=one)).ok
+    # a finished train stage needs no inventory for the later stages
+    assert env.drive(env.request(epochs=1, stages="train", expected=one))[0] == 0
+    assert not _failed(env.preflight(env.request(epochs=1, stages="snapshot,eval", train_gpu="")), "run directory")
+
+
+def test_the_driver_checks_the_inventory_binding_under_the_lock(env):
+    one = env.tmp / "one.yaml"
+    one.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=one)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    stale = env.request(epochs=1, stages="train")                    # a preflight of a command without EXPECTED
+    stale.resume_source = None                                       # (it ran before the run was bound)
+    messages = []
+    assert scaling.Driver(stale, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert any("no EXPECTED was given" in m for m in messages) and not stale.files.train_dir.exists()
+    assert "no EXPECTED" in scaling.read_json(stale.files.state_json)["reason"]
+    argv = scaling.driver_argv(env.commands, request)
+    assert argv[argv.index("--expected") + 1] == str(one.resolve()) and "--data-sha256" not in argv
+    assert scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 0
+
+
+def test_a_digest_handed_to_the_driver_is_no_proof_that_expected_was_checked(env):
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory)
+    check = env.preflight(request)
+    assert check.ok
+    scaling.create_run(request, check)
+    bypass = env.request(epochs=1, stages="train")                   # a hand-run driver: no EXPECTED
+    bypass.data_sha256 = check.data_sha256                            # a self-asserted digest changes nothing
+    messages = []
+    assert scaling.Driver(bypass, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert any("no EXPECTED was given" in m for m in messages) and not bypass.files.train_dir.exists()
+    assert scaling.read_json(bypass.files.state_json)["state"] == "failed"
+    assert not scaling.read_json(bypass.files.driver_json).get("ended_utc") is None
+    parser = scaling.build_parser()
+    with pytest.raises(SystemExit):                                   # the digest option no longer exists
+        parser.parse_args(["drive", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "1",
+                           "--data-sha256", check.data_sha256])
+
+
+def test_the_driver_verifies_the_inventory_itself_under_the_lock(env):
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory)
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    calls = env.tmp / "verify_calls.txt"
+    env.commands.verify_data = [sys.executable, "-c", f"import sys; open({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) "
+                                                     "+ chr(10)); raise SystemExit(0)"]
+    messages = []
+    driver = scaling.Driver(env.request(epochs=1, stages="train", expected=inventory), env.commands, env.host,
+                            env.locks, poll=0.05, out=messages.append)
+    assert driver.run() == 0, messages
+    assert str(inventory) in calls.read_text()                         # the driver ran verify_data on EXPECTED
+    # a failing verification and a changed file both refuse the run before anything is started
+    scaling.create_run(env.request(epochs=1, stages="train", run="other", expected=inventory),
+                       env.preflight(env.request(epochs=1, stages="train", run="other", expected=inventory)))
+    env.commands.verify_data = [sys.executable, "-c", "print('bad inventory'); raise SystemExit(3)"]
+    failing = env.request(epochs=1, stages="train", run="other", expected=inventory)
+    assert scaling.Driver(failing, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert "verify_data" in scaling.read_json(failing.files.state_json)["reason"] and not failing.files.train_dir.exists()
+    env.commands.verify_data = env.env_ok
+    inventory.write_text("a: 2\n")
+    changed = env.request(epochs=1, stages="train", run="other", expected=inventory)
+    assert scaling.Driver(changed, env.commands, env.host, env.locks, poll=0.05, out=messages.append).run() == 2
+    assert "bound to the data inventory" in scaling.read_json(changed.files.state_json)["reason"]
+
+
+def test_a_record_without_the_attempt_binding_names_the_real_cause_on_terminal_recovery(env):
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 0
+    request.files.marker_path("train").unlink()                 # cut after the terminal checkpoint
+    manifest = scaling.read_json(request.files.manifest_json)
+    del manifest["csv_first_version"]                           # a record written before the field existed
+    scaling.write_json_atomic(request.files.manifest_json, manifest)
+    check = env.preflight(env.request(epochs=2, stages="train"))
+    assert not check.ok
+    detail = _failed(check, "resume")[0].detail
+    assert "csv_first_version" in detail and "terminal checkpoint" in detail
+    assert "total target" not in detail and "completed 2 epochs already" not in detail
+
+
+# -- the data verification phase of the driver -----------------------------------------------------------------
+
+def _bound_run(env, **options):
+    """A created run bound to an inventory file; returns the request."""
+    inventory = env.tmp / "inventory.yaml"
+    inventory.write_text("a: 1\n")
+    request = env.request(epochs=1, stages="train", expected=inventory, **options)
+    scaling.create_run(request, env.preflight(request))
+    return request
+
+
+def _driver(env, request, messages=None):
+    return scaling.Driver(request, env.commands, env.host, env.locks, poll=0.02,
+                          out=(messages if messages is not None else []).append)
+
+
+def _lock_is_free(files):
+    import fcntl
+
+    with open(files.lock_path, "a+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+_OLD_STATES = [None, "done", "failed"]
+
+
+def _write_old_state(request, old_state):
+    if old_state:
+        scaling.write_json_atomic(request.files.state_json, {"state": old_state, "driver_pid": 987654321})
+
+
+@pytest.mark.parametrize("old_state", _OLD_STATES)
+def test_a_live_driver_that_verifies_the_data_records_and_reports_that_phase(env, monkeypatch, old_state):
+    request = _bound_run(env)
+    _write_old_state(request, old_state)
+    seen = {}
+
+    def blocking_checker(argv, extra_env):
+        state = scaling.read_json(request.files.state_json)
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0)
+        seen.update(state=state, text=text, verdict=verdict, locked=not _lock_is_free(request.files),
+                    ready=scaling.wait_ready(request.files, os.getpid(), timeout=0.01, poll=0.005))
+        return 0, ""
+
+    monkeypatch.setattr(scaling, "_run_check", blocking_checker)
+    assert _driver(env, request).run() == 0
+    assert seen["state"]["state"] == "verifying_data" and seen["state"]["driver_pid"] == os.getpid()
+    assert seen["locked"] and "Driver: alive" in seen["text"] and "verifying_data" in seen["text"]
+    assert seen["verdict"] == "DRIVER_ALIVE", seen["text"]
+    assert seen["ready"] == {}                                   # verification is not "ready"
+    assert scaling.read_json(request.files.state_json)["state"] == "done"
+
+
+@pytest.mark.parametrize("old_state", _OLD_STATES)
+def test_status_never_reports_a_stale_end_state_of_an_earlier_driver_while_this_driver_is_alive(env, old_state):
+    request = _bound_run(env)
+    _write_old_state(request, old_state)
+    driver = _driver(env, request)
+    driver._claim_driver()          # the lock is held and the owner recorded; no state of this driver yet
+    try:
+        text, verdict = scaling.status_text(env.layout, request.params.run, env.host, interval=0)
+        assert "Driver: alive" in text and verdict == "DRIVER_ALIVE", text
+        if old_state:
+            assert "earlier driver" in text
+    finally:
+        scaling.write_json_atomic(request.files.driver_json, {**driver.owner, "ended_utc": scaling.utc_now()})
+        driver._unlock()
+
+
+def _raise_keyboard_interrupt(argv, extra_env):
+    raise KeyboardInterrupt
+
+
+def _vanishing_inventory(request):
+    def checker(argv, extra_env):
+        Path(request.expected).unlink()      # the verifier "succeeds" and EXPECTED can no longer be read
+        return 0, ""
+    return checker
+
+
+def _sigterm_checker(argv, extra_env):
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)                            # the handler raises before this returns
+    return 0, ""
+
+
+@pytest.mark.parametrize("case,exit_code,reason", [
+    ("nonzero", 2, "verify_data of"),
+    ("oserror", 2, "exited 127"),
+    ("hash", 1, "FileNotFoundError"),
+    ("sigint", 130, "SIGINT"),
+    ("sigterm", 143, "SIGTERM")])
+def test_every_way_the_data_verification_ends_records_a_failure_ends_the_owner_and_unlocks(
+        env, monkeypatch, case, exit_code, reason):
+    request = _bound_run(env)
+    if case == "nonzero":
+        env.commands.verify_data = [sys.executable, "-c", "raise SystemExit(7)"]
+    elif case == "oserror":
+        env.commands.verify_data = ["/this-path-does-not-exist/verify-data"]
+    elif case == "hash":
+        monkeypatch.setattr(scaling, "_run_check", _vanishing_inventory(request))
+    elif case == "sigint":
+        monkeypatch.setattr(scaling, "_run_check", _raise_keyboard_interrupt)
+    else:
+        monkeypatch.setattr(scaling, "_run_check", _sigterm_checker)
+
+    def default_handler_reached(signum, frame):      # what an unprotected driver would run (kills the process)
+        raise RuntimeError("SIGTERM reached the default handler: the verification is outside the signal scope")
+
+    previous = signal.signal(signal.SIGTERM, default_handler_reached)
+    try:
+        try:
+            code = _driver(env, request).run()
+        except BaseException as exc:                 # an escaping exception means no cleanup ran
+            code = f"escaped {type(exc).__name__}: {exc}"
+    finally:
+        restored = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, previous)
+    assert code == exit_code
+    assert restored is default_handler_reached                 # the driver put the process handler back
+    state = scaling.read_json(request.files.state_json)
+    assert state["state"] == "failed" and reason in state["reason"], state
+    assert scaling.read_json(request.files.driver_json)["ended_utc"] and _lock_is_free(request.files)
+    assert not request.files.train_dir.exists()
+
+
+def test_wait_ready_ignores_the_state_of_another_driver_when_the_driver_is_gone(env):
+    request = _bound_run(env)
+    scaling.write_json_atomic(request.files.state_json, {"state": "done", "driver_pid": 987654321})
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    state = scaling.wait_ready(request.files, gone.pid, timeout=5, poll=0.01)
+    assert state["state"] == "failed" and "exited before it recorded a state" in state["reason"]
+
+
+@pytest.mark.parametrize("phase", ["starting", "verifying_data"])
+def test_launch_fails_when_the_driver_died_in_a_non_terminal_state(env, capsys, phase):
+    request = _bound_run(env)
+    check = env.preflight(request)
+
+    def spawn(argv, log):
+        process = subprocess.Popen([sys.executable, "-c", "pass"])      # a real process that has really exited
+        process.wait(timeout=10)
+        assert scaling.read_proc(process.pid) is None
+        scaling.write_json_atomic(request.files.state_json, {"state": phase, "driver_pid": process.pid})
+        return process.pid
+
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=0.2) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and repr(phase) in out and "Running:" not in out
+
+
+@pytest.mark.parametrize("final", ["done", "failed"])
+def test_wait_ready_still_returns_the_terminal_state_of_a_dead_driver(env, final):
+    request = _bound_run(env)
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=10)
+    scaling.write_json_atomic(request.files.state_json, {"state": final, "driver_pid": gone.pid})
+    assert scaling.wait_ready(request.files, gone.pid, timeout=5, poll=0.01)["state"] == final
+
+
+def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(env, capsys):
+    request = _bound_run(env)
+    check = env.preflight(request)
+
+    def spawn(argv, log):
+        scaling.write_json_atomic(request.files.state_json, {"state": "verifying_data", "driver_pid": os.getpid()})
+        return os.getpid()
+
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=0.05) == 0
+    out = capsys.readouterr().out
+    assert "verif" in out and "not reported a stage" not in out
+    assert "Running:" not in out and "no stage has started" in out and "not verified yet" in out

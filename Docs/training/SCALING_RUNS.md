@@ -55,9 +55,10 @@ another one.
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
-| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`) | no data check |
+| `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it; the driver runs `verify_data` on it again under the run lock, so `EXPECTED` is passed on to it (no digest argument counts as proof) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
+| `ALLOW_CODE_CHANGE` | `1` lets a snapshot or eval stage continue on a commit other than the one it first started on (the stage is re-pinned and the change is recorded in `stages/<stage>.pin.json`) | refused |
 | `CKPT` | full Lightning checkpoint to continue training from (a new run; `EPOCHS` is the total target) | from scratch |
 | `FORCE` | `1` accepts the soft checks of `CKPT` (`seed`, `schedule_length`, `config`), never a hard one | refused |
 | `RESUME` | `auto`: an interrupted train stage of the same run continues from its newest epoch-boundary checkpoint; `no`: refuse it | `auto` |
@@ -76,6 +77,7 @@ another one.
 - `tools/env_check.py` passes (the environment matches `environment/lock.txt`);
 - with `EXPECTED=<yaml>`, `data_loading.verify_data` passes for the config, seed and epochs;
 - the Git tree is clean (or `ALLOW_DIRTY=1`);
+- a snapshot or eval stage that started earlier runs on the same commit (below);
 - the run directory is new, or it is the same run with the same parameter set and config (a resume; parameters left
   out are taken from its record, an explicit one that differs is refused), and no other process writes its training
   directory;
@@ -86,13 +88,39 @@ another one.
 - `MIND_RESULTS_ROOT` is set (the Makefile sets it) when the eval stage is requested;
 - free disk space covers the checkpoints plus a 20 GiB margin.
 
+**Commit pin.** The snapshot and eval stages import code in new processes (every snapshot, every evaluation job). The
+first start of such a stage writes the checkout commit to `stages/<stage>.pin.json`. A later start of the stage, and every
+child process or snapshot inside it, compares the checkout commit with the pin and refuses on a difference, so a merge or
+checkout in the source directory cannot mix commits inside one stage. The training stage is not pinned, and an
+evaluation may run on a newer commit than the training: the pin is per stage. Only the commit is compared, not uncommitted
+edits. `ALLOW_CODE_CHANGE=1` re-pins deliberately and records the change. For evaluations that run for days, start them
+from a separate clean worktree of one commit.
+
 **Driver.** `make scale-run` then starts a driver process in its own session (closing the terminal does not stop
 it) and returns when the driver reports its first stage. The driver log is
 `logs/<MonthYear>/scale_<run>_<datetime>.log`. The stages run in order; a failed stage never starts the next one.
 
+**Data verification phase.** A driver of a run bound to a data inventory first takes the run lock, writes the state
+`verifying_data` (bound to its pid), and runs `data_loading.verify_data` on `EXPECTED` before it writes `starting` and
+any stage. This can take minutes on large corpora; the verification has no time limit. While it runs, `scale-status`
+shows the state `verifying_data`, the live driver and the verdict `DRIVER_ALIVE`; a state file written by an earlier
+driver of the same run is never taken for the live driver's state. The verification sits inside the same cleanup scope
+as the stages: a failing or missing `verify_data`, an unreadable `EXPECTED`, `SIGTERM` (`make scale-stop`) and `SIGINT`
+all end as `state.json` `failed` with the reason, an ended-driver record and a released run lock, and nothing is
+started. This holds for those events when they arrive once and after the driver has installed its handlers; four
+limits are not repaired: the re-read of `run.json` after the run is claimed happens before the handler and the cleanup
+scope, so a `KeyboardInterrupt` there leaves no ended-driver record (and the lock until the process exits); a second
+`SIGTERM` during the lock release or while the training child is being terminated can cut the cleanup short; and a
+`SIGINT` that the parent process set to ignore (`SIG_IGN`) is inherited and not changed by the driver. `make scale-run`
+waits up to `--ready-timeout` (300 s) for the first state beyond `verifying_data` and `starting`; if the driver is
+still verifying then, the command exits 0 and says that the data is not verified yet and no stage has started (it does
+not report a verified inventory or a started training), and the driver keeps running. If the driver process has
+already exited while the state is still non-terminal (`starting`, `verifying_data`, ...), the command fails with exit 1
+and names that state; only a terminal `done` or `failed` written by that driver is reported as its outcome.
+
 | Stage | What it does | Failed when |
 |---|---|---|
-| `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another `global_step` than completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, or no validation loss, in the CSV log |
+| `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another epoch or `global_step` than the completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, no validation loss, a CSV log that ends before the planned steps, or a last validation row older than the last planned step, in the CSV log |
 | `snapshot` | `downstream.common.registry.snapshot_model` for every milestone: `models/<run>_epoch<k>/` | a checkpoint missing or with an unplanned step count; a snapshot of that name with another sha256 (changed content is refused; the same sha256 is accepted unchanged) |
 | `eval` | waits until every evaluation GPU is idle and unreserved, reserves them, then runs the job matrix below: the final snapshot, its random-init control and their comparison, plus `downstream.run_all --model <run>_epoch<k>` (probe heads) for the milestones `EVAL_SNAPSHOTS` selects; its marker records the evaluated snapshots and the random-init matrix | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
 
@@ -151,11 +179,15 @@ random-init control uses the existing `RANDOM_INIT` mechanism and has no separat
 
 ```text
 <outputs root>/scaling/runs/<run>/     (pilot runs: <outputs root>/scaling/pilot/<run>/)
-    run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit
-    state.json            driver state: starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
+    run.json              parameter set, config path / sha256 / resolved sha256 / parameter counts, git commit,
+                          sha256 of the EXPECTED data inventory (a later launch with another inventory, or a train stage without one, is refused)
+    driver.lock           held (flock) by the one live driver of the run; a second driver exits at once
+    state.json            driver state: verifying_data, starting, training, snapshot, waiting_for_gpus, eval, done, failed (+ reason)
     driver.json           driver identity (pid, pgid, session, start time, boot id, PID namespace, host, uid, argv)
-    manifest.json         run manifest: run id, command, config sha256, git commit, seed, lr, epochs, milestones,
-                          expected steps, first step of this attempt, GPU index and UUID, worker identity, output
+    manifest.json         run manifest: run id, command, config sha256, git commit of this attempt (run_git_commit:
+                          of the creation), seed, lr, epochs, milestones,
+                          expected steps, first step of this attempt, csv_first_version (first CSV log directory of
+                          this attempt), GPU index and UUID, worker identity, output
                           directory, log path, start time, source_checkpoint (CKPT) and resumes (one entry per resume:
                           kind, path, sha256, completed epochs, step, random state, forced checks, superseded files,
                           previous log and worker)
@@ -188,8 +220,9 @@ process group are listed with their state (`D` is alive, waiting for I/O); `nvid
 holds a GPU (a member on a GPU other than the reserved one is flagged; data loading and CPU probes hold none); the log (and the CSV metrics, or the `run_all` job logs) must grow between two observations
 `INTERVAL` seconds apart. It also prints the epoch, step and last validation loss from the CSV log and the remaining
 time at the observed rate (and from `core.scale_eta` with `BENCH`). The verdict is one of `RUNNING`,
-`ALIVE_NO_PROGRESS` (alive, no log growth in the interval), `NOT_RUNNING`, `FINISHED`, `FAILED` or
-`UNVERIFIED` (the record comes from another host, boot or PID namespace, so liveness cannot be checked from here). <!-- main-ready: allow status verdict name -->
+`ALIVE_NO_PROGRESS` (alive, no log growth in the interval), `DRIVER_ALIVE` (the driver is alive and has no child
+process: it verifies the data, takes a snapshot or waits for GPUs; the state line says which), `NOT_RUNNING`, `FINISHED`,
+`FAILED` or `UNVERIFIED` (the record comes from another host, boot or PID namespace, so liveness cannot be checked from here). <!-- main-ready: allow status verdict name -->
 A reused pid is reported as another process, never as the run.
 
 `scale-stop` is for the user to run. It re-verifies the identity of the active process group and of the driver,
@@ -221,6 +254,11 @@ make scale-run SIZE=30m SEED=42 LR=0.00025 EPOCHS=150 TRAIN_GPU=3 EVAL_GPUS=5 RU
 `PLAN=1` prints the source checkpoint, its sha256, completed epochs and step, the epochs left, the trainer command
 with `--ckpt-path` and, with `BENCH=`, the `core.scale_eta` estimate of the epochs left.
 
+**Cut after the last checkpoint.** When a run stopped after `epoch-<EPOCHS>.ckpt` was written and before the train
+stage was marked done, a repeat of the command checks that checkpoint and the CSV log (milestone epoch and step, final
+validation of the run) and completes the stage without starting a trainer; if a check fails it falls back to the resume
+rules below. Older milestones before a resume point are read, not only looked up: a wrong epoch or step blocks the resume.
+
 **Resume points.** The train stage writes `resume-epoch-NNN.ckpt` after every `RESUME_EVERY` completed epochs (not
 after the final epoch), to a temporary name and renamed, then `resume-epoch-NNN.ready.json` with its size and
 sha256; it keeps the newest `RESUME_KEEP`. Milestone checkpoints `epoch-NNN.ckpt` are written at the same point of
@@ -237,11 +275,15 @@ parameter set, with nothing forced, its sha256 must equal its ready marker, and 
 If the newest one fails, the resume is refused and an older checkpoint is not used in its place. Without any
 epoch-boundary checkpoint the preflight says so; `RUN=<new id>` then starts from scratch (an existing run directory
 is never overwritten). A train stage that failed on non-finite values is not resumed (it would replay the same
-steps). The driver re-checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
+steps). The driver takes the run lock and resolves the resume plan again (a newer checkpoint written since the
+preflight changes the plan, and a start from the old plan is refused: the driver writes the failed stage marker `stages/train.json` and `state.json` with the reason (and `driver.json` and `driver.lock` from taking the run lock), but no checkpoint is moved, `manifest.json` stays unchanged, no GPU is reserved and no trainer starts), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
 `last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted
-attempt to `train/superseded/attempt-<n>/`, starts the trainer with `--ckpt-path`, and appends the resume to the
-manifest. The CSV log of the new attempt is a new `version_<n>`; rows that the interrupted attempt logged after the
-resume point stay in its version. `RESUME=no` refuses the interrupted run instead.
+attempt to `train/superseded/attempt-<n>/`, appends the resume to the manifest and starts the trainer with
+`--ckpt-path`. The CSV log of the new attempt is a new `version_<n>`; the manifest, with `csv_first_version`, is
+written before the trainer starts (a driver that dies right after the start has still bound the attempt, and the
+manifest names the worker only once the start returned); rows that the interrupted attempt logged after the resume point stay in its version. The last step and the
+terminal validation are read from the versions of the current attempt only: a validation of an earlier attempt does
+not pass this one. `RESUME=no` refuses the interrupted run instead.
 
 **Continuing from a given checkpoint (`CKPT`).** `CKPT` starts a new run that continues from any full-state
 checkpoint whose architecture equals the selected size config; `EPOCHS` is the total target, so a checkpoint after
@@ -257,8 +299,8 @@ is part of the parameter set; `run.json` records its sha256.
 | schedule family | hard | `lr_schedule_interval` differs, or the scheduler position differs from `global_step` |
 | peak LR | hard | the scheduler's saved peak LR differs from `LR` (the restored scheduler would keep its own) |
 | epoch boundary | hard | written inside an epoch, or `global_step` is not completed epochs x `epoch_num_batches` |
-| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order and random draws of the new seed |
-| `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`, and the next LR jumps (the preflight prints both values) |
+| `seed` | soft | the checkpoint's seed differs: later epochs follow the data order of the new seed; the restored random state, when the checkpoint holds one, continues the checkpoint's own stream for masking, dropout and random edges |
+| `schedule_length` | soft | its run planned another number of epochs: the schedule is rebuilt for `EPOCHS`; the first update after the resume still uses the LR stored in the checkpoint and the new schedule applies from the second update (the preflight prints both values) |
 | `config` | soft | other non-architecture config fields differ (data, masking, losses); the fields are listed |
 
 `FORCE=1` accepts the soft checks only and records them in `run.json` and the manifest. A checkpoint without the
@@ -300,10 +342,15 @@ make scale-pilot-pick SIZE=30m SEED=42
 `scale-pilot` runs the same preflight for every learning rate (all GPUs checked together; leaving no GPU free only prints a warning),
 then starts one driver per run with `STAGES=train`; each run has its own directory under `scaling/pilot/` and its
 own manifest (`pilot30m_s42_lr<lr>`). `scale-pilot-pick` starts nothing: it requires a finished train stage for
-every pilot run of the size and seed, ranks them with `core.scale_pilot_summary` (unflagged runs first, then the
+every pilot run of the size and seed, requires one grid (same parameters, resolved config, batches per epoch and data
+inventory besides the learning rate), ranks them with `core.scale_pilot_summary` (unflagged runs first, then the
 final validation loss, then the lower learning rate, so ties go to the lower learning rate) and prints
 `CHOSEN_LR <lr>`. It exits 1 when a run is unfinished or every run is flagged, and 3 when the chosen learning rate is
 the smallest or largest of a grid of three or more (extend the grid).
+A pilot run whose `manifest.json` lacks `csv_first_version` (a record written before the validation was tied to its
+attempt) is refused by `scale-pilot-pick`, and a train stage cut after its terminal checkpoint is refused with the
+same cause; such old pilot records cannot be used and are not migrated (guessing the attempt binding could accept a
+validation of an earlier attempt), so run the pilot again under a new `RUN`.
 
 ## GPU rules
 

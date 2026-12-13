@@ -47,6 +47,10 @@ Verification (``--verify-only`` and the end of every build) checks the plan agai
 hash, that plan and rejected ids cover every raw row exactly once, plan positions, the books of
 every chunk, the payload digest of every chunk and the build identity recorded in every chunk.
 
+The source LMDB files must stay unchanged during a build. The scan records a digest of every row; the
+conversion recomputes it from the bytes it reads and aborts when a row differs. A rebuild after a change
+starts from a new scan and so records the new content digest.
+
 Example (detached, survives logout):
     setsid nohup python -u -m data_loading.build_unimol --input <train.lmdb> [<valid.lmdb>] \\
         --dest-prefix <MIND_DATA_ROOT>/small_molecules/unimol/unimol_full --workers 32 > build.log 2>&1 &
@@ -180,15 +184,22 @@ def plan_row_ranges(shards: Sequence[Path], range_rows: int, max_records: Option
     return ranges, entries
 
 
+def row_hash(key: bytes, raw: bytes) -> int:
+    """64-bit digest of one LMDB row; the conversion recomputes it from the bytes it actually reads."""
+    digest = hashlib.blake2b(len(key).to_bytes(4, "big") + key + raw, digest_size=8)
+    return int.from_bytes(digest.digest(), "big")
+
+
 def scan_range(task: tuple) -> dict:
     """Decode and classify every row of one range; returns column arrays in row order."""
     (path, shard, first_row, start_key, rows, salt, fractions, molecule_key, min_heavy_atoms) = task
-    keys, heavies, reasons, molecules, splits = [], [], [], [], []
+    keys, heavies, reasons, molecules, splits, row_hashes = [], [], [], [], [], []
     digest = hashlib.blake2b(digest_size=16)
     split_of_key: dict[bytes, tuple[int, int]] = {}
     for local, (key, raw) in enumerate(iter_rows(Path(path), start_key, rows)):
         row = first_row + local
         digest.update(len(key).to_bytes(4, "big") + key + len(raw).to_bytes(8, "big") + raw)
+        row_hashes.append(row_hash(key, raw))
         try:
             record = decode_record(raw)
         except ValueError as exc:
@@ -210,7 +221,7 @@ def scan_range(task: tuple) -> dict:
     return {
         "key": keys, "heavy": np.array(heavies, dtype=np.int16), "reason": np.array(reasons, dtype=np.uint8),
         "molecule": np.array(molecules, dtype=np.uint64), "split": np.array(splits, dtype=np.uint8),
-        "shard": shard, "digest": digest.hexdigest(),
+        "row_hash": np.array(row_hashes, dtype=np.uint64), "shard": shard, "digest": digest.hexdigest(),
     }
 
 
@@ -224,6 +235,7 @@ class ScanResult:
     reason: np.ndarray
     molecule: np.ndarray
     split: np.ndarray
+    row_hash: np.ndarray    # uint64, digest of the scanned (key, value) bytes; conversion verifies it per row
     shard_entries: list[int]
     shard_digests: list[str]
 
@@ -263,7 +275,7 @@ def scan_shards(
         "key": np.array([key for part in parts for key in part["key"]], dtype=f"S{key_width}"),
         "shard": np.concatenate([np.full(part["heavy"].size, part["shard"], dtype=np.int16) for part in parts]),
     }
-    for name in ("heavy", "reason", "molecule", "split"):
+    for name in ("heavy", "reason", "molecule", "split", "row_hash"):
         columns[name] = np.concatenate([part[name] for part in parts])
     shard_digests = []
     for index in range(len(entries)):
@@ -387,8 +399,12 @@ def build_chunk(task: tuple) -> dict:
     samples, built_records, failures = [], [], []
     # Plan order is shuffled; read in (shard, key) order, convert in plan order.
     raw = {}
-    for position, row, shard, key in sorted(rows, key=lambda item: (item[2], item[3])):
-        raw[position] = (row, _read_raw(shard_paths, handles, shard, key))
+    for position, row, shard, key, expected in sorted(rows, key=lambda item: (item[2], item[3])):
+        value = _read_raw(shard_paths, handles, shard, key)
+        if row_hash(key, value) != expected:
+            raise RuntimeError(f"{shard_paths[shard]}: row {row} (key {key!r}) changed between the scan and the "
+                               "conversion; the source must stay immutable during a build")
+        raw[position] = (row, value)
     for position in sorted(raw):
         row, value = raw[position]
         sample, reason = converter.convert(row, value)
@@ -424,7 +440,7 @@ def chunk_tasks(plan: pd.DataFrame, scan: ScanResult, dest_prefix: Path, *,
             continue
         group = group.sort_values("position")
         rows = [
-            (int(position), int(row), int(scan.shard[row]), bytes(scan.key[row]))
+            (int(position), int(row), int(scan.shard[row]), bytes(scan.key[row]), int(scan.row_hash[row]))
             for position, row in zip(group["position"], group["record"])
         ]
         tasks.append((str(chunk_dir), split, int(chunk), rows, max_failure_fraction, source))
