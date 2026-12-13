@@ -21,8 +21,23 @@ from data_loading.data_types import UniversalAtom, UniversalBlock, UniversalMole
 class UniMolAdapter(BaseAdapter):
     """Adapter for UniMol ligand LMDB records.
 
-    Builds one flat block per molecule with hydrogens kept. The pretraining chunks hold PS_300 fragment
-    blocks and heavy atoms only, so this adapter does not reproduce them; use ``data_loading.build_unimol``.
+    Builds one flat block per molecule with hydrogens kept. It does not produce the pretraining chunk layout
+    (fragment blocks, heavy atoms only); use ``data_loading.build_unimol`` for that. Chunks written by
+    ``build_unimol`` hold PS_300 fragment blocks. The older ``universal_unimol`` chunks were made by a
+    different converter whose code is not in the repository. What was compared against the builder output
+    (``Docs/data/UNIMOL_BUILD.md``):
+
+    - Molecules and counts: every row of chunks 0, 1, 100 and 199 against the same ``train.lmdb`` row (every
+      stored sample is found at its row; the rows missing from a chunk are the rows that fail tokenization in
+      the builder, plus an unexplained unbuilt tail in chunk 0).
+    - Geometry: for 300 molecules of chunk 1 only, the stored atom coordinates equal the heavy-atom
+      coordinates of the first conformer (300 of 300). For the molecules that differ in a field in chunks 0
+      and 199, an atom-order-independent check found elements, coordinates, ``pos_code``, ``entity_idx`` and
+      the radius graph equal; that check covers chunks 0 and 199 only.
+    - Fragment blocks: ``block_symbols`` and ``block_idx`` differ (and with them the atom order and the edge
+      indices); the cause is not established.
+
+    The other 196 chunks were not compared, so their equivalence is not established.
     """
 
     def __init__(self):
