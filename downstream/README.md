@@ -514,6 +514,12 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   statuses), `summary.md` (primary metric per task, counts of required / computed / missing cells),
   `missing_cells.md|csv` (each missing cell with its category and the command that fills it). Literature comes from
   `<root>/literature/literature.csv` (local) and is shown in its own column, unit and protocol.
+  Stale-file cleanup: when this checkout's catalog lacks a task of the ledger, `tasks/<task>.md|csv` and
+  `timeline/<task>.md|csv` of earlier runs are removed only if they are proven generated output (the markdown title
+  line or CSV header the generator writes first; an empty CSV); a file with that name that does not start so is kept
+  with a warning, a symlink at that name is unlinked without touching its target, and a symlinked `reports/`,
+  `tasks/` or `timeline/` directory is refused. `reports/tasks` and `reports/timeline` are therefore a reserved
+  namespace of this tool.
 - `ledger_compare`: cell-by-cell A vs B with probe-seed std, a paired bootstrap interval over `predictions.npz` (chains
   aligned by id; each seed's predictions must reproduce the ledger value) and the unmeasured pretraining-seed noise
   stated in a warning box, plus the expected number of chance "differences". Every row of a compared cell must be in

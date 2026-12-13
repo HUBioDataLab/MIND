@@ -20,7 +20,10 @@ import argparse
 import csv
 import io
 import json
+import os
 import re
+import stat
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -49,8 +52,12 @@ _FAMILY_ORDER = {"frozen_probe": 0, "finetune": 1, "evaluation": 2}
 # State
 # ---------------------------------------------------------------------------------------------------------
 
-def load_literature(root: Path, catalog: dict) -> Optional[list]:
-    """Rows of ``<root>/literature/literature.csv`` (None when the file does not exist yet)."""
+def load_literature(root: Path, catalog: dict, unknown_tasks: Optional[dict] = None) -> Optional[list]:
+    """Rows of ``<root>/literature/literature.csv`` (None when the file does not exist yet).
+
+    The file is shared by every checkout, so it can hold rows of a task this checkout's catalog does not know. Those
+    rows are left out and counted per task in ``unknown_tasks`` (when given); every other defect of a row is an error.
+    """
     path = Path(root) / "literature" / "literature.csv"
     if not path.exists():
         return None
@@ -59,13 +66,17 @@ def load_literature(root: Path, catalog: dict) -> Optional[list]:
         if tuple(reader.fieldnames or ()) != LITERATURE_COLUMNS:
             raise ValueError(f"{path}: columns must be {','.join(LITERATURE_COLUMNS)}, got {reader.fieldnames}")
         rows = list(reader)
+    shown = []
     for number, row in enumerate(rows, start=2):
         where = f"{path} line {number}"
         for field in LITERATURE_REQUIRED:
             if not (row.get(field) or "").strip():
                 raise ValueError(f"{where}: field {field!r} is empty (unit, protocol and pdf/page/table are required)")
         if row["task"] not in catalog["tasks"]:
-            raise ValueError(f"{where}: task {row['task']!r} is not in the ledger catalog")
+            if unknown_tasks is None:
+                raise ValueError(f"{where}: task {row['task']!r} is not in the ledger catalog")
+            unknown_tasks[row["task"]] = unknown_tasks.get(row["task"], 0) + 1
+            continue
         if row["metric"] not in catalog["metrics"]:
             raise ValueError(f"{where}: metric {row['metric']!r} is not in the ledger catalog")
         try:
@@ -73,7 +84,8 @@ def load_literature(root: Path, catalog: dict) -> Optional[list]:
             row["std_float"] = float(row["std"]) if row["std"].strip() else None
         except ValueError as exc:
             raise ValueError(f"{where}: value/std must be numbers ({exc})") from exc
-    return rows
+        shown.append(row)
+    return shown
 
 
 REPLICATE_SPLIT_TAG = "per-seed splits"
@@ -102,13 +114,40 @@ def _group_split_replicates(rows: list, catalog: dict) -> None:
         row["data_fingerprint"] = ledger.sha256_json([REPLICATE_SPLIT_TAG, row["task"], row["data_revision"]])
 
 
+def _unknown_task_note(unknown: dict) -> Optional[str]:
+    """One line naming the tasks left out of a report because the catalog lacks them (None when there are none)."""
+    parts = []
+    for source, label in (("rows", "ledger rows"), ("literature", "literature rows")):
+        if unknown[source]:
+            parts.append(label + ": " + ", ".join(f"{task} ({count})" for task, count in sorted(unknown[source].items())))
+    if not parts:
+        return None
+    return ("Not shown: unknown task (not in this checkout's catalog; use a checkout whose catalog has it to see them) - "
+            + "; ".join(parts))
+
+
 def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -> dict:
-    """Verified ledger with annotations applied, plus the header every report prints."""
+    """Verified ledger with annotations applied, plus the header every report prints.
+
+    The ledger and the literature file are shared by every checkout, so they can hold rows of a task this checkout's
+    catalog does not know (a task added on another branch). Those rows are left out of ``rows`` and ``literature``,
+    counted in ``unknown_tasks``, named in a warning on stderr and in the header of every report; any other defect
+    still raises.
+    """
     root = ledger.results_root(root)
     summary = ledger.verify(root)
     catalog = catalog or ledger.load_catalog()
     records = {name: ledger.read_records(root, name) for name in ledger.LEDGER_FILES}
-    rows = ledger.apply_annotations(records["measurements"], records["annotations"])
+    all_rows = ledger.apply_annotations(records["measurements"], records["annotations"])
+    rows = [row for row in all_rows if row["task"] in catalog["tasks"]]
+    unknown = {"rows": {}, "literature": {}}
+    for row in all_rows:
+        if row["task"] not in catalog["tasks"]:
+            unknown["rows"][row["task"]] = unknown["rows"].get(row["task"], 0) + 1
+    literature = load_literature(root, catalog, unknown["literature"])
+    note = _unknown_task_note(unknown)
+    if note:
+        print(f"WARNING: {note}", file=sys.stderr)
     baselines = catalog.get("fingerprint_baselines") or {}
     for row in rows:  # a fingerprint probe is tabulated beside the encoder probes of its task (see the catalog)
         if row.get("model_kind") == "fingerprint_baseline":
@@ -129,23 +168,25 @@ def load_state(root: Optional[Path] = None, *, catalog: Optional[dict] = None) -
         row["data_fingerprint"] = ledger.sha256_json(
             sorted(fingerprints[row["source_metrics_path"], row["source_metrics_sha256"]], key=str))
     _group_split_replicates(rows, catalog)
-    header = {"generated_utc": ledger.now_utc(), "n_rows": len(rows), "measurements_sha256": summary["measurements_sha256"],
+    header = {"generated_utc": ledger.now_utc(), "n_rows": len(all_rows), "measurements_sha256": summary["measurements_sha256"],
               "catalog_sha256": catalog["sha256"], "code_git": ledger._code_git(),
               "n_annotations": len(records["annotations"])}
     embedding_sets = {(entry["task"], entry["model_key"]) for ingest in records["ingests"]
                       for entry in ingest.get("embedding_sets", [])}
     return {"root": root, "rows": rows, "models": records["models"], "annotations": records["annotations"],
-            "catalog": catalog, "header": header, "literature": load_literature(root, catalog),
+            "catalog": catalog, "header": header, "literature": literature, "unknown_tasks": unknown,
             "embedding_sets": embedding_sets}
 
 
 def header_lines(state: dict, title: str) -> list:
     h = state["header"]
-    return [f"# {title}", "",
-            f"Generated: {h['generated_utc']} | ledger: measurements.jsonl {h['n_rows']} rows, sha256 "
-            f"{h['measurements_sha256']} | catalog sha256 {h['catalog_sha256']} | code {h['code_git']} | "
-            f"applied annotations: {h['n_annotations']} | std: ddof={STD_DDOF} (sample std) across seeds; ds-report "
-            "uses ddof=0", ""]
+    lines = [f"# {title}", "",
+             f"Generated: {h['generated_utc']} | ledger: measurements.jsonl {h['n_rows']} rows, sha256 "
+             f"{h['measurements_sha256']} | catalog sha256 {h['catalog_sha256']} | code {h['code_git']} | "
+             f"applied annotations: {h['n_annotations']} | std: ddof={STD_DDOF} (sample std) across seeds; ds-report "
+             "uses ddof=0", ""]
+    note = _unknown_task_note(state["unknown_tasks"])
+    return lines + ([f"> {note}", ""] if note else [])
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -700,6 +741,92 @@ def _write(path: Path, text: str, written: list) -> None:
     written.append(path)
 
 
+# What the generator writes first in each stale-removable file, per report kind: the markdown title line and the first
+# CSV header cells. Only a regular file that starts this way (or an empty CSV, written for a task without rows) is
+# proven to be this tool's output and may be removed.
+_GENERATED_MARKERS = {"tasks": ("# Task table: {task}", "task,section,"),
+                      "timeline": ("# Timeline: {task}", "model_key,model_created_utc,")}
+
+
+def _open_directory_below(parent_fd: int, name: str) -> Optional[int]:
+    """Open ``name`` below ``parent_fd`` without following a symlink; None when absent or not a real directory."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:  # a symlink (ELOOP) or a non-directory (ENOTDIR)
+        print(f"WARNING: {name!r} below the results root is not a plain directory (symlink or file); the stale task "
+              "reports in it are not touched.", file=sys.stderr)
+        return None
+
+
+def _is_generated_report(directory_fd: int, name: str, kind: str, task: str) -> bool:
+    markdown_title, csv_header = _GENERATED_MARKERS[kind]
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        head = os.read(fd, 4096).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+    first_line = head.split("\n", 1)[0]
+    if name.endswith(".md"):
+        return first_line == markdown_title.format(task=task)
+    return head == "" or first_line.startswith(csv_header)
+
+
+def _remove_stale_task_reports(root: Path, kind: str, unknown_tasks) -> None:
+    """Delete the task reports (``<task>.md|.csv``) an earlier run wrote for tasks this checkout's catalog lacks.
+
+    The reports root is shared by every checkout. A checkout that knows a task writes its task and timeline files;
+    a checkout that does not know it leaves the rows out, so files written by a checkout that knows the task would
+    stay in place with their numbers and without the "Not shown" note.
+
+    Ownership contract: ``<root>/reports/<kind>/`` (kind ``tasks`` or ``timeline``) is a namespace this tool
+    generates, but a file is removed only when it is proven to be its output: a regular file that starts with the
+    generated title line (markdown) or header cells (CSV), or an empty CSV. A symlink at such a name is not a
+    generated file; only the link is removed, never its target. Any other file, even with a matching name, stays.
+    Nothing is deleted outside the namespace: the task name must be a plain file name, ``reports`` and ``<kind>``
+    must be real directories (a symlink there is refused with a warning), and every access is relative to the opened
+    directory (no path is resolved again between the check and the unlink).
+    """
+    names = [(task, extension) for task in sorted(unknown_tasks)
+             if task and task == Path(task).name and not task.startswith(".") for extension in ("md", "csv")]
+    if not names:
+        return
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return
+    opened = [root_fd]
+    try:
+        reports_fd = _open_directory_below(root_fd, "reports")
+        if reports_fd is None:
+            return
+        opened.append(reports_fd)
+        directory_fd = _open_directory_below(reports_fd, kind)
+        if directory_fd is None:
+            return
+        opened.append(directory_fd)
+        for task, extension in names:
+            name = f"{task}.{extension}"
+            try:
+                mode = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode) or _is_generated_report(directory_fd, name, kind, task):
+                os.unlink(name, dir_fd=directory_fd)
+            else:
+                print(f"WARNING: reports/{kind}/{name} has the name of a stale task report but was not generated by "
+                      "this tool; it is kept.", file=sys.stderr)
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
 def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None, which=("tasks", "timeline", "summary",
                                                                                        "missing"),
                   state: Optional[dict] = None) -> list:
@@ -709,11 +836,13 @@ def write_reports(root: Optional[Path] = None, *, models: Optional[list] = None,
     written: list = []
     tasks = sorted({row["task"] for row in state["rows"]})
     if "tasks" in which:
+        _remove_stale_task_reports(root, "tasks", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = task_report(state, task)
             _write(reports / "tasks" / f"{task}.md", markdown, written)
             _write(reports / "tasks" / f"{task}.csv", _csv_text(rows), written)
     if "timeline" in which:
+        _remove_stale_task_reports(root, "timeline", state["unknown_tasks"]["rows"])
         for task in tasks:
             markdown, rows = timeline_report(state, task)
             _write(reports / "timeline" / f"{task}.md", markdown, written)

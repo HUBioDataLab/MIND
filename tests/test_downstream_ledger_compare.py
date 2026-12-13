@@ -462,3 +462,56 @@ def test_the_legacy_label_is_mapped_only_for_its_task_and_metrics():
     assert ledger_compare.effective_unit({**row, "task": "mn_qm9", "metric": "pearson_r"}) == "native"
     with pytest.raises(ValueError, match="units differ"):
         ledger_compare.check_units("cell", [{**row, "task": "mn_qm9"}], "native")
+
+
+def test_comparison_skips_ledger_rows_of_a_task_outside_the_catalog(tmp_path, capsys):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "A", SHA_A)
+    card(outputs, "B", SHA_B)
+    for seed in (0, 1, 2):
+        predictions = ec_predictions(np.random.default_rng(seed))
+        _ec_run(outputs, "A", seed, predictions, SHA_A)
+        _ec_run(outputs, "B", seed, predictions, SHA_B)
+    for model, sha in (("A", SHA_A), ("B", SHA_B)):
+        write_probe(outputs, {**ec_metrics(model, 0, 0.5), "task": "futuretask"}, sha=sha)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
+    written = ledger_compare.write_compare(root, "A", "B", n_boot=20)  # this checkout's catalog lacks the task
+    text = written[0].read_text()
+    assert "Not shown: unknown task" in text and "futuretask" in text
+    assert "| ec |" in text and "| futuretask |" not in text
+    assert "WARNING" in capsys.readouterr().err
+
+
+def _ledger_with_foreign_task(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "A", SHA_A)
+    card(outputs, "B", SHA_B)
+    for seed in (0, 1, 2):
+        predictions = ec_predictions(np.random.default_rng(seed))
+        _ec_run(outputs, "A", seed, predictions, SHA_A)
+        _ec_run(outputs, "B", seed, predictions, SHA_B)
+    for model, sha in (("A", SHA_A), ("B", SHA_B)):
+        write_probe(outputs, {**ec_metrics(model, 0, 0.5), "task": "futuretask"}, sha=sha)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
+    return root
+
+
+def test_an_explicit_task_list_naming_a_task_outside_the_catalog_is_rejected_whatever_the_other_tasks(tmp_path):
+    root = _ledger_with_foreign_task(tmp_path)
+    state = ledger_report.load_state(root)
+    for tasks in (["ec", "futuretask"], ["futuretask"]):
+        with pytest.raises(ValueError, match="futuretask"):
+            ledger_compare.compare(state, "A", "B", tasks=tasks, n_boot=10)
+        with pytest.raises(ValueError, match="futuretask"):
+            ledger_compare.write_compare(root, "A", "B", tasks=tasks, n_boot=10)
+    assert not (root / "reports" / "compare").exists()
+    assert ledger_compare.main(["--results-root", str(root), "--a", "A", "--b", "B", "--tasks", "ec", "ec",
+                                "--bootstrap", "10"]) == 0
+    with pytest.raises(ValueError, match="futuretask"):
+        ledger_compare.main(["--results-root", str(root), "--a", "A", "--b", "B", "--tasks", "ec", "futuretask"])
+    # the all-task mode keeps tolerating the foreign rows
+    assert "| ec |" in ledger_compare.write_compare(root, "A", "B", n_boot=10)[0].read_text()

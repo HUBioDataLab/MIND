@@ -420,3 +420,166 @@ def test_summary_models_gain_the_scaling_models_once_and_only_with_a_comparisons
     assert ledger_report.add_summary_models(root, ["m", "m.random_init"]) == []
     import yaml
     assert yaml.safe_load((root / "comparisons.yaml").read_text())["summary_models"] == ["a", "m", "m.random_init"]
+
+
+# -- rows of a task another checkout added are left out of the reports, loudly -----------------------------
+
+def _ingest_with_foreign_task(tmp_path, task="futuretask"):
+    """Ledger of one ``ec`` probe seed plus the same run under ``task``, ingested with a catalog that knows both."""
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    write_probe(outputs, ec_metrics("model_a", 0, 0.5))
+    write_probe(outputs, {**ec_metrics("model_a", 0, 0.5), "task": task})
+    catalog = ledger.load_catalog()
+    catalog["tasks"][task] = catalog["tasks"]["ec"]
+    ledger.ingest(root, outputs_root=outputs, command="test", catalog=catalog)
+    foreign = sum(row["task"] == task for row in ledger.read_records(root, "measurements"))
+    assert foreign > 0
+    return root, foreign
+
+
+def test_ledger_rows_of_a_task_outside_the_catalog_are_skipped_with_a_warning(tmp_path, capsys):
+    root, foreign = _ingest_with_foreign_task(tmp_path)
+    state = ledger_report.load_state(root)  # this checkout's catalog does not know the task
+    assert {row["task"] for row in state["rows"]} == {"ec"}
+    assert state["unknown_tasks"] == {"rows": {"futuretask": foreign}, "literature": {}}
+    assert state["header"]["n_rows"] == len(ledger.read_records(root, "measurements"))  # the ledger file, not the view
+    warning = capsys.readouterr().err
+    assert "WARNING" in warning and f"futuretask ({foreign})" in warning
+    written = ledger_report.write_reports(root)
+    names = {path.name for path in written}
+    assert "ec.md" in names and "futuretask.md" not in names
+    note = "Not shown: unknown task"
+    assert all(note in path.read_text() for path in written if path.suffix == ".md")
+    assert f"futuretask ({foreign})" in (root / "reports" / "summary.md").read_text()
+
+
+def test_the_report_command_exits_zero_when_the_ledger_holds_a_task_outside_the_catalog(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    assert ledger_report.main(["report", "--results-root", str(root)]) == 0
+    assert (root / "reports" / "tasks" / "ec.md").is_file()
+
+
+def test_literature_rows_of_a_task_outside_the_catalog_are_skipped_other_defects_stay_errors(tmp_path, capsys):
+    root = _ingest(tmp_path, lambda outputs: write_probe(outputs, ec_metrics("model_a", 0, 0.5)))
+    (root / "literature").mkdir()
+    literature = root / "literature" / "literature.csv"
+    good = "ec,SaProt,SaProt,fmax,test,all,88.2,,percent,full fine-tune,1,,saprot.pdf,7,T2\n"
+    literature.write_text(LITERATURE_HEADER + good
+                          + "futuretask,P,M,spearman,test,all,0.5,,ratio,probe,1,,p.pdf,1,T1\n"
+                          + "futuretask,P,M,spearman,val,all,0.4,,ratio,probe,1,,p.pdf,1,T1\n")
+    state = ledger_report.load_state(root)
+    assert [row["task"] for row in state["literature"]] == ["ec"]
+    assert state["unknown_tasks"]["literature"] == {"futuretask": 2}
+    assert "literature rows: futuretask (2)" in capsys.readouterr().err
+    assert "literature rows: futuretask (2)" in "\n".join(ledger_report.header_lines(state, "t"))
+    literature.write_text(LITERATURE_HEADER + good.replace(",fmax,", ",no_such_metric,"))
+    with pytest.raises(ValueError, match="no_such_metric"):
+        ledger_report.load_state(root)
+
+
+def test_a_task_that_became_unknown_loses_its_stale_generated_task_and_timeline_files(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    known = ledger_report.write_reports(root, state=ledger_report.load_state(root, catalog=catalog))
+    stale = [root / "reports" / kind / f"futuretask.{ext}" for kind in ("tasks", "timeline") for ext in ("md", "csv")]
+    assert set(stale) <= set(known) and all(path.is_file() for path in stale)
+    bystander = root / "reports" / "tasks" / "notes.md"  # not generated for any task of the ledger
+    bystander.write_text("kept")
+    ledger_report.write_reports(root)  # this checkout's catalog lacks the task
+    assert not any(path.exists() for path in stale), "a report of a task this checkout cannot read stays in place"
+    assert (root / "reports" / "tasks" / "ec.md").is_file() and (root / "reports" / "timeline" / "ec.csv").is_file()
+    assert bystander.read_text() == "kept"
+    assert "futuretask (" in (root / "reports" / "summary.md").read_text()  # the note still names the task
+    ledger_report.write_reports(root)  # nothing left to remove: no error
+
+
+def test_stale_task_reports_are_removed_only_by_the_report_kinds_that_regenerate_them(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    ledger_report.write_reports(root, state=ledger_report.load_state(root, catalog=catalog))
+    ledger_report.write_reports(root, which=("summary",))
+    assert (root / "reports" / "tasks" / "futuretask.md").is_file()
+    ledger_report.write_reports(root, which=("timeline",))
+    assert not (root / "reports" / "timeline" / "futuretask.md").exists()
+    assert (root / "reports" / "tasks" / "futuretask.md").is_file()
+
+
+def test_an_unknown_task_name_that_is_not_a_plain_file_name_never_reaches_outside_the_reports_tree(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    ledger_report.write_reports(root)
+    outside = root / "reports" / "tasks" / ".." / "outside.md"
+    outside.write_text("keep")
+    state = ledger_report.load_state(root)
+    state["unknown_tasks"]["rows"]["../outside"] = 1
+    ledger_report.write_reports(root, state=state)
+    assert outside.read_text() == "keep"
+
+
+# -- stale cleanup stays inside the reports namespace and removes only generated files ----------------------
+
+def test_stale_cleanup_never_follows_a_symlinked_report_directory_to_delete_outside_the_reports_tree(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    external = tmp_path / "external"
+    external.mkdir()
+    outside = {name: external / name for name in ("futuretask.md", "futuretask.csv")}
+    for path in outside.values():
+        path.write_text("# Task table: futuretask\nhand-written, even with a generated-looking title\n")
+    (root / "reports").mkdir()
+    (root / "reports" / "tasks").symlink_to(external, target_is_directory=True)
+    (root / "reports" / "timeline").symlink_to(external, target_is_directory=True)
+    ledger_report.write_reports(root, which=("tasks", "timeline"))
+    assert all(path.read_text().endswith("title\n") for path in outside.values())
+
+
+def test_stale_cleanup_refuses_a_symlinked_reports_directory(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    external = tmp_path / "external_reports"
+    (external / "tasks").mkdir(parents=True)
+    keep = external / "tasks" / "futuretask.md"
+    keep.write_text("# Task table: futuretask\n")
+    (root / "reports").symlink_to(external, target_is_directory=True)
+    ledger_report.write_reports(root, which=("tasks",))
+    assert keep.is_file()
+
+
+def test_stale_cleanup_removes_only_the_link_of_a_leaf_symlink(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    target = tmp_path / "target.md"
+    target.write_text("keep")
+    directory = root / "reports" / "tasks"
+    directory.mkdir(parents=True)
+    link = directory / "futuretask.md"
+    link.symlink_to(target)
+    ledger_report.write_reports(root, which=("tasks",))
+    assert not link.is_symlink() and target.read_text() == "keep"
+
+
+def test_stale_cleanup_keeps_a_file_it_never_generated_under_the_name_of_an_unknown_task(tmp_path, capsys):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    directory = root / "reports" / "tasks"
+    timeline = root / "reports" / "timeline"
+    directory.mkdir(parents=True)
+    timeline.mkdir(parents=True)
+    manual = {directory / "futuretask.md": "hand-written notes\n", directory / "futuretask.csv": "a,b\n1,2\n",
+              timeline / "futuretask.md": "# Task table: futuretask\n"}  # a task-table title in the timeline directory
+    for path, text in manual.items():
+        path.write_text(text)
+    ledger_report.write_reports(root, which=("tasks", "timeline"))
+    assert {path: path.read_text() for path in manual} == manual
+    assert "was not generated by this tool" in capsys.readouterr().err
+
+
+def test_stale_cleanup_removes_generated_files_and_an_empty_generated_csv_and_leaves_known_tasks(tmp_path):
+    root, _ = _ingest_with_foreign_task(tmp_path)
+    catalog = ledger.load_catalog()
+    catalog["tasks"]["futuretask"] = catalog["tasks"]["ec"]
+    ledger_report.write_reports(root, state=ledger_report.load_state(root, catalog=catalog))
+    (root / "reports" / "tasks" / "futuretask.csv").write_text("")  # what a task without rows leaves
+    ledger_report.write_reports(root)
+    reports = root / "reports"
+    assert not any((reports / kind / f"futuretask.{ext}").exists() for kind in ("tasks", "timeline")
+                   for ext in ("md", "csv"))
+    assert (reports / "tasks" / "ec.md").is_file() and (reports / "timeline" / "ec.csv").is_file()
