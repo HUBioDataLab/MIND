@@ -64,3 +64,13 @@ queries:
     id_example: 1ABC-A
     id_source: DeepFRI/GearNet chain ids
     compare_with: [protein_1m, protein_1m_manifest, protein_40k_manifest]   # only with --id-map
+  thermostability:
+    namespace: uniprot
+    id_example: P04637
+    id_source: UniProt accession of the FLIP Human-cell row (Meltome FASTA header, matched by sequence and Tm), column accession of splits/<split>.tsv
+    compare_with: [protein_1m, protein_1m_manifest, protein_40k_manifest]
+    note: >-
+      The ids are UniProt accessions, the namespace of the AFDB pretraining references, so the id comparison needs no map.
+      Pretraining used one representative per sequence cluster, so a different accession with an identical or similar
+      sequence is not found by id: screen the sequences against the pretraining chunks as well (exact sequence equality
+      is recorded in provenance.json next to the id result).

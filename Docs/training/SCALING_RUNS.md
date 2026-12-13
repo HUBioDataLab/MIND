@@ -154,8 +154,8 @@ also needs its own embeddings. For most tasks the ledger records the seeds each 
 alone is not reported as missing seeds. The `npass_*` tasks differ: their expected seeds come from the protocol
 settings, which always list seeds 0, 1 and 2, so a run of seed 0 alone shows `MISSING:seeds 1/3` in the cells of
 those tasks (8 tasks x RMSE and MAE of the mlp probe = 16 cells). `PLAN=1` prints the number of fine-tune jobs of
-the final snapshot and their estimated hours: one `run_all` job per task, except that each `npass_*` task has one job per seed (33 jobs at one seed, 49 at
-three, on the full task list).
+the final snapshot and their estimated hours: one job per fine-tune unit: LBA has two fixed split jobs and each `npass_*`
+task one per seed (34 jobs at one seed, 50 at three, on the full task list).
 
 **Random-init scope.** The requested and resolved scope (tasks probed, tasks fine-tuned, tasks whose random-init
 fine-tune is not run yet) is printed by `PLAN=1` and by the driver, and recorded as `random_init_matrix` in `run.json`

@@ -352,13 +352,13 @@ def test_real_registry_every_task_has_a_spec_and_shares_the_expected_archives(da
     downloads = {s.tasks: s for s in plan.downloads}
     assert ("go_mf", "go_bp", "go_cc") in downloads and tuple(MOLNET_TASKS) in downloads
     assert tuple(RNALIG_TASKS) in downloads                     # one archive for both RNA-ligand tasks
-    assert len(plan.downloads) == 10
-    assert len(plan.processes) == 4 + 1 + len(MOLNET_TASKS) + len(NPASS_TASKS) + 1 + 1 + len(RNALIG_TASKS)
-    # downloads: ec lba go fold reaction + mn + npass + rsr + ss + rnalig; processes: those five + mn + npass + rsr + one
+    assert len(plan.downloads) == 11
+    assert len(plan.processes) == 5 + 1 + len(MOLNET_TASKS) + len(NPASS_TASKS) + 1 + 1 + len(RNALIG_TASKS)
+    # downloads: ec lba go fold reaction thermostability + mn + npass + rsr + ss + rnalig; processes: those six + mn + npass + rsr + one
     # shared by ss_q3 and ss_q8 + one per RNA-ligand task
     assert ("ss_q3", "ss_q8") in downloads and any(s.tasks == ("ss_q3", "ss_q8") for s in plan.processes)
     pinned = sum(a.bytes for s in plan.downloads for a in s.spec.archives if a.bytes)
-    assert 10.3 * GIB < pinned < 10.7 * GIB
+    assert 15.2 * GIB < pinned < 15.6 * GIB
     assert downloads[("reaction",)].state == "unavailable" and plan.errors == []
     assert all(s.state in ("todo", "unavailable", "blocked") for s in plan.steps)
     # named: refused loudly, nothing written

@@ -1386,7 +1386,8 @@ def test_none_skips_the_random_init_fine_tune_and_marks_every_column_not_run_yet
     assert jobs[1].heads == "linear,mlp" and jobs[2].heads == "linear,mlp" and jobs[2].tasks == "all"
     matrix = scaling.random_init_matrix(params)
     assert matrix["requested"] == "none" and matrix["finetune_tasks"] == []
-    assert len(matrix["skipped_out_of_scope"]) == 32 and "ec" in matrix["skipped_out_of_scope"]
+    assert len(matrix["skipped_out_of_scope"]) == 33 and "ec" in matrix["skipped_out_of_scope"]
+    assert "thermostability" in matrix["probe_tasks"] and "thermostability" in matrix["skipped_out_of_scope"]
     assert 'SEEDS="1 2"' in scaling.later_finetune_command(params, matrix, (1, 2))
     assert scaling.expand_ri_finetune("none") == "none"
     with pytest.raises(scaling.ScalingError, match="no random-init job is left"):
@@ -1458,7 +1459,9 @@ def test_the_final_snapshot_fine_tune_count_depends_on_the_seeds_through_the_npa
     params = scaling.make_params(size="30m", seed=42, lr=0.00025, epochs=100)
     one = scaling.snapshot_finetune_text(params, (0,))
     three = scaling.snapshot_finetune_text(params)
-    assert "as 33 run_all job(s)" in one and "as 49 run_all job(s)" in three
+    assert "as 34 run_all job(s)" in one and "as 50 run_all job(s)" in three
+    assert "thermostability" in scaling.evaluated_tasks(params)  # one of the 33 fine-tuned tasks, one job per seed
+    assert "Final snapshot fine-tunes 33 tasks" in one and "Final snapshot fine-tunes 33 tasks" in three
     assert "no finetune head" in scaling.snapshot_finetune_text(
         scaling.make_params(size="30m", seed=42, lr=0.00025, epochs=100, heads="linear,mlp"))
 

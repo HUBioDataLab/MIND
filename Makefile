@@ -464,6 +464,8 @@ eval-counterfactual:
 #                                        only CSVs, fasta, relaxed PDBs and logs are extracted, pickles never)
 #   make ds-process TASK=rnalig_robin   (or rnalig_biosensor, TASK=rnalig for both; CPU, WORKERS processes for the ligand
 #   make ds-validate TASK=rnalig         conformers; validate reads and checks without writing and prints the pins)
+#   make ds-download TASK=thermostability  (2 FLIP files, the AFDB human proteome tar (4.8 GiB, resumable parts) and the AFDB models
+#   make ds-process TASK=thermostability    it lacks one by one, rate limited; pins in thermostability/task.yaml; ds-validate is read-only)
 #   make ds-embed TASK=ec MODEL=<snapshot|alias|esm2_t6_8M_UR50D|saprot_650m_pdb> GPU=<id> [RANDOM_INIT=1]
 #   make ds-probe TASK=ec MODEL_ID=<id> HEAD=linear|mlp [POOLING=mean_residues] [SEEDS="0 1 2"]
 #     (a random-init control: MODEL_ID=<snapshot>.random_init RANDOM_INIT=1; pair tasks require the flag)

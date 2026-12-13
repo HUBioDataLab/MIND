@@ -86,6 +86,7 @@ def _embedding_arrays(data, path, pooling: str, kind: str):
 MASKED_KINDS = ("multilabel_masked", "multitarget_regression")
 SCALED_KINDS = ("multitarget_regression", "ranking_regression")  # heads fitted on train-standardized targets
 SINGLE_VALUE_KINDS = ("regression", "ranking_regression", "pair_classification")  # one output per sample
+STANDARDIZED_SINGLE_KINDS = ("regression", "ranking_regression")  # single-value heads whose targets may be standardized
 FEATURE_SCALINGS = ("standardize", "none")
 
 
@@ -110,6 +111,12 @@ class MaskedMSELoss(nn.Module):
             return output.sum() * 0.0
         error = (output - torch.where(observed, target, torch.zeros_like(target))) ** 2
         return (error * observed).sum() / observed.sum()
+
+
+def uses_target_scale(kind: str, config: dict) -> bool:
+    """Whether the head is fitted on train-standardized targets: the scaled kinds always, a ``regression`` task when its
+    task.yaml sets ``standardize_targets`` (LBA does not, so its raw-pK results stay comparable)."""
+    return kind in SCALED_KINDS or (kind == "regression" and bool(config.get("standardize_targets", False)))
 
 
 def target_scale(labels: np.ndarray):
@@ -172,10 +179,10 @@ def output_scores(output: torch.Tensor, *, kind: str, scale=None) -> np.ndarray:
         return output.squeeze(-1).double().numpy()
     if kind == "multiclass":
         return torch.softmax(output, dim=-1).numpy()
-    if kind in SCALED_KINDS:
+    if kind in SCALED_KINDS or (kind == "regression" and scale is not None):
         if scale is None:
             raise ValueError(f"a {kind} head predicts standardized targets; pass scale=(mean, std)")
-        values = output.squeeze(-1).numpy() if kind == "ranking_regression" else output.numpy()
+        values = output.squeeze(-1).numpy() if kind in STANDARDIZED_SINGLE_KINDS else output.numpy()
         return values * scale[1] + scale[0]
     if kind != "regression":
         raise ValueError(f"unknown task kind {kind!r}; choose from {KINDS}")
@@ -381,7 +388,7 @@ def train_probe(train_x, train_y, val_x, val_y, *, head_kind, settings, seed, lo
                 num_classes=None, scale=None, metric=None, val_groups=None):
     torch.manual_seed(seed)
     fit_y = train_y
-    if kind in SCALED_KINDS:
+    if kind in SCALED_KINDS or (kind == "regression" and scale is not None):
         if scale is None:
             raise ValueError(f"a {kind} probe needs scale=(mean, std) of the train targets")
         fit_y = (train_y - torch.from_numpy(scale[0])) / torch.from_numpy(scale[1])  # NaN stays NaN (missing)
@@ -569,7 +576,7 @@ def main(argv=None) -> int:
             pair_index = {axis: {name: verified[name][f"pair_{axis}_index"] for name in data}
                           for axis in ("rna", "ligand")}
             embedding_check_audits[tag] = audit
-        scale = target_scale(data[train_split][1]) if kind in SCALED_KINDS else None
+        scale = target_scale(data[train_split][1]) if uses_target_scale(kind, config) else None
         groups = ({name: task.group_labels(data[name][0]) for name in (val_split, *test_splits)}
                   if kind == "ranking_regression" else {})
         return data, provenance, mean, std, tensors, subsets, scale, groups, pair_index

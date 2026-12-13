@@ -173,6 +173,21 @@ tasks:
       - {eval_split: test, subset: all, metric: rmse, source: "ATOM3D T5/T8; ProNet T4"}
       - {eval_split: test, subset: all, metric: pearson_r, source: "ATOM3D T5/T8; ProNet T4"}
       - {eval_split: test, subset: all, metric: spearman_rho, source: "ATOM3D T5/T8; ProNet T4"}
+  # Thermostability (FLIP Human-cell split of the Meltome Atlas, AFDB structures): Spearman rho is the metric of the SaProt
+  # benchmark; Pearson r, RMSE and MAE (degrees Celsius) are extras. The test set is the FLIP test split after the AFDB
+  # filter (qc_test.json lists every dropped protein); SaProt's released copy is a different re-split of the same proteins.
+  thermostability:
+    family: protein_property
+    kind: regression
+    target_unit: degrees_celsius
+    required_protocols: [mlp_probe]
+    summary_protocol: mlp_probe
+    primary: {eval_split: test, subset: all, metric: spearman_rho}
+    required:
+      - {eval_split: test, subset: all, metric: spearman_rho, source: "SaProt README and paper (Thermostability, Human-cell)"}
+      - {eval_split: test, subset: all, metric: pearson_r, source: "extra (not reported by SaProt)"}
+      - {eval_split: test, subset: all, metric: rmse, source: "extra (not reported by SaProt)"}
+      - {eval_split: test, subset: all, metric: mae, source: "extra (not reported by SaProt)"}
   rsr:
     family: rna_structure
     kind: ranking_regression
