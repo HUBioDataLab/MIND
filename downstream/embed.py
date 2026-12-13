@@ -287,6 +287,7 @@ def main(argv=None) -> int:
                                       max_atoms=int(config["embedding"]["max_atoms_per_batch"]))
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out, chains=split.row_chains if per_residue else np.array(split.chains), labels=np.asarray(split.labels),
+                 **({"residue_index": split.row_residue_index} if per_residue else {}),  # unique row key with the chain id
                  **{f"emb_{mode}": value for mode, value in arrays.items()}, **(pair_extra if pair else {}))
         if pair:
             split_provenance["embedding_sha256"] = sha256_file(out)

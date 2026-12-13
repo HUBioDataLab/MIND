@@ -266,9 +266,20 @@ def evaluate_task(kind: str, config: dict, *, train_labels: np.ndarray, val_labe
     return metrics_val, metrics_test, headline
 
 
+def load_residue_index(path: Path) -> Optional[np.ndarray]:
+    """The ``residue_index`` array of a per-residue embeddings file, ``None`` for files written without it."""
+    with np.load(path) as data:
+        return data["residue_index"] if "residue_index" in data else None
+
+
 def save_predictions(path: Path, kind: str, *, test_chains: Dict[str, list], test_labels: Dict[str, np.ndarray],
-                     test_scores: Dict[str, np.ndarray], val_scores: np.ndarray) -> None:
+                     test_scores: Dict[str, np.ndarray], val_scores: np.ndarray,
+                     test_residue_index: Optional[Dict[str, np.ndarray]] = None) -> None:
     """``predictions.npz``: the primary test split as ``test_*``, further (multiclass) test splits as ``<name>_*``.
+
+    ``test_residue_index`` (per-residue tasks, optional): one integer per row, the residue's index in its chain; with the
+    chain id it is the unique row key that the model comparison needs to pair rows of two models. Stored as
+    ``<name>_residue_index`` (``test_residue_index`` for the primary split).
 
     A pair head's scores are logits: ``*_scores`` keeps the probability convention (sigmoid, float32; saturated values can
     tie) and ``test_logits`` / ``valid_logits`` hold the exact float64 logits the metrics ranked.
@@ -281,13 +292,22 @@ def save_predictions(path: Path, kind: str, *, test_chains: Dict[str, list], tes
         probability = lambda values: 1.0 / (1.0 + np.exp(-np.asarray(values, dtype=np.float64)))  # noqa: E731
         test_scores = {name: probability(values) for name, values in test_scores.items()}
         val_scores = probability(val_scores)
+    indices = {}
+    if test_residue_index:
+        if sorted(test_residue_index) != sorted(names):
+            raise ValueError(f"residue index for splits {sorted(test_residue_index)}, test splits {sorted(names)}")
+        for name in names:
+            if len(test_residue_index[name]) != len(test_chains[name]):
+                raise ValueError(f"{name}: {len(test_residue_index[name])} residue indices for {len(test_chains[name])} rows")
+        indices = {f"{'test' if name == names[0] else name}_residue_index": np.asarray(test_residue_index[name], dtype=np.int64)
+                   for name in names}
     extra = {f"{name}_{field}": value for name in names[1:] for field, value in (
         ("chains", np.array(test_chains[name])), ("scores", test_scores[name].astype(np.float32)),
         ("labels", test_labels[name]))}
     np.savez_compressed(path, test_chains=np.array(test_chains[names[0]]),
                         test_scores=test_scores[names[0]].astype(np.float32),
                         test_labels=test_labels[names[0]].astype(label_dtype),
-                        valid_scores=val_scores.astype(np.float32), **logits, **extra)
+                        valid_scores=val_scores.astype(np.float32), **logits, **extra, **indices)
 
 
 def build_loss(kind: str, settings: dict) -> nn.Module:
@@ -598,8 +618,12 @@ def main(argv=None) -> int:
         if scale is not None:
             metrics["target_standardization"] = {"mean": scale[0].tolist(), "std": scale[1].tolist(),
                                                  "primary_metric": config.get("primary_metric")}
+        residue_index = ({name: load_residue_index(data[name][3]) for name in test_splits}  # per-residue embeddings only
+                         if kind == "multiclass" else {})
         save_predictions(out / "predictions.npz", kind, test_chains={name: data[name][0] for name in test_splits},
-                         test_labels=test_labels, test_scores=test_scores, val_scores=val_scores)
+                         test_labels=test_labels, test_scores=test_scores, val_scores=val_scores,
+                         test_residue_index=(residue_index if residue_index and all(v is not None for v in residue_index.values())
+                                             else None))
         torch.save({"state_dict": head.state_dict(), "feature_mean": mean, "feature_std": std,
                     "head": args.head, "in_dim": int(mean.shape[0]),
                     **({"target_mean": scale[0], "target_std": scale[1]} if scale is not None else {})}, out / "head.pt")
