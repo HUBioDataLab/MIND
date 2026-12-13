@@ -29,6 +29,7 @@ import math
 import os
 import sys
 import uuid
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1096,7 +1097,35 @@ def apply_annotations(rows: list, annotations: list) -> list:
             else:
                 row.update(status=note["status"], status_reason=note["reason"], replaced_by=note.get("replaced_by"))
         out.append(row)
+    _propagate_parent_status(out)
     return out
+
+
+def _propagate_parent_status(rows: list) -> None:
+    """A subset rescoring (``rescored_subset``) is only as valid as the test row it was computed from.
+
+    A row whose own status is valid takes the status of its parent's test row of the same (subset, metric)
+    (invalid, smoke or superseded, with the parent's reason); a missing parent row raises. Caveats are not copied:
+    a caveat on the full test set (for example a pretraining overlap) does not describe the clean subset.
+    """
+    parents = defaultdict(list)
+    for row in rows:
+        if not row.get("rescored_subset"):
+            parents[row["source_metrics_path"], row["source_metrics_sha256"], row["eval_split"], row["subset"],
+                    row["metric"]].append(row)
+    for row in rows:
+        subset = row.get("rescored_subset")
+        if not subset or row["status"] != "valid":
+            continue
+        key = (subset["parent_metrics_path"], subset["parent_metrics_sha256"], "test", row["subset"], row["metric"])
+        found = parents.get(key)
+        if not found:
+            raise ValueError(f"rescored row {row.get('row_id')}: its parent test row {key[2:]} of {key[0]} has no "
+                              "measurement row in the ledger")
+        if all(p["status"] != "valid" for p in found):
+            parent = found[-1]
+            row.update(status=parent["status"], replaced_by=parent["replaced_by"],
+                       status_reason=f"parent {key[0]} is {parent['status']}: {parent['status_reason']}")
 
 
 def parse_selector(text: str) -> dict:

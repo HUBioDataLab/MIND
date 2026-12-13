@@ -555,6 +555,37 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   writes nothing unless the metrics files are unchanged since ingestion, fmax and pair AUPR are reproduced exactly,
   the CONTROL model's recorded macro AUPR is reproduced by the same formula, and no macro AUPR row exists yet. New
   rows name their source in `recomputed_from` and stay in the "Setting" section of the file they come from.
+- Pretraining-overlap subsets (`downstream/ledger_subsets.py`, CPU, nothing is re-run): rescores the saved test
+  predictions of the rows the report shows on the test targets (RSR puzzles, RNAs of RNA-ligand pairs) that have no
+  pretraining chain at sequence identity >= `--level` in any pretraining split, according to an exhaustive
+  `downstream.common.sequence_leakage` screen of the targets against the models' pretraining plan. The screen must be
+  `exhaustive` and carry `min_coverage` in (0, 1], its `levels`, the query count and the corpus record (`plan`, `chains`,
+  `chains_by_split`: counts add up, hits name only splits of that corpus); a screen missing any of these, or a model whose
+  card lacks the RNA domain, is refused. Which corpus a model was trained on is not recorded in the ledger: the user picks
+  the screen that matches the models' pretraining plan, and the corpus record is copied into every row:
+
+  ```bash
+  MIND_RESULTS_ROOT=<results root> CUDA_VISIBLE_DEVICES="" python -m downstream.ledger_subsets --task rsr \
+      --audit <screen.json> --level 0.8 --models <model> <model> <random-init control> \
+      --control <random-init control> --output-dir <new dir> [--n-boot 2000] [--rng-seed 0] [--dry-run]
+  ```
+
+  Queries `test|<puzzle>|...` (RSR) and `Robin|<rna>` / `Biosensor|<rna>` (RNA-ligand) name the targets
+  (`--query-prefix` overrides). Rows go to the eval split `test_nonoverlap_ge<100 x level>` with the same metrics as the
+  full test split; each names its predictions file as source and its parent `metrics.json`, audit sha256, rule and
+  kept/removed targets in `rescored_subset`, and sits in the parent's "Setting" section marked ◊ (footnote with the
+  subset), never in a full-set cell; `ledger_compare` gives these cells no interval. The command first computes
+  everything; a refusal (a parent changed since ingestion, predictions that do not reproduce the recorded full-test values
+  and per-puzzle record, a target missing from the screen, an empty subset, a bad screen, or stored rows of the eval split
+  that are incomplete or differ from the new ones) happens before the output directory or the ledger is touched. A
+  parent whose rows of the eval split are all stored and identical is skipped, so a repeat is idempotent and, after new
+  parents were ingested, appends only theirs; the summary always covers all sources and states how many rows were new.
+  Only a concurrent writer that stores conflicting rows between the check and the append can still leave a summary
+  without the matching rows (the append repeats the check under the ledger lock and raises). The 95 % intervals (per seed in
+  the row context; seed means and model minus control in `<output dir>/summary.md|json`) resample candidate structures
+  within each kept puzzle (RSR), or test pairs and, as the cluster interval, whole RNAs (RNA-ligand). The heads were
+  trained and selected on the full train and validation splits; only the test targets are restricted. The models'
+  pretraining plan decides which screen applies.
 
 ## One command for the data (`make ds-prepare`)
 
