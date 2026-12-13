@@ -9,6 +9,8 @@
 #           `split_replicates: true` (one split per run seed, tag seed<k>; see npass below) and optional
 #           `protocol_split_tags: [...]` (fixed splits of the release, one result set per tag; the tag is the last part of the
 #           protocol id, e.g. mlp_probe.rna, and the required protocols must be exactly the heads joined to the tags).
+#           Optional `sample_unit: residue` (ss_q3, ss_q8): predictions.npz holds one row per residue, so a chain id
+#           repeats and the paired bootstrap needs the stored `<split>_residue_index`; absent = one row per sample with a unique id.
 #           A cell may carry a `note` (a known property of the published data or protocol); reports print it beside the score.
 schema_version: 1
 
@@ -114,6 +116,7 @@ tasks:
   ss_q3:
     family: protein_structure
     kind: multiclass
+    sample_unit: residue
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
     primary: {eval_split: cb513, subset: all, metric: accuracy,
@@ -134,6 +137,7 @@ tasks:
   ss_q8:
     family: protein_structure
     kind: multiclass
+    sample_unit: residue
     required_protocols: [mlp_probe]
     summary_protocol: mlp_probe
     primary: {eval_split: cb513, subset: all, metric: accuracy,

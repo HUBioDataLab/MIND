@@ -466,20 +466,29 @@ def test_the_legacy_label_is_mapped_only_for_its_task_and_metrics():
 
 # -- Per-residue tasks (ss_q3, ss_q8): one row per residue, so chain ids repeat ---------------------------------
 
-def _residue_predictions(path, chains, scores, labels):
-    np.savez_compressed(path, test_chains=np.array(chains), test_scores=scores, test_labels=labels)
+RESIDUE = {"kind": "multiclass", "sample_unit": "residue"}
+
+
+def _residue_predictions(path, chains, scores, labels, index="chain-order"):
+    """predictions.npz of per-residue rows; ``index`` None = a legacy file without ``test_residue_index``."""
+    chains = np.asarray(chains)
+    if isinstance(index, str):  # residue index = position inside the chain, in row order
+        index = _residue_index(chains)
+    extra = {} if index is None else {"test_residue_index": np.asarray(index)}
+    np.savez_compressed(path, test_chains=chains, test_scores=scores, test_labels=labels, **extra)
     return path
 
 
-def _residue_rows(tmp_path, scores_a, scores_b, chains, labels, chains_b=None, labels_b=None):
+def _residue_rows(tmp_path, scores_a, scores_b, chains, labels, chains_b=None, labels_b=None, index_a="chain-order",
+                  index_b="chain-order"):
     """paired_bootstrap rows (one seed) for two models with per-residue predictions."""
     rows = []
-    for name, scores, ids, truth in (("a", scores_a, chains, labels),
-                                     ("b", scores_b, chains if chains_b is None else chains_b,
-                                      labels if labels_b is None else labels_b)):
+    for name, scores, ids, truth, index in (("a", scores_a, chains, labels, index_a),
+                                            ("b", scores_b, chains if chains_b is None else chains_b,
+                                             labels if labels_b is None else labels_b, index_b)):
         folder = tmp_path / name
         folder.mkdir()
-        _residue_predictions(folder / "predictions.npz", ids, scores, truth)
+        _residue_predictions(folder / "predictions.npz", ids, scores, truth, index)
         accuracy = float((scores.argmax(axis=1) == truth).mean())
         rows.append([{"run_seed": 0, "value": accuracy, "kind": "multiclass", "metric": "accuracy", "eval_split": "test",
                       "subset": "all", "derived_from": None, "source_metrics_path": str(folder / "metrics.json")}])
@@ -493,65 +502,130 @@ def _residues(n_chains=6, length=7, seed=0):
     return chains, labels, np.eye(3)[labels] * 2 + rng.normal(0, 1, (len(chains), 3))
 
 
-def test_repeated_ids_of_per_residue_rows_are_aligned(tmp_path):
+def _residue_index(chains):
+    return np.concatenate([np.arange(n) for n in [int((chains == c).sum()) for c in dict.fromkeys(chains.tolist())]])
+
+
+def test_repeated_ids_of_per_residue_rows_are_aligned_by_the_residue_key(tmp_path):
     chains, labels, scores = _residues()
-    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels)
-    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", chains.copy())
-    assert np.array_equal(order, chains) and np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
-    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[:, ::-1], chains, labels)
-    spec = {"kind": "multiclass"}
-    result = ledger_compare.paired_bootstrap(rows_a, rows_b, spec, sign=1.0, n_boot=50, rng_seed=0)
+    index = _residue_index(chains)
+    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels, index)
+    keys = np.array([f"{c}/{i}" for c, i in zip(chains, index)])
+    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", keys.copy(), "residue")
+    assert np.array_equal(order, keys) and np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[:, ::-1], chains, labels, index_a=index, index_b=index)
+    result = ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=50, rng_seed=0)
     assert result["ci_reason"] is None and result["ci_low"] is not None
 
 
-def test_unique_ids_are_still_permuted_into_place(tmp_path):
-    chains = np.array([f"C{i}" for i in range(5)])
-    scores, labels = np.arange(10.0).reshape(5, 2), np.arange(5)
-    shuffled = np.array([3, 0, 4, 1, 2])
-    path = _residue_predictions(tmp_path / "p.npz", chains[shuffled], scores[shuffled], labels[shuffled])
-    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", chains)
-    assert np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
-
-
-def test_a_different_row_count_per_id_is_an_error_that_names_it(tmp_path):
+def test_per_residue_rows_in_another_order_are_permuted_into_place_by_their_key(tmp_path):
     chains, labels, scores = _residues()
-    path = _residue_predictions(tmp_path / "p.npz", chains[:-1], scores[:-1], labels[:-1])  # C5 loses a residue
-    with pytest.raises(ValueError, match=r"0 ids only here, 0 only in the other, 1 shared ids with a different row count; "
-                                          r"e\.g\. 'C5': 6 rows vs 7"):
-        ledger_compare._aligned(path, "test", chains)
+    index = _residue_index(chains)
+    shuffle = np.random.default_rng(1).permutation(len(chains))
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[shuffle], chains, labels, chains[shuffle], labels[shuffle],
+                                   index, index[shuffle])
+    result = ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=50, rng_seed=0)
+    assert result["ci_reason"] is None and result["ci_low"] == result["ci_high"] == 0.0
 
 
-def test_ids_missing_on_one_side_are_counted(tmp_path):
+def test_same_label_residues_swapped_in_one_model_are_not_a_silent_mispairing(tmp_path):
+    chains, labels = np.array(["C0"] * 4), np.array([0, 0, 1, 1])
+    scores = np.array([[2.0, 0], [0, 2.0], [0, 2.0], [2.0, 0]])
+    swapped = np.array([1, 0, 2, 3])  # rows 0 and 1 carry the same label and trade scores
+    index = np.arange(4)
+    # with the stored residue index the row key pairs them correctly: both models are the same predictions
+    (tmp_path / "keyed").mkdir()
+    rows_a, rows_b = _residue_rows(tmp_path / "keyed", scores, scores[swapped], chains, labels, index_a=index,
+                                   index_b=index[swapped])
+    keyed = ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=100, rng_seed=0)
+    assert keyed["ci_reason"] is None and keyed["ci_low"] == keyed["ci_high"] == 0.0
+    # legacy files (no index): the id and label sequences are identical, so nothing could tell; no interval is given
+    (tmp_path / "legacy").mkdir()
+    rows_a, rows_b = _residue_rows(tmp_path / "legacy", scores, scores[swapped], chains, labels, index_a=None, index_b=None)
+    legacy = ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=100, rng_seed=0)
+    assert legacy["ci_low"] is None and legacy["ci_high"] is None
+    assert "has no residue index" in legacy["ci_reason"] and "no paired interval" in legacy["ci_reason"]
+
+
+def test_one_legacy_file_is_enough_to_withhold_the_interval(tmp_path):
     chains, labels, scores = _residues()
-    renamed = np.where(chains == "C0", "X0", chains)
-    path = _residue_predictions(tmp_path / "p.npz", renamed, scores, labels)
-    with pytest.raises(ValueError, match="1 ids only here, 1 only in the other, 0 shared ids"):
-        ledger_compare._aligned(path, "test", chains)
+    index = _residue_index(chains)
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels, index_a=index, index_b=None)
+    result = ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=20, rng_seed=0)
+    assert result["ci_low"] is None and "legacy per-residue predictions.npz" in result["ci_reason"]
 
 
-def test_repeated_ids_in_a_different_row_order_are_an_error(tmp_path):
+def test_a_duplicate_residue_key_is_an_error(tmp_path):
     chains, labels, scores = _residues()
-    swapped = np.arange(len(chains))
-    swapped[[0, 7]] = swapped[[7, 0]]  # residues of two chains exchanged: same ids and counts, different order
-    path = _residue_predictions(tmp_path / "p.npz", chains[swapped], scores[swapped], labels[swapped])
-    with pytest.raises(ValueError, match="repeat ids .* order differs"):
-        ledger_compare._aligned(path, "test", chains)
+    index = _residue_index(chains)
+    index[1] = index[0]
+    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels, index)
+    with pytest.raises(ValueError, match=r"\(chain id, residue index\) is not unique"):
+        ledger_compare._aligned(path, "test", None, "residue")
+
+
+def test_a_different_residue_set_is_counted(tmp_path):
+    chains, labels, scores = _residues()
+    index = _residue_index(chains)
+    path = _residue_predictions(tmp_path / "p.npz", chains[:-1], scores[:-1], labels[:-1], index[:-1])  # C5 loses a residue
+    keys = np.array([f"{c}/{i}" for c, i in zip(chains, index)])
+    with pytest.raises(ValueError, match=r"test residues differ .* 0 only here, 1 only in the other"):
+        ledger_compare._aligned(path, "test", keys, "residue")
 
 
 def test_per_residue_labels_that_differ_are_an_error(tmp_path):
     chains, labels, scores = _residues()
     other = labels.copy()
     other[3] = (other[3] + 1) % 3
-    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels, labels_b=other)
+    index = _residue_index(chains)
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels, labels_b=other, index_a=index, index_b=index)
     with pytest.raises(ValueError, match="labels of test differ"):
-        ledger_compare.paired_bootstrap(rows_a, rows_b, {"kind": "multiclass"}, sign=1.0, n_boot=20, rng_seed=0)
+        ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=20, rng_seed=0)
 
 
-def test_residues_swapped_inside_one_chain_are_caught_by_the_label_check(tmp_path):
+# -- unique-id tasks keep refusing a repeated id ---------------------------------------------------------------
+
+def test_unique_ids_are_still_permuted_into_place(tmp_path):
+    chains = np.array([f"C{i}" for i in range(5)])
+    scores, labels = np.arange(10.0).reshape(5, 2), np.arange(5)
+    shuffled = np.array([3, 0, 4, 1, 2])
+    path = _residue_predictions(tmp_path / "p.npz", chains[shuffled], scores[shuffled], labels[shuffled], None)
+    order, aligned_scores, aligned_labels = ledger_compare._aligned(path, "test", chains)
+    assert np.array_equal(aligned_scores, scores) and np.array_equal(aligned_labels, labels)
+
+
+def test_a_task_without_a_residue_unit_refuses_a_repeated_chain_id(tmp_path):
     chains, labels, scores = _residues()
-    labels[1] = (labels[0] + 1) % 3  # the two swapped residues carry different labels
-    swapped = np.arange(len(chains))
-    swapped[[0, 1]] = swapped[[1, 0]]  # the id sequence cannot show this; the labels can
-    rows_a, rows_b = _residue_rows(tmp_path, scores, scores[swapped], chains, labels, labels_b=labels[swapped])
-    with pytest.raises(ValueError, match="labels of test differ"):
+    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels)
+    for order in (None, chains.copy()):
+        with pytest.raises(ValueError, match=r"test chains repeat ids .*sample_unit: residue"):
+            ledger_compare._aligned(path, "test", order)  # default sample unit: one chain per row
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels)
+    with pytest.raises(ValueError, match="test chains repeat ids"):
         ledger_compare.paired_bootstrap(rows_a, rows_b, {"kind": "multiclass"}, sign=1.0, n_boot=20, rng_seed=0)
+
+
+def test_ec_compare_still_refuses_two_equal_chain_ids(tmp_path):
+    def build(outputs):
+        predictions = ec_predictions(np.random.default_rng(0))
+        predictions["test_chains"][1] = predictions["test_chains"][0]
+        _ec_run(outputs, "A", 0, predictions, SHA_A)
+        _ec_run(outputs, "B", 0, predictions, SHA_B)
+    state = _state(tmp_path, build)
+    with pytest.raises(ValueError, match="test chains repeat ids"):
+        ledger_compare.compare(state, "A", "B", tasks=["ec"], n_boot=20)
+
+
+def test_the_catalog_binds_the_residue_unit_to_the_secondary_structure_tasks():
+    catalog = ledger.load_catalog()
+    assert {task for task, spec in catalog["tasks"].items() if spec.get("sample_unit") == "residue"} == {"ss_q3", "ss_q8"}
+
+
+def test_an_unknown_sample_unit_in_the_catalog_is_refused(tmp_path):
+    import yaml
+    values = yaml.safe_load(ledger.CATALOG_PATH.read_text())
+    values["tasks"]["ec"]["sample_unit"] = "atom"
+    path = tmp_path / "catalog.yaml"
+    path.write_text(yaml.safe_dump(values))
+    with pytest.raises(ValueError, match="sample_unit must be"):
+        ledger.load_catalog(path)

@@ -130,6 +130,9 @@ def load_catalog(path: Path = CATALOG_PATH) -> dict:
                 raise ValueError(f"{path}: task {task!r} lacks {key!r}")
         if not isinstance(spec.get("split_replicates", False), bool):
             raise ValueError(f"{path}: task {task!r}: split_replicates must be true or false")
+        if spec.get("sample_unit", "sample") not in ("sample", "residue"):
+            raise ValueError(f"{path}: task {task!r}: sample_unit must be 'residue' (one prediction row per residue, a chain "
+                             f"id repeats) or absent (one row per chain or molecule, ids are unique)")
         for context in spec.get("summary_context") or []:
             if not {"label", "eval_split", "subset", "metric"} <= set(context) or context["metric"] not in metrics:
                 raise ValueError(f"{path}: task {task!r}: summary_context entries need label, eval_split, subset and a "

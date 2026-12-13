@@ -12,9 +12,12 @@ Three noise sources are reported separately:
 1. probe seed: std over run seeds of each model (``ledger_report.STD_DDOF``);
 2. test sample: paired bootstrap 95 % interval of the difference. Each replicate draws one set of test-sample
    indices, applies it to A and B and to every common run seed, and averages the signed difference over seeds.
-   Chains are aligned by id (per-residue tasks repeat an id once per residue: both models must then list the same id
-   sequence, and residues are the resampled units); a different test-chain set, id counts, row order or labels is an
-   error, and each seed's predictions must reproduce the ledger value before they are used;
+   Chains are aligned by id, which must be unique per file; only a task whose catalog entry says ``sample_unit:
+   residue`` (ss_q3, ss_q8) repeats a chain id once per residue. Those rows are aligned by the unique key (chain id,
+   ``<split>_residue_index``) and the residues are the resampled units; a predictions.npz without that index (legacy
+   files) gets no paired interval and a stated reason, because the same chain id and label sequence cannot tell two
+   residues of one chain apart. A different test-sample set, duplicate keys or labels is an error, and each seed's
+   predictions must reproduce the ledger value before they are used;
 3. pretraining run: not measured (one pretraining seed per model); the report says so in a warning box.
 
 Sign: ``diff_b_better`` = B - A for higher-is-better metrics and A - B for lower-is-better ones, so + always
@@ -243,8 +246,12 @@ def metric_fn(kind: str, metric: str, labels: np.ndarray, scores: np.ndarray) ->
     return None
 
 
+class PairingUnavailable(ValueError):
+    """The predictions cannot be paired sample by sample; the interval is withheld with this text as its reason."""
+
+
 def _split_arrays(path: Path, eval_split: str):
-    """(chains, scores, labels) of one test split from predictions.npz (multi-class extras are prefixed)."""
+    """(chains, scores, labels, residue_index or None) of one test split from predictions.npz (multi-class extras are prefixed)."""
     with np.load(path) as data:
         if f"{eval_split}_chains" in data:
             prefix = eval_split
@@ -252,30 +259,51 @@ def _split_arrays(path: Path, eval_split: str):
             prefix = "test"  # the first test split of the task (the integrity check below confirms the pairing)
         else:
             raise ValueError(f"{path} has no test predictions")
-        return (data[f"{prefix}_chains"].astype(str), data[f"{prefix}_scores"], data[f"{prefix}_labels"])
+        index = data[f"{prefix}_residue_index"] if f"{prefix}_residue_index" in data else None
+        return (data[f"{prefix}_chains"].astype(str), data[f"{prefix}_scores"], data[f"{prefix}_labels"], index)
 
 
-def _aligned(path: Path, eval_split: str, order: Optional[np.ndarray]):
-    chains, scores, labels = _split_arrays(path, eval_split)
+def _residue_keys(path: Path, chains: np.ndarray, index: Optional[np.ndarray]) -> np.ndarray:
+    """One unique key per residue row: ``<chain id>/<residue index>`` (injective, the index is an integer)."""
+    if index is None:
+        raise PairingUnavailable(
+            f"legacy per-residue predictions.npz ({'/'.join(path.parts[-4:-1])}): it has no residue index, so residues of one "
+            f"chain cannot be paired between two models (equal chain ids and labels do not prove the same row order); "
+            f"no paired interval")
+    if index.shape != chains.shape or not np.issubdtype(index.dtype, np.integer):
+        raise ValueError(f"{path}: residue index must be one integer per row (got {index.dtype} {index.shape} for "
+                         f"{chains.shape[0]} rows)")
+    keys = np.array([f"{chain}/{i}" for chain, i in zip(chains.tolist(), index.tolist())])
+    if len(set(keys.tolist())) != len(keys):
+        raise ValueError(f"{path}: (chain id, residue index) is not unique ({len(keys) - len(set(keys.tolist()))} repeated "
+                         f"keys); paired comparison is impossible")
+    return keys
+
+
+def _aligned(path: Path, eval_split: str, order: Optional[np.ndarray], sample_unit: str = "sample"):
+    """Rows of one test split in the order of ``order`` (the first model's), or in the file's own order when ``None``.
+
+    The returned ids are chain ids (``sample_unit`` "sample") or per-residue keys (``"residue"``); either way every id
+    is unique, so one row of the other model belongs to each of them.
+    """
+    chains, scores, labels, index = _split_arrays(path, eval_split)
+    if sample_unit == "residue":
+        ids, what = _residue_keys(path, chains, index), "test residues"
+    else:
+        ids, what = chains, "test chains"
+        if len(set(ids.tolist())) != len(ids):
+            raise ValueError(f"{path}: test chains repeat ids ({len(ids)} rows, {len(set(ids.tolist()))} ids), but a "
+                             f"sample of this task is one chain; only a task whose catalog entry says "
+                             f"`sample_unit: residue` may repeat an id; paired comparison is impossible")
     if order is None:
-        return chains, scores, labels
-    here, other = Counter(chains.tolist()), Counter(order.tolist())
-    if here != other:
-        only_here, only_other = sorted(here.keys() - other.keys()), sorted(other.keys() - here.keys())
-        recounted = sorted(c for c in here.keys() & other.keys() if here[c] != other[c])
-        example = f"; e.g. {recounted[0]!r}: {here[recounted[0]]} rows vs {other[recounted[0]]}" if recounted else ""
-        raise ValueError(f"{path}: test chains differ from the other model's ({len(chains)} rows / {len(here)} ids vs "
-                         f"{len(order)} rows / {len(other)} ids; {len(only_here)} ids only here, {len(only_other)} only "
-                         f"in the other, {len(recounted)} shared ids with a different row count{example}); "
-                         f"paired comparison is impossible")
-    if len(here) != len(chains):  # repeated ids (per-residue tasks): rows of one id cannot be told apart by id
-        if not np.array_equal(chains, order):
-            raise ValueError(f"{path}: test chains repeat ids (per-residue rows) and their order differs from the "
-                             f"other model's; rows of a repeated id cannot be paired by id, so paired comparison is "
-                             f"impossible")
-        return order, scores, labels
-    position = {chain: i for i, chain in enumerate(chains)}
-    index = np.array([position[chain] for chain in order])
+        return ids, scores, labels
+    position = {key: i for i, key in enumerate(ids.tolist())}
+    if set(position) != set(order.tolist()):
+        only_here, only_other = sorted(position.keys() - set(order.tolist())), sorted(set(order.tolist()) - position.keys())
+        raise ValueError(f"{path}: {what} differ from the other model's ({len(ids)} vs {len(order)} ids, "
+                         f"{len(set(position) ^ set(order.tolist()))} not shared: {len(only_here)} only here, {len(only_other)} only in "
+                         f"the other); paired comparison is impossible")
+    index = np.array([position[key] for key in order])
     return order, scores[index], labels[index]
 
 
@@ -325,6 +353,7 @@ def paired_bootstrap(rows_a: list, rows_b: list, spec: dict, *, sign: float, n_b
     if reason is not None:
         return {"ci_low": None, "ci_high": None, "n_boot_failed": None, "common_seeds": seeds, "ci_reason": reason}
     parts = _parts(first, spec)
+    sample_unit = spec.get("sample_unit", "sample")
     orders = {}
     functions = []  # per seed: (f_a, f_b) lists over parts
     for seed in seeds:
@@ -336,7 +365,11 @@ def paired_bootstrap(rows_a: list, rows_b: list, spec: dict, *, sign: float, n_b
                         "ci_reason": f"predictions.npz missing: {path}"}
             fns = []
             for part in parts:
-                chains, scores, labels = _aligned(path, part, orders.get(part))
+                try:
+                    chains, scores, labels = _aligned(path, part, orders.get(part), sample_unit)
+                except PairingUnavailable as exc:
+                    return {"ci_low": None, "ci_high": None, "n_boot_failed": None, "common_seeds": seeds,
+                            "ci_reason": str(exc)}
                 if part not in orders:
                     orders[part] = chains
                     orders[part, "labels"] = labels
