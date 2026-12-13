@@ -87,6 +87,49 @@ def test_a_result_replaces_the_label(tmp_path):
 
 # -- the missing list and the summary ---------------------------------------------------------------------
 
+_FINETUNE_CELL = {"eval_split": "test", "subset": "all", "metric": "fmax"}
+
+
+def _control_with_finetune_result(outputs):
+    _control_without_finetune(outputs)
+    write_finetune(outputs, ec_metrics(CONTROL, 0, 0.30, protocol="finetune"), random_init=True,
+                   init_fingerprint="a" * 64)
+
+
+@pytest.mark.parametrize("status", ["superseded", "invalid", "smoke"])
+def test_a_non_valid_result_is_never_reported_as_planned_or_not_run_by_report_compare_or_lookup(tmp_path, status):
+    root = _ingest(tmp_path, _control_with_finetune_result, scope=[_entry()])
+    ledger.annotate(root, {"model_key": CONTROL, "protocol_family": "finetune"}, status, "result exists, old data")
+    state = ledger_report.load_state(root)
+    markdown, rows = ledger_report.task_report(state, "ec")
+    resulted = {r["metric"] for r in state["rows"] if r["model_key"] == CONTROL and r["protocol_family"] == "finetune"}
+    cells = {r["metric"]: r["cell"] for r in rows if r["model_key"] == CONTROL and r["protocol_family"] == "finetune"}
+    assert resulted and all(cells[m] == "OLD-REVISION-ONLY" for m in resulted)  # the old result is shown as such
+    # the family ran for this model and task, so the declaration no longer holds: the rest is a real absence
+    assert all(c == "MISSING:metric-not-in-file" for m, c in cells.items() if m not in resulted)
+    assert ledger_report.PLANNED_OUT_OF_SCOPE not in markdown and ledger_report.NOT_RUN_YET not in _finetune_part(markdown)
+    result = ledger_compare.compare(state, "model_a", CONTROL, tasks=["ec"], n_boot=10)
+    only_a = [e for e in result["only_a"] if e["protocol_id"] == "finetune"]
+    assert only_a and all(e["scope_reason"] is None for e in only_a)
+    for entry in only_a:
+        if entry["metric"] in resulted:  # B has a result of this cell, only not a valid one
+            assert entry["reason"].startswith("OLD-REVISION-ONLY in B") and status in entry["reason"]
+        else:
+            assert entry["reason"] == "not in B"
+    assert ledger_report.PLANNED_OUT_OF_SCOPE not in ledger_compare.compare_markdown(state, copy.deepcopy(result))
+    assert ledger_report.lookup(state, "ec", CONTROL, "finetune", _FINETUNE_CELL)["category"] == "OLD-REVISION-ONLY"
+
+
+def test_a_superseded_cell_of_a_control_with_other_valid_cells_reads_old_revision_only(tmp_path):
+    root = _ingest(tmp_path, _control_with_finetune_result, scope=[_entry()])
+    ledger.annotate(root, {"model_key": CONTROL, "protocol_family": "finetune", "metric": "fmax"}, "superseded", "old")
+    state = ledger_report.load_state(root)
+    _, rows = ledger_report.task_report(state, "ec")
+    cells = {r["metric"]: r["cell"] for r in rows if r["model_key"] == CONTROL and r["protocol_family"] == "finetune"}
+    assert cells["fmax"] == "OLD-REVISION-ONLY"
+    assert ledger_report.lookup(state, "ec", CONTROL, "finetune", _FINETUNE_CELL)["category"] == "OLD-REVISION-ONLY"
+
+
 def _models_state(tmp_path, scope):
     def build(outputs):
         write_probe(outputs, ec_metrics("model_a", 0, 0.5))
@@ -107,7 +150,7 @@ def test_a_declared_absence_is_not_missing_and_an_unplanned_one_still_is(tmp_pat
     assert f"planned out of scope by design, ghost: {state['catalog']['scope_reasons'][REASON]}" in markdown
 
 
-def test_a_stale_partial_or_undefined_cell_is_never_taken_for_scope(tmp_path):
+def test_a_partial_or_metric_less_cell_is_never_taken_for_scope(tmp_path):
     def build(outputs):
         for seed in (0, 1):  # 2 of 3 expected seeds
             write_probe(outputs, ec_metrics("model_a", seed, 0.50, macro=False))
@@ -240,3 +283,33 @@ def test_a_cell_only_in_one_model_names_a_declared_scope_and_an_undeclared_one_s
         markdown = ledger_compare.compare_markdown(state, copy.deepcopy(result))
         legend = f"planned out of scope by design, {CONTROL}: {state['catalog']['scope_reasons'][REASON]}"
         assert (legend in markdown) == bool(scope)
+
+
+# -- one declaration never loses another --------------------------------------------------------------------
+
+def test_two_interleaved_declarations_of_different_models_keep_both(tmp_path, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    root = tmp_path / "results"
+    a_inside = threading.Event()
+    original = ledger_report._parse_scope
+
+    def slow_parse(content, catalog, path):
+        parsed = original(content, catalog, path)
+        if [e["model"] for e in content["planned_out_of_scope"]] == ["a"]:
+            a_inside.set()   # the second declaration starts while the first still holds what it read
+            time.sleep(0.5)
+        return parsed
+    monkeypatch.setattr(ledger_report, "_parse_scope", slow_parse)
+
+    def declare(model):
+        if model == "b":
+            assert a_inside.wait(timeout=10)
+        return ledger_report.declare_planned_scope(root, model, "finetune", ["ec"], REASON)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(declare, "a"), pool.submit(declare, "b")]
+        assert [f.result(timeout=30) for f in futures] == [True, True]
+    declared = yaml.safe_load((root / ledger_report.SCOPE_FILE).read_text())["planned_out_of_scope"]
+    assert {e["model"] for e in declared} == {"a", "b"}
+    assert not list(root.glob("*.partial"))

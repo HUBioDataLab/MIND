@@ -31,6 +31,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -186,31 +187,71 @@ def declare_planned_scope(root: Optional[Path], model: str, protocol_family: str
 
     The entry of (model, protocol_family) is replaced, so the file always holds the latest scope; no tasks removes it.
     The existing file and the new content are both validated before anything is written; the file is replaced
-    atomically. Without a file one is created.
+    atomically from a unique temporary sibling. The whole read, validate and replace runs under the exclusive root lock
+    of the ledger, so two declarations of different models never lose one another. Without a file one is created.
     """
     root = ledger.results_root(root)
     catalog = catalog or ledger.load_catalog()
-    load_planned_scope(root, catalog)
     path = root / SCOPE_FILE
-    content = yaml.safe_load(path.read_text()) if path.exists() else {"schema_version": 1, "planned_out_of_scope": []}
-    entries = [e for e in content["planned_out_of_scope"] if (e["model"], e["protocol_family"]) != (model, protocol_family)]
-    if tasks:
-        entries.append({"model": model, "protocol_family": protocol_family, "tasks": list(dict.fromkeys(tasks)),
-                        "reason": reason})
-    updated = {"schema_version": 1, "planned_out_of_scope": entries}
-    _parse_scope(updated, catalog, path)
-    if updated == content:
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(yaml.safe_dump(updated, sort_keys=False))
-    partial.replace(path)
+    with ledger._locked(root):  # the ledger's exclusive root lock: read, validate and replace are one step
+        load_planned_scope(root, catalog)
+        content = (yaml.safe_load(path.read_text()) if path.exists()
+                   else {"schema_version": 1, "planned_out_of_scope": []})
+        entries = [e for e in content["planned_out_of_scope"]
+                   if (e["model"], e["protocol_family"]) != (model, protocol_family)]
+        if tasks:
+            entries.append({"model": model, "protocol_family": protocol_family, "tasks": list(dict.fromkeys(tasks)),
+                            "reason": reason})
+        updated = {"schema_version": 1, "planned_out_of_scope": entries}
+        _parse_scope(updated, catalog, path)
+        if updated == content:
+            return False
+        fd, partial = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".partial")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(yaml.safe_dump(updated, sort_keys=False))
+            os.replace(partial, path)
+        except BaseException:
+            Path(partial).unlink(missing_ok=True)
+            raise
     return True
 
 
 def planned_scope(state: dict, task: str, model: str, protocol_family: Optional[str]) -> Optional[str]:
     """Reason key when the results root declares this (model, family, task) planned out of scope, else None."""
     return state["planned_scope"].get((model, protocol_family, task))
+
+
+OLD_REVISION_ONLY = "OLD-REVISION-ONLY"
+
+
+def result_rows_of_any_status(state: dict, task: str, model: str, *, protocol_family: Optional[str] = None,
+                              protocol_id: Optional[str] = None, cell: Optional[tuple] = None) -> list:
+    """Ledger rows of ``model`` on ``task`` of any status (valid, superseded, invalid, smoke), narrowed by the given
+    protocol family, protocol id and (eval_split, subset, metric) cell."""
+    return [r for r in state["rows"] if r["task"] == task and r["model_key"] == model
+            and (protocol_family is None or r["protocol_family"] == protocol_family)
+            and (protocol_id is None or r["protocol_id"] == protocol_id)
+            and (cell is None or (r["eval_split"], r["subset"], r["metric"]) == tuple(cell))]
+
+
+def absence_of_valid_cell(state: dict, task: str, model: str, protocol_family: Optional[str], *,
+                          protocol_id: Optional[str] = None, cell: Optional[tuple] = None) -> tuple:
+    """The one decision of the task table, ``ds-compare`` and ``lookup`` for a cell without a valid result:
+    ``(statuses, planned_reason, family_ran)``.
+
+    ``statuses``: the sorted statuses of the ledger rows of this very cell (superseded, invalid, smoke, old data
+    revision); when there are any, the cell is ``OLD_REVISION_ONLY``. ``family_ran``: the model has a row of any status
+    for this task and protocol family. A declaration says the family was not scheduled for the model and task, so it
+    holds only while ``family_ran`` is False; ``planned_reason`` is then the declared reason key, else None. A result of
+    any status therefore never reads as a planned absence, and a cell it lacks is a real absence. The caller has
+    already established that the cell has no valid result."""
+    in_family = result_rows_of_any_status(state, task, model, protocol_family=protocol_family)
+    statuses = sorted({r["status"] for r in in_family
+                       if (protocol_id is None or r["protocol_id"] == protocol_id)
+                       and (cell is None or (r["eval_split"], r["subset"], r["metric"]) == tuple(cell))})
+    family_ran = bool(in_family)
+    return statuses, (None if family_ran else planned_scope(state, task, model, protocol_family)), family_ran
 
 
 def scope_legend(state: dict, used: set) -> list:
@@ -506,12 +547,16 @@ def task_report(state: dict, task: str) -> tuple[str, list]:
                 if cell in code_missing:
                     text, stats = "NO-CODE", None
                 elif model in not_run:
-                    reason = planned_scope(state, task, model, section["protocol_family"])
-                    text, stats = (PLANNED_OUT_OF_SCOPE, None) if reason else (NOT_RUN_YET, None)
+                    statuses, reason, family_ran = absence_of_valid_cell(
+                        state, task, model, section["protocol_family"], protocol_id=section["protocol_id"], cell=cell)
+                    text, stats = (OLD_REVISION_ONLY if statuses else PLANNED_OUT_OF_SCOPE if reason
+                                   else "MISSING:metric-not-in-file" if family_ran else NOT_RUN_YET), None
                     if reason:
                         scope_used.add((model, reason))
                 elif not cell_rows:
-                    text, stats = "MISSING:metric-not-in-file", None
+                    old_result = result_rows_of_any_status(state, task, model, protocol_id=section["protocol_id"],
+                                                           cell=cell)  # as lookup: a non-valid result is not absence
+                    text, stats = (OLD_REVISION_ONLY if old_result else "MISSING:metric-not-in-file"), None
                 else:
                     stats = cell_stats(cell_rows)
                     text = format_cell(stats)
@@ -659,10 +704,8 @@ def lookup(state: dict, task: str, model: str, protocol: str, cell: dict) -> dic
             category = f"MISSING:seeds {best['n_rows']}/{best['expected']}"
         text = format_cell(best) if len(found) == 1 else f"MULTIPLE-SETTINGS({len(found)}): see tasks/{task}.md"
         return {"category": category, "text": text, "filled": best["mean"] is not None}
-    matching_any = [r for r in state["rows"] if r["task"] == task and r["model_key"] == model
-                    and r["protocol_id"] == protocol and (r["eval_split"], r["subset"], r["metric"]) == key]
-    if matching_any:
-        category = "OLD-REVISION-ONLY"
+    if result_rows_of_any_status(state, task, model, protocol_id=protocol, cell=key):
+        category = OLD_REVISION_ONLY
     elif candidates:
         category = "MISSING:metric-not-in-file"
     elif (task, model) in state["embedding_sets"]:
@@ -671,7 +714,8 @@ def lookup(state: dict, task: str, model: str, protocol: str, cell: dict) -> dic
         category = "MISSING:model-not-in-ledger"
     else:
         category = "MISSING:not-run"
-    reason = (planned_scope(state, task, model, _protocol_family(protocol)) if category in _ABSENT_CATEGORIES else None)
+    reason = (absence_of_valid_cell(state, task, model, _protocol_family(protocol), protocol_id=protocol, cell=key)[1]
+              if category in _ABSENT_CATEGORIES else None)
     if reason:  # declared by the results root: a planned absence, neither missing nor counted as expected
         return {"category": None, "text": PLANNED_OUT_OF_SCOPE, "filled": False, "planned": reason}
     return {"category": category, "text": category, "filled": False}

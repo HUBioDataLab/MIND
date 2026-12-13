@@ -549,8 +549,10 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
 - Append-only: `MANIFEST.json` holds each file's line count and sha256; an edit outside the module stops every
   write and `verify`. Writes hold an exclusive `flock`. Re-ingesting a file (same metrics and config sha256) adds nothing.
   One model name with two checkpoint hashes is an error; so is one name recorded as both a pretrained model and a
-  random-init control. Both refusals (ingest and report, and the `ds-run` plan) are global and name the source metrics
-  files of each side, the first three of each in sorted order and the count of the others.
+  random-init control. Both refusals (ingest and report, and the `ds-run` plan) are global. Ingest and report name the
+  source metrics files of both kinds; the `ds-run` plan names only the files the ledger already holds for the colliding
+  name, because the new run has no metrics file yet. Each list shows the first three files in sorted order and the count
+  of the others.
 - Reports (`reports/`, regenerated): `tasks/<task>.md|csv` (one "Setting" section per comparable setting: protocol,
   pooling, data revision and fingerprint, settings hash; superseded rows excluded), `timeline/<task>.md|csv` (all
   statuses), `summary.md` (primary metric per task, counts of required / computed / missing cells),
@@ -567,8 +569,13 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   `reason` is a key of `scope_reasons` in `ledger_catalog.yaml`, where the written reason lives. A declared cell without
   any result reads `planned out of scope by design` in the task tables, `summary.md` and `ds-compare` ("Cells only in"),
   with the reason as a legend line; it is listed in its own section of `missing_cells.md` and is neither missing nor
-  expected. Stale (`OLD-REVISION-ONLY`), partial (`MISSING:seeds`), undefined and unavailable cells, and every cell of an
-  undeclared model, task or family, are reported with their own status; a result always replaces the label. The file is checked on
+  expected. A declaration says the family was not scheduled for the model and task, so it holds only while the model has no
+  ledger row of any status (superseded, invalid, smoke, old data revision) for that task and family. Once one exists, no
+  cell of it reads planned: a cell with a result of its own reads `OLD-REVISION-ONLY` and the others are real absences
+  (`MISSING:metric-not-in-file`, `not in <side>`). The task tables read `OLD-REVISION-ONLY`, `ds-compare` reads `OLD-REVISION-ONLY in <side> (no valid result;
+  status ...)` and `lookup` reports the same category (one shared decision, `absence_of_valid_cell`). Partial
+  (`MISSING:seeds`), undefined and unavailable cells, and every cell of an undeclared model, task or family, are reported
+  with their own status; a valid result replaces the label. Declarations are written under the ledger's root lock. The file is checked on
   every report: a wrong shape, a family other than the two, an unknown reason key or a repeated (model, family) is an
   error (a task this checkout does not know is kept without effect). Write it with
   `python -m downstream.ledger_report declare-scope --model <m> --protocol-family <f> --tasks <t> ... --reason <key>`

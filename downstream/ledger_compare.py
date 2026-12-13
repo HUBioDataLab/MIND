@@ -524,10 +524,15 @@ def compare(state: dict, a: str, b: str, *, tasks: Optional[list] = None, n_boot
             if (k[0], k[2], k[9], k[10], k[11]) in loose:
                 reason, scope = ("different setting (pooling / data revision / data fingerprint / protocol settings "
                                  "differ)"), None
-            elif scope := ledger_report.planned_scope(state, k[0], absent_model, k[1]):
-                reason = f"{ledger_report.PLANNED_OUT_OF_SCOPE} in {name}"  # declared, so not a missing result
             else:
-                reason = f"not in {name}"
+                statuses, scope, _ = ledger_report.absence_of_valid_cell(
+                    state, k[0], absent_model, k[1], protocol_id=k[2], cell=(k[9], k[10], k[11]))
+                if statuses:  # a superseded / invalid / smoke result exists: neither an absence nor a scope
+                    reason = f"{ledger_report.OLD_REVISION_ONLY} in {name} (no valid result; status {', '.join(statuses)})"
+                elif scope:
+                    reason = f"{ledger_report.PLANNED_OUT_OF_SCOPE} in {name}"  # declared, so not a missing result
+                else:
+                    reason = f"not in {name}"
             return {"task": k[0], "protocol_id": k[2], "pooling": k[3], "data_revision": k[4], "eval_split": k[9],
                     "subset": k[10], "metric": k[11], "reason": reason, "scope_reason": scope}
         return [entry(k) for k in sorted(set(mine) - set(other), key=str)]
