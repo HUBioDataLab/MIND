@@ -539,7 +539,9 @@ def run(args: argparse.Namespace) -> list:
                 (out / "coverage.json").write_text(json.dumps(coverage, indent=1))
             save_predictions(out / "predictions.npz", kind,
                              test_chains={n: (splits[n].row_chains if per_residue else splits[n].chains) for n in test_splits},
-                             test_labels=test_labels, test_scores=test_scores, val_scores=scores[val_split])
+                             test_labels=test_labels, test_scores=test_scores, val_scores=scores[val_split],
+                             test_residue_index=({n: splits[n].row_residue_index for n in test_splits}
+                                                 if per_residue else None))
             torch.save({"state_dict": best["head"], "head": settings["head"], "in_dim": int(mean.shape[0]),
                         "feature_mean": mean, "feature_std": std,
                         **({"target_mean": scale[0], "target_std": scale[1]} if scale is not None else {})},

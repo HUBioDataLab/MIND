@@ -291,6 +291,9 @@ def test_processing_counts_every_loss_and_labels_the_structure_residues(processe
     assert split.chains == ["1ABC-A", "2DEF-A"] and len(split.labels) == 25 == len(split.row_chains)
     assert [int((labels >= 0).sum()) for labels in split.sample_labels] == [16, 9]
     assert split.sample_labels[0].tolist()[1] == -1          # the mismatching residue is kept as context, unlabelled
+    # residue index = position among the kept structure residues of the chain; the unlabelled residue 1 has no row
+    assert split.row_residue_index.tolist() == [0] + list(range(2, 17)) + list(range(9)) and split.row_residue_index.dtype == np.int64
+    assert len(set(zip(split.row_chains.tolist(), split.row_residue_index.tolist()))) == len(split.labels)
     assert len(split.sample_labels[1]) == 9 and bool((split.sample_labels[1] >= 0).all())   # the backbone-less residue is gone
     ss8 = load_task("ss_q8").ProcessedSplit(dataset.processed_dir(config) / "cb513.pt")
     assert ss8.classes == list("GHIBESTL") and split.classes == list("HEC")
@@ -397,7 +400,7 @@ def test_accuracy_and_macro_f1_match_scikit_learn():
 # Probe and fine-tune on CPU
 # ---------------------------------------------------------------------------------------------------------
 
-def synthetic_embeddings(root: Path, task: str, model_id: str, label_set: str, *, rows=60, dim=8):
+def synthetic_embeddings(root: Path, task: str, model_id: str, label_set: str, *, rows=60, dim=8, residue_index=False):
     rng = np.random.default_rng(7)
     classes = len(M.LABEL_SETS[label_set])
     for split in SPLITS:
@@ -410,7 +413,8 @@ def synthetic_embeddings(root: Path, task: str, model_id: str, label_set: str, *
                     "masked_residues": 0}
         path = embeddings_path(task, model_id, split, root=root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(path, chains=np.array([f"c{i // 10}" for i in range(rows)]), labels=labels, emb_ca=features)
+        np.savez(path, chains=np.array([f"c{i // 10}" for i in range(rows)]), labels=labels, emb_ca=features,
+                 **({"residue_index": np.arange(rows) % 10} if residue_index else {}))
         path.with_suffix(".json").write_text(json.dumps({"coverage": coverage, "split": split}))
 
 
@@ -427,6 +431,19 @@ def test_probe_trains_per_residue_and_marks_the_subset(tmp_path, task, label_set
     coil = 10   # synthetic coverage: every one of the 10 lost residues is coil
     assert block["accuracy_all_residues_coil_fallback"] == pytest.approx((block["accuracy"] * 60 + coil) / 70)
     assert json.loads((seed_dir / "coverage.json").read_text())["cb513"]["evaluated_residues"] == 60
+
+
+def test_probe_stores_the_residue_index_of_its_embeddings_and_stays_silent_without_one(tmp_path):
+    synthetic_embeddings(tmp_path / "indexed", "ss_q3", "m", "ss3", residue_index=True)
+    synthetic_embeddings(tmp_path / "legacy", "ss_q3", "m", "ss3")
+    for name in ("indexed", "legacy"):
+        root = tmp_path / name
+        assert probe.main(["--task", "ss_q3", "--model-id", "m", "--head", "linear", "--seeds", "0", "--outputs-root", str(root)]) == 0
+    stored = np.load(next((tmp_path / "indexed" / "downstream" / "ss_q3").rglob("predictions.npz")))
+    assert {"test_residue_index", "ts115_residue_index", "casp12_residue_index"} <= set(stored.files)
+    assert stored["test_residue_index"].tolist() == (np.arange(60) % 10).tolist()
+    legacy = np.load(next((tmp_path / "legacy" / "downstream" / "ss_q3").rglob("predictions.npz")))
+    assert not [name for name in legacy.files if name.endswith("residue_index")]
 
 
 def test_ledger_ingests_the_per_residue_blocks(tmp_path):
@@ -459,6 +476,7 @@ def test_finetune_runs_per_residue_on_the_synthetic_splits(monkeypatch, tmp_path
     predictions = np.load(directories[0] / "predictions.npz")
     assert predictions["test_scores"].shape == (25, 3 if task == "ss_q3" else 8)
     assert predictions["test_chains"].tolist().count("1ABC-A") == 16
+    assert predictions["test_residue_index"].tolist() == [0] + list(range(2, 17)) + list(range(9))  # unique key with the chain id
     assert (directories[0] / "coverage.json").exists()
 
 

@@ -397,6 +397,14 @@ class SSProcessedSplit:
         labelled = [(labels[labels >= 0], int(chain)) for labels, chain in zip(self.sample_labels, self.sample_chain)]
         self.labels = (torch.cat([l for l, _ in labelled]).numpy() if labelled else np.zeros(0, dtype=np.int64))
         self.row_chains = np.array([self.chains[c] for l, c in labelled for _ in range(len(l))])
+        # Index of each labelled row's residue among the kept structure residues of its chain (windows of one chain
+        # follow each other), so (row_chains, row_residue_index) is a unique key of the row, stored in predictions.npz.
+        offsets, indices = {}, []
+        for labels, chain, count in zip(self.sample_labels, self.sample_chain.tolist(), self.sample_residues.tolist()):
+            start = offsets.get(chain, 0)
+            offsets[chain] = start + count
+            indices.append(start + np.flatnonzero((labels >= 0).numpy()))
+        self.row_residue_index = np.concatenate(indices).astype(np.int64) if indices else np.zeros(0, dtype=np.int64)
         self.coverage = payload["qc"]["coverage"]
         if self.coverage["evaluated_residues"] != len(self.labels) or self.coverage["evaluated_chains"] != len(self.chains):
             raise ValueError(f"{self.path}: coverage record disagrees with the stored labels")

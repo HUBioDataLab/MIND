@@ -521,8 +521,19 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   `tasks/` or `timeline/` directory is refused. `reports/tasks` and `reports/timeline` are therefore a reserved
   namespace of this tool.
 - `ledger_compare`: cell-by-cell A vs B with probe-seed std, a paired bootstrap interval over `predictions.npz` (chains
-  aligned by id; each seed's predictions must reproduce the ledger value) and the unmeasured pretraining-seed noise
-  stated in a warning box, plus the expected number of chance "differences". Every row of a compared cell must be in
+  aligned by id, which must be unique in each file; each seed's predictions must reproduce the ledger value) and the
+  unmeasured pretraining-seed noise
+  stated in a warning box, plus the expected number of chance "differences". Per-residue tasks are the only exception to
+  unique ids: the catalog marks `ss_q3` and `ss_q8` with `sample_unit: residue` (one `predictions.npz` row per residue,
+  the chain id repeats) and only then may an id repeat. Rows are paired by the unique key (chain id,
+  `<split>_residue_index`) and the bootstrap resamples residues, not chains. The residue index (the residue's position
+  among the kept structure residues of its chain) is stored by `embed.py` (`residue_index` in the embeddings file),
+  `probe.py` and `finetune.py` (`test_residue_index`, `ts115_residue_index`, `casp12_residue_index`). A `predictions.npz` written without it carries only the chain id per residue: two residues
+  of one chain with the same label can be swapped in one file without any change of the id sequence, the labels or the
+  accuracy, so the order cannot be verified from the file, and the comparison gives the point estimates and the seed
+  std but no paired interval (reason in the report: "legacy per-residue predictions.npz"). Re-running the probe or fine-tune of
+  a model (`embed` first for the probe) writes the index; a legacy file is never rewritten.
+  Every row of a compared cell must be in
   the catalog unit; `LEGACY_UNIT_LABELS` in `ledger_compare.py` lists the stored labels read as a catalog unit
   (`mn_qm9` MAE/RMSE rows labelled `native` hold Hartree values), in the comparison only.
   Output: `reports/compare/<A>__vs__<B>.md|csv` for a run over all tasks; a run restricted with `TASKS=...` writes
