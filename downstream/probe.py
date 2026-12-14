@@ -279,6 +279,23 @@ def load_residue_index(path: Path) -> Optional[np.ndarray]:
         return data["residue_index"] if "residue_index" in data else None
 
 
+def _checked_residue_index(values, where: str) -> np.ndarray:
+    """``values`` as int64 after checking that every entry is a finite, integral, non-negative number that int64 holds."""
+    array = np.asarray(values)
+    if array.dtype.kind not in "iuf":
+        raise ValueError(f"{where}: residue index must be numeric, got dtype {array.dtype}")
+    if array.dtype.kind == "f":
+        if not np.isfinite(array).all():
+            raise ValueError(f"{where}: residue index holds {int((~np.isfinite(array)).sum())} non-finite value(s)")
+        if (array != np.floor(array)).any():
+            raise ValueError(f"{where}: residue index holds non-integral value(s)")
+    if array.size and (array < 0).any():
+        raise ValueError(f"{where}: residue index holds {int((array < 0).sum())} negative value(s)")
+    if array.size and int(array.max()) >= 2 ** 63:
+        raise ValueError(f"{where}: residue index holds value(s) beyond the int64 range")
+    return array.astype(np.int64)
+
+
 def save_predictions(path: Path, kind: str, *, test_chains: Dict[str, list], test_labels: Dict[str, np.ndarray],
                      test_scores: Dict[str, np.ndarray], val_scores: np.ndarray,
                      test_residue_index: Optional[Dict[str, np.ndarray]] = None) -> None:
@@ -306,8 +323,8 @@ def save_predictions(path: Path, kind: str, *, test_chains: Dict[str, list], tes
         for name in names:
             if len(test_residue_index[name]) != len(test_chains[name]):
                 raise ValueError(f"{name}: {len(test_residue_index[name])} residue indices for {len(test_chains[name])} rows")
-        indices = {f"{'test' if name == names[0] else name}_residue_index": np.asarray(test_residue_index[name], dtype=np.int64)
-                   for name in names}
+        indices = {f"{'test' if name == names[0] else name}_residue_index":
+                   _checked_residue_index(test_residue_index[name], f"{name} residue index") for name in names}
     extra = {f"{name}_{field}": value for name in names[1:] for field, value in (
         ("chains", np.array(test_chains[name])), ("scores", test_scores[name].astype(np.float32)),
         ("labels", test_labels[name]))}

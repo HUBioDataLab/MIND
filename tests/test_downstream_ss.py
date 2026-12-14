@@ -446,6 +446,37 @@ def test_probe_stores_the_residue_index_of_its_embeddings_and_stays_silent_witho
     assert not [name for name in legacy.files if name.endswith("residue_index")]
 
 
+def _save_with_residue_index(path, index):
+    probe.save_predictions(path, "multiclass", test_chains={"test": ["c0", "c0", "c0"]},
+                           test_labels={"test": np.array([0, 1, 2])}, test_scores={"test": np.eye(3, dtype=np.float32)},
+                           val_scores=np.eye(3, dtype=np.float32), test_residue_index={"test": index})
+
+
+@pytest.mark.parametrize("index,message", [
+    (np.array([0.0, np.nan, 2.0]), "non-finite"),
+    (np.array([0.0, np.inf, 2.0]), "non-finite"),
+    (np.array([0.0, 1.5, 2.0]), "non-integral"),
+    (np.array([0, -1, 2]), "negative"),
+    (np.array([0.0, -1.0, 2.0]), "negative"),
+    (np.array([0.0, 2.0 ** 70, 2.0]), "int64 range"),
+    (np.array([0, 2 ** 63, 2], dtype=np.uint64), "int64 range"),
+    (np.array(["0", "1", "2"]), "numeric"),
+])
+def test_a_malformed_residue_index_is_refused_before_it_is_stored(tmp_path, index, message):
+    path = tmp_path / "predictions.npz"
+    with pytest.raises(ValueError, match=message):
+        _save_with_residue_index(path, index)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("index", [np.array([0, 5, 2]), np.array([0.0, 5.0, 2.0]), np.array([0, 5, 2], dtype=np.uint8)])
+def test_a_valid_residue_index_is_stored_as_int64_whatever_its_numeric_dtype(tmp_path, index):
+    path = tmp_path / "predictions.npz"
+    _save_with_residue_index(path, index)
+    stored = np.load(path)["test_residue_index"]
+    assert stored.dtype == np.int64 and stored.tolist() == [0, 5, 2]
+
+
 def test_ledger_ingests_the_per_residue_blocks(tmp_path):
     synthetic_embeddings(tmp_path, "ss_q3", "m", "ss3")
     probe.main(["--task", "ss_q3", "--model-id", "m", "--head", "linear", "--seeds", "0", "--outputs-root", str(tmp_path)])

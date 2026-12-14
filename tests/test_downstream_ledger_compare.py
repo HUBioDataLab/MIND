@@ -617,6 +617,18 @@ def test_a_duplicate_residue_key_is_an_error(tmp_path):
         ledger_compare._aligned(path, "test", None, "residue")
 
 
+def test_a_negative_residue_index_is_an_error_even_when_the_keys_are_unique(tmp_path):
+    chains, labels, scores = _residues()
+    index = _residue_index(chains)
+    index[3] = -1
+    path = _residue_predictions(tmp_path / "p.npz", chains, scores, labels, index)
+    with pytest.raises(ValueError, match=r"residue index holds 1 negative value"):
+        ledger_compare._aligned(path, "test", None, "residue")
+    rows_a, rows_b = _residue_rows(tmp_path, scores, scores, chains, labels, index_a=index, index_b=index)
+    with pytest.raises(ValueError, match="negative value"):
+        ledger_compare.paired_bootstrap(rows_a, rows_b, RESIDUE, sign=1.0, n_boot=20, rng_seed=0)
+
+
 def test_a_different_residue_set_is_counted(tmp_path):
     chains, labels, scores = _residues()
     index = _residue_index(chains)

@@ -273,6 +273,9 @@ def _residue_keys(path: Path, chains: np.ndarray, index: Optional[np.ndarray]) -
     if index.shape != chains.shape or not np.issubdtype(index.dtype, np.integer):
         raise ValueError(f"{path}: residue index must be one integer per row (got {index.dtype} {index.shape} for "
                          f"{chains.shape[0]} rows)")
+    if index.size and (index < 0).any():
+        raise ValueError(f"{path}: residue index holds {int((index < 0).sum())} negative value(s); a residue index is "
+                         f"the position in its chain and cannot be negative")
     keys = np.array([f"{chain}/{i}" for chain, i in zip(chains.tolist(), index.tolist())])
     if len(set(keys.tolist())) != len(keys):
         raise ValueError(f"{path}: (chain id, residue index) is not unique ({len(keys) - len(set(keys.tolist()))} repeated "
