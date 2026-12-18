@@ -5,6 +5,7 @@
     python -m downstream.embed --task npass_ptp1b --model current_best --device cuda:0 --split-tag seed0
     python -m downstream.embed --task rnalig_robin --model current_best --device cuda:0 --split-tag random
     python -m downstream.embed --task ec --model current_best --random-init --device cuda:0
+    python -m downstream.embed --task ec --model current_best --layer-depths --device cuda:0
     python -m downstream.embed --task ec --model esm2_t12_35M_UR50D --hf-cache-dir DIR --device cuda:0
     python -m downstream.embed --task ec --model saprot_650m_pdb --hf-cache-dir DIR --device cuda:0
 
@@ -19,6 +20,11 @@ and writes ``<tag>.<split>.npz``; LBA writes ``<split tag>.<representation>.<spl
 ``--split-tag`` (one of its fixed splits), writes ``<tag>.<split>.npz`` and embeds the distinct RNA graphs and ligand graphs
 of the split once each; the stored feature of a pair is ``[r, l, r*l]`` (``pair_rna_index`` / ``pair_ligand_index`` name the
 entities).
+
+``--layer-depths`` (diagnostic, MIND encoders, plain per-chain tasks) stores ``mean_atoms`` and the same mean over atoms at every
+ESA depth, ``mean_atoms_d0`` (block input) .. ``mean_atoms_d<L>`` (``downstream.common.encoder.BlockStateCapture``; the last
+depth equals ``mean_atoms``), from one forward pass; probe a depth with ``downstream.probe --pooling mean_atoms_d<k>``.
+Depth embeddings are not ledger cells: use a separate ``--outputs-root`` and never ingest it into the ledger.
 """
 
 from __future__ import annotations
@@ -58,11 +64,19 @@ def batches_by_atoms(split, model_config, *, seed: int, max_atoms: int):
 
 
 def embed_split_mind(model, split, device, *, seed: int, poolings: Sequence[str],
-                     max_atoms: int) -> Dict[str, np.ndarray]:
-    """Chain embeddings ``{pooling: [num_chains, D]}`` for one processed split."""
+                     max_atoms: int, layer_depths: bool = False) -> Dict[str, np.ndarray]:
+    """Chain embeddings ``{pooling: [num_chains, D]}`` for one processed split.
+
+    ``layer_depths`` (off by default) makes ``poolings`` the names of ``mind_encoder.layer_pooling_names``: the mean over
+    atoms of the standard read-out and of every ESA depth, from one forward pass per batch."""
     per_sample = {mode: [None] * len(split) for mode in poolings}
     for indices, samples in batches_by_atoms(split, model.config, seed=seed, max_atoms=max_atoms):
-        pooled = mind_encoder.embed_batch(model, samples, device, poolings)
+        if layer_depths:
+            pooled = mind_encoder.embed_batch_depths(model, samples, device)
+            if sorted(pooled) != sorted(poolings):
+                raise ValueError(f"layer-wise embedding returned {sorted(pooled)}, expected {sorted(poolings)}")
+        else:
+            pooled = mind_encoder.embed_batch(model, samples, device, poolings)
         for mode, values in pooled.items():
             for row, index in enumerate(indices):
                 per_sample[mode][index] = values[row].numpy()
@@ -146,6 +160,8 @@ def main(argv=None) -> int:
                         help="LBA: identity30 (default) | identity60; NPASS: seed<k> (required); RNA-ligand: one of "
                              "random | rna | mol | both (required)")
     parser.add_argument("--representation", default=None, help="LBA only: joint (default) | separate")
+    parser.add_argument("--layer-depths", action="store_true",
+                        help="diagnostic: also store the mean_atoms embedding at every ESA depth (mean_atoms_d0..d<L>)")
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("--threads must be at least 1")
@@ -167,6 +183,10 @@ def main(argv=None) -> int:
     if args.split_tag and args.task != "lba" and not replicated and not getattr(task, "SPLIT_TAGGED", False):
         parser.error("--split-tag applies to the lba task, to tasks with fixed split tags and to tasks with one split "
                      "per seed only")
+    if args.layer_depths and (args.model in saprot.SAPROT_MODELS or args.model in esm2.ESM2_MODELS or pair or per_residue
+                              or args.task == "lba"):
+        parser.error("--layer-depths applies to MIND snapshots on plain per-chain tasks only (no ESM-2 / SaProt, pair, "
+                     "per-residue or lba tasks)")
     ProcessedSplit = task.ProcessedSplit
     split_kwargs, embedding_prefix = {}, ""
     if replicated:
@@ -237,10 +257,16 @@ def main(argv=None) -> int:
         if args.random_init:
             model_id += RANDOM_INIT_SUFFIX + (f"_s{args.init_seed}" if args.init_seed else "")
         poolings = list(config["embedding"]["poolings"])
+        if args.layer_depths:
+            poolings = mind_encoder.layer_pooling_names(model)
         if args.task == "lba" and representation == "separate":
             poolings = list(config["embedding"]["poolings_separate"])
         provenance.update(model_ref=args.model, snapshot=resolved.model_id, sha256=resolved.card["sha256"],
                           random_init=args.random_init, init_seed=args.init_seed)
+        if args.layer_depths:
+            provenance.update(layer_depths=True, esa_blocks=len(model.esa_backbone.encoder),
+                              layer_depth_definition="depth 0 = ESA input rows X; depth k = block_k output + X "
+                                                     "(the model read-out enc + X on an encoder cut after block k)")
         if args.random_init:
             provenance["init_fingerprint"] = mind_encoder.init_fingerprint(model)
             check_sibling_init_fingerprints(args.task, model_id, embedding_prefix, config["splits"],
@@ -284,7 +310,8 @@ def main(argv=None) -> int:
                                 "label_set": split.label_set, "rows": len(split.labels)}
         else:
             arrays = embed_split_mind(model, split, device, seed=seed, poolings=poolings,
-                                      max_atoms=int(config["embedding"]["max_atoms_per_batch"]))
+                                      max_atoms=int(config["embedding"]["max_atoms_per_batch"]),
+                                      layer_depths=args.layer_depths)
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out, chains=split.row_chains if per_residue else np.array(split.chains), labels=np.asarray(split.labels),
                  **({"residue_index": split.row_residue_index} if per_residue else {}),  # unique row key with the chain id

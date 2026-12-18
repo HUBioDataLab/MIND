@@ -23,6 +23,7 @@ from typing import Dict, Iterable, List
 
 import torch
 from torch_geometric.data import Batch, Data
+from torch_geometric.utils import to_dense_batch
 
 from core.pretraining_model import PretrainingESAModel
 from downstream.common.graph_builder import MASK_TOKEN
@@ -241,3 +242,138 @@ def embed_batch(model: PretrainingESAModel, samples: List[Data], device, modes=P
     batch = collate(samples).to(device)
     node_embeddings, pool_mask = encode(model, batch)
     return {mode: value.cpu() for mode, value in pool(node_embeddings, batch, pool_mask, modes).items()}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Layer-wise read-out (diagnostic, off by default): the mean_atoms embedding after every ESA block.
+# ---------------------------------------------------------------------------------------------------------
+
+LAYER_POOLING = "mean_atoms"
+
+
+def depth_pooling_name(depth: int) -> str:
+    """Name of the pooling that stores the depth-``depth`` embedding (``mean_atoms_d<depth>``)."""
+    return f"{LAYER_POOLING}_d{int(depth)}"
+
+
+class BlockStateCapture:
+    """Context manager that records the ESA block states of ONE ``model(batch)`` call through forward hooks.
+
+    Hooks sit on ``model.esa_backbone`` (its input rows ``X``) and on every block of ``model.esa_backbone.encoder``
+    (``nn.Sequential`` of the M/S layers). They only read tensors: the forward result is unchanged, and every hook is
+    removed on exit (also after an exception). Nothing is registered unless this context is entered.
+
+    ``node_states`` returns the depth states, each in the compact ESA row layout ``[Nc, D]``:
+
+    * depth 0     = ``X``, the input rows of the first block (``mlp_norm(node_mlp(atom embedding))``);
+    * depth k 1..L = ``block_k(...) + X``, i.e. the model's own read-out (``enc + X`` in ``ESA.forward``, the tensor every
+      pretraining head and every downstream task reads) applied to an encoder truncated after block k.
+
+    Depth L (L = number of blocks, 6 for the 30M models) is therefore the existing embedding, term for term.
+    """
+
+    def __init__(self, model: PretrainingESAModel):
+        esa = getattr(model, "esa_backbone", None)
+        if esa is None or not isinstance(getattr(esa, "encoder", None), torch.nn.Sequential):
+            raise ValueError("layer-wise read-out needs model.esa_backbone.encoder (nn.Sequential of ESA blocks)")
+        if hasattr(esa, "out_proj"):
+            raise ValueError("layer-wise read-out does not support an ESA with out_proj (dim_pma != hidden_dims[0])")
+        if len(esa.encoder) == 0:
+            raise ValueError("model.esa_backbone.encoder has no block")
+        self.esa = esa
+        self.blocks = list(esa.encoder)
+        self._handles: list = []
+        self._input = None
+        self._kwargs: dict = {}
+        self._outputs: list = []
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.blocks)
+
+    def __enter__(self) -> "BlockStateCapture":
+        if self._handles:
+            raise RuntimeError("BlockStateCapture is already active")
+        self._input, self._kwargs, self._outputs = None, {}, []
+
+        def on_input(module, args, kwargs):
+            if self._input is not None:
+                raise RuntimeError("the ESA backbone ran twice inside one BlockStateCapture")
+            self._input = args[0] if args else kwargs["X"]
+            self._kwargs = kwargs
+
+        def on_block(module, args, output):
+            self._outputs.append(output[0])
+
+        self._handles.append(self.esa.register_forward_pre_hook(on_input, with_kwargs=True))
+        for block in self.blocks:
+            self._handles.append(block.register_forward_hook(on_block))
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles = []
+
+    def node_states(self) -> List[torch.Tensor]:
+        """``[depth 0 .. depth L]`` states as ``[Nc, D]`` tensors in compact node order (one per depth)."""
+        if self._input is None or len(self._outputs) != len(self.blocks):
+            raise RuntimeError(f"captured {len(self._outputs)} block outputs for {len(self.blocks)} blocks "
+                               f"(input captured: {self._input is not None}); run model(batch) inside the context")
+        states = [self._input] + [out + self._input for out in self._outputs]
+        if states[0].dim() == 2:  # packed rows [T, D]: already in compact node order
+            return states
+        batch_mapping, num_max_items = self._kwargs["batch_mapping"], self._kwargs["num_max_items"]
+        _, dense_index = to_dense_batch(torch.zeros(batch_mapping.numel(), 1, device=batch_mapping.device),
+                                        batch_mapping, fill_value=0, max_num_nodes=num_max_items)
+        return [state[dense_index] for state in states]
+
+
+def encode_depths(model: PretrainingESAModel, batch: Batch):
+    """``(final_node_embeddings, depth_states, pool_mask)``: the normal ``encode`` result plus the state of every depth.
+
+    ``depth_states[k]`` is a full-index ``[N, D]`` float32 tensor like ``final_node_embeddings`` (active nodes filled
+    from the compact ESA rows, other rows zero; those rows are never pooled).
+    """
+    batch = prepare_encoder_batch(batch)
+    device = batch.z.device
+    with BlockStateCapture(model) as capture:
+        with autocast_for(model, device):
+            _, node_embeddings = model(batch)
+        compact_states = capture.node_states()
+    compact_to_full = torch.where(batch.active_node_mask)[0]  # == graph_view.compact_to_full (virtual_slot_graph.py)
+    depth_states = []
+    for state in compact_states:
+        if state.size(0) != compact_to_full.numel():
+            raise ValueError(f"captured {state.size(0)} ESA rows, expected {compact_to_full.numel()} active nodes")
+        full = state.new_zeros((int(batch.z.numel()), state.size(-1)))
+        full.index_copy_(0, compact_to_full, state)
+        depth_states.append(full.float())
+    pool_mask = batch.active_node_mask & ~batch.mlm_mask
+    return node_embeddings.float(), depth_states, pool_mask
+
+
+def layer_pooling_names(model: PretrainingESAModel) -> List[str]:
+    """``["mean_atoms", "mean_atoms_d0", ..., "mean_atoms_d<L>"]`` for this model (L = number of ESA blocks)."""
+    blocks = len(model.esa_backbone.encoder)
+    return [LAYER_POOLING] + [depth_pooling_name(depth) for depth in range(blocks + 1)]
+
+
+@torch.no_grad()
+def embed_batch_depths(model: PretrainingESAModel, samples: List[Data], device) -> Dict[str, torch.Tensor]:
+    """``mean_atoms`` embedding at every depth (one forward pass), plus the standard ``mean_atoms`` (float32, CPU).
+
+    The last depth must equal the standard embedding; a mismatch means the hooks no longer describe the model's own
+    read-out and raises instead of storing a mislabelled array.
+    """
+    batch = collate(samples).to(device)
+    final, depth_states, pool_mask = encode_depths(model, batch)
+    out = {LAYER_POOLING: pool(final, batch, pool_mask, [LAYER_POOLING])[LAYER_POOLING]}
+    for depth, state in enumerate(depth_states):
+        out[depth_pooling_name(depth)] = pool(state, batch, pool_mask, [LAYER_POOLING])[LAYER_POOLING]
+    last = out[depth_pooling_name(len(depth_states) - 1)]
+    if not torch.allclose(last, out[LAYER_POOLING], rtol=1e-4, atol=1e-5):
+        gap = float((last - out[LAYER_POOLING]).abs().max())
+        raise ValueError(f"layer-wise depth {len(depth_states) - 1} differs from the standard mean_atoms embedding "
+                         f"(max abs gap {gap:.3g}); the block hooks do not reproduce the model read-out")
+    return {mode: value.cpu() for mode, value in out.items()}
