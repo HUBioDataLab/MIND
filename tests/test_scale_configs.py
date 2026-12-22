@@ -123,3 +123,32 @@ def test_scale_30m_unimol_v2_differs_from_its_base_only_in_the_unimol_splits_and
         assert splits[name]["chunk_range"] == expected_range
     assert base_um["splits"]["val"]["chunk_range"] == [198, 198] and base_um["splits"]["test"]["chunk_range"] == [199, 199]
     assert create_pretraining_config(**values).unimol_masked_geometry_hiding["enabled"] is True
+
+
+OPEN_ENDED = CORE / "pretraining_config_scale_30m_open_ended.yaml"
+OPEN_ENDED_KEYS = {
+    "wandb_run_name", "lr_schedule_mode", "lr_warmup_steps", "lr_stable_fraction", "lr_decay_epochs",
+    "lr_switch_from_cosine", "lr_switch_ramp_steps", "checkpoint_every_n_epochs",
+    "convergence_stopping",
+}
+
+
+def test_scale_30m_open_ended_overlay_changes_only_the_schedule_and_the_stop_rule():
+    base, values = _load("30m"), load_config_yaml(OPEN_ENDED)
+    check_yaml_keys(values, OPEN_ENDED)
+    differing = {key for key in base.keys() | values.keys() if base.get(key) != values.get(key)}
+    assert differing == OPEN_ENDED_KEYS
+    # the base keeps the cosine schedule and no stop rule: the new keys exist there with their defaults
+    assert base["lr_schedule_mode"] == "cosine" and base["convergence_stopping"] is None
+    config = create_pretraining_config(**values)
+    assert config.lr_schedule_mode == "stable_decay" and config.lr_schedule_interval == "step"
+    assert (config.lr_stable_fraction, config.lr_decay_epochs, config.lr_decay_floor_fraction) == (0.4, 25, 0.1)
+    assert config.lr_switch_from_cosine is True and config.lr_switch_ramp_steps == 2 * 6400
+    assert config.lr_warmup_steps == 64000
+    rule = config.convergence_stopping
+    assert (rule["window_epochs"], rule["min_epochs"], rule["patience_windows"]) == (10, 100, 1)
+    assert [item["name"] for item in rule["metrics"]] == [
+        "val_protein_mlm/residue_identity_acc", "val_rna_mlm/nucleotide_identity_acc", "val_total_loss"]
+    # data, sampling, masking and width are those of the cosine 30M config
+    for key in ("multi_domain", "graph_dim", "hidden_dims", "num_heads", "mlp_hidden_size", "lr"):
+        assert values[key] == base[key]

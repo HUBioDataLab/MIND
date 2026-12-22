@@ -41,6 +41,8 @@ from core.metrics.virtual_slot_diagnostics_callback import (
     VirtualSlotDiagnosticsCallback,
 )
 from core.metrics.domain_mlm_metrics_callback import DomainMLMMetricsCallback
+from core import lr_schedule
+from core.convergence_stopping import ConvergenceStopping
 from data_loading.cache_to_pyg import OptimizedUniversalQM9Dataset
 from data_loading.pretraining_transforms import MaskAtomTypes, AddRandomNoise
 from data_loading.chunk_names import is_staging_chunk_dir
@@ -1123,16 +1125,22 @@ def train_universal_pretraining(
             save_top_k=1,
             save_last=True,
         ),
-        EarlyStopping(
-            monitor=config.monitor_loss_name,
-            patience=config.early_stopping_patience,
-            mode="min",
-            verbose=True,
-        ),
         TQDMProgressBar(refresh_rate=10),  # Reduce log clutter
         ChunkSamplerEpochCallback(),  # Update chunk sampler each epoch
         LearningRateMonitor(logging_interval='step'),
     ]
+    if getattr(config, "convergence_stopping", None) is None:
+        callbacks.insert(1, EarlyStopping(
+            monitor=config.monitor_loss_name,
+            patience=config.early_stopping_patience,
+            mode="min",
+            verbose=True,
+        ))
+    else:
+        print("ℹ️  Loss-only early stopping is replaced by convergence_stopping (several metrics)")
+    if getattr(config, "convergence_stopping", None) is not None or lr_schedule.open_ended(config):
+        # before the checkpoint callbacks: their end-of-epoch checkpoints must hold this epoch's record
+        callbacks.append(ConvergenceStopping(getattr(config, "convergence_stopping", None), config, output_dir))
     milestone_checkpoint = MilestoneCheckpoint.from_config(config, output_dir)
     if milestone_checkpoint is not None:
         callbacks.append(milestone_checkpoint)

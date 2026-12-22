@@ -119,6 +119,72 @@ training process unless logs show finite losses, advancing epochs, and consumed
 loader plans. A sampler line reporting `mode=full_pass` describes the plan; it
 does not establish that Lightning consumed the whole plan.
 
+## Stopping on convergence and open-ended LR schedules
+
+Both features are off by default; a config that sets neither keeps the defaults (cosine schedule, the
+loss-only `EarlyStopping` of `early_stopping_patience`, a run that ends at `max_epochs`).
+
+**Stop rule** (`convergence_stopping`, [`core/convergence_stopping.py`](../../core/convergence_stopping.py)). The
+rule watches several validation metrics and keeps the run going while any one of them still improves, so a loss that
+has flattened does not stop a run whose accuracy is still rising. At the end of every epoch the watched values are
+read, and at every evaluation epoch (a multiple of `window_epochs`, from `min_epochs` on, once two windows of epochs
+exist) the mean of the last window is compared with the mean of the window before it. A metric improved when it moved
+in its `mode` direction (`max` or `min`) by more than its `min_delta`. After `patience_windows` evaluations in a row in
+which no metric improved, the run has converged. There is no epoch ceiling in the rule: `max_epochs` is the only
+ceiling and may be set to a very large number.
+
+```yaml
+convergence_stopping:
+  window_epochs: 10        # evaluation every 10 epochs, last 10 epochs against the 10 before
+  min_epochs: 100          # no evaluation before this epoch
+  patience_windows: 1
+  metrics:                 # omit the list for the default one below
+    - {name: val_protein_mlm/residue_identity_acc, mode: max, min_delta: 0.007}
+    - {name: val_rna_mlm/nucleotide_identity_acc, mode: max, min_delta: 0.004}
+    - {name: val_total_loss, mode: min, min_delta: 0.003}
+```
+
+Metric names are the validation names of the loggers: `val_total_loss` and `val_<domain>_total_loss` (read from the
+trainer), and `val_<domain>_mlm/<metric>` of the per-domain callback (`residue_identity_acc`,
+`nucleotide_identity_acc`, top-1 and others; that callback sends them to W&B only, the rule reads them in the
+process). A name that no run step produces fails at the first epoch end with the list of available names; a domain that
+is not enabled fails at fit start. The default thresholds are starting values (twice the half-epoch spread of each
+metric in earlier runs), not tuned ones. The rule needs one process (the domain metrics are process-local).
+
+Every epoch the callback prints one line (values, and at an evaluation the two window means, the improvement, the
+threshold and the verdict) and writes `watch/<metric>` (value), `watch_window_mean/<metric>`,
+`watch_improvement/<metric>` and `watch/stale_windows` to every logger, so the CSV log (`metrics.csv`) holds the
+decision data offline. Setting `convergence_stopping` replaces the loss-only `EarlyStopping`.
+
+When the rule ends the run it saves `epoch-<N>.ckpt` for the epoch it stopped after (unless that milestone exists) and
+writes `convergence_stop.json` (reason, completed epochs, global step, last decision, decay window) into the output
+directory; a run that reaches `max_epochs` writes the same record with reason `max_epochs`. The rule's state (window
+history, patience counter, phase) is part of every checkpoint. A resume with another rule is refused at the checkpoint
+load, and `make scale-run` refuses it in the resume checks. A checkpoint written after the run stopped cannot be
+continued. The history starts empty when a checkpoint without it (an older run) is continued, so the first evaluation
+needs two new windows.
+
+**Open-ended LR schedules** (`lr_schedule_mode`, [`core/lr_schedule.py`](../../core/lr_schedule.py)). The default
+`cosine` needs the run length in advance. The other two need none and require `lr_schedule_interval: step`:
+
+| Mode | Behaviour | Required fields |
+|---|---|---|
+| `constant` | linear warmup over `lr_warmup_steps`, then `lr_stable_fraction` x `lr` for ever | `lr_warmup_steps` |
+| `stable_decay` | the same plateau; a cosine decay from the plateau to `lr_decay_floor_fraction` x `lr` over `lr_decay_epochs` epochs starts when the stop rule converges or when the ceiling is `lr_decay_epochs` epochs away; the run ends when the decay ends | `lr_warmup_steps`, `lr_decay_epochs` |
+
+With `stable_decay` and a stop rule, convergence starts the decay, and the decay's end stops the run. With
+`stable_decay` and no stop rule only the ceiling starts the decay. The LR of the first update after the decay trigger
+was already set; the decay shows from the next update. The decay start is stored with the scheduler state in every
+checkpoint; the settings (`lr_stable_fraction`, `lr_decay_epochs`, ...) are not restored from it, and a resume with other
+settings than the checkpoint's is refused.
+
+**Continuing a cosine checkpoint in an open-ended mode.** A cosine run ends near 0.1x of the peak LR, so another mode
+changes the LR at the resume step (the first update after a resume still uses the stored LR; the new level applies
+from the second update). That change must be chosen: set `lr_switch_from_cosine: true`, otherwise the resume checks
+and the fit start refuse. The LR before and after is printed at the fit start and listed in the resume checks.
+`lr_switch_ramp_steps` spreads the change over that many steps, starting from the stored LR. `lr_stable_fraction: 0.1`
+continues at the stored LR with no change. A checkpoint of an open-ended run cannot return to the cosine schedule.
+
 ## Counterfactual evaluation of masked COCONUT atoms
 
 COCONUT masks an atom by setting its element token to 0; the atom's position, the radius

@@ -1,0 +1,37 @@
+# ===================================================================
+# MIND - pretraining_config_scale_30m.yaml (W640-L6) continued without a planned length
+# ===================================================================
+# Meant for continuing a finished 30M cosine run from its last checkpoint (--ckpt-path, same seed, --lr 0.00025 =
+# the peak LR of that checkpoint). Width, data, sampling, masking, hiding and losses come from the base file; the
+# overlay changes only the LR schedule and the stop rule:
+#   - the LR ramps from the stored value (0.1 x peak) to a plateau of 0.4 x peak over 2 epochs (12,800 steps);
+#   - the run has no planned end: it keeps going while any watched validation metric still improves
+#     (windows of 10 epochs, first evaluation after two new windows, one stale window ends the watch);
+#   - the end of the watch starts a cosine decay from the plateau to 0.1 x peak over 25 epochs, and the run stops
+#     when the decay ends (a stop record is written next to the checkpoints).
+# --max-epochs is only a ceiling (give a very large number); the decay starts early if the ceiling comes within 25 epochs.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_30m_open_ended EPOCHS=<ceiling> SEED=<seed> CKPT=<checkpoint>
+#        TRAIN_ARGS="--lr 0.00025 --resume-every 5 --resume-keep 2"
+# ===================================================================
+
+base_config: pretraining_config_scale_30m.yaml
+wandb_run_name: "scale-30m-open-ended"
+
+lr_schedule_interval: step
+lr_schedule_mode: stable_decay
+lr_warmup_steps: 64000          # only read before the resume step; the cosine run used 10% of 640,000 steps
+lr_stable_fraction: 0.4
+lr_decay_epochs: 25
+lr_decay_floor_fraction: 0.1
+lr_switch_from_cosine: true
+lr_switch_ramp_steps: 12800
+checkpoint_every_n_epochs: 5
+
+convergence_stopping:
+  window_epochs: 10
+  min_epochs: 100
+  patience_windows: 1
+  metrics:
+    - {name: val_protein_mlm/residue_identity_acc, mode: max, min_delta: 0.007}
+    - {name: val_rna_mlm/nucleotide_identity_acc, mode: max, min_delta: 0.004}
+    - {name: val_total_loss, mode: min, min_delta: 0.003}

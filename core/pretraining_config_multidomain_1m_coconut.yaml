@@ -103,6 +103,16 @@ log_per_type_frequency: 25      # Log per-type losses every N batches (reduce ov
 lr: 0.0005
 lr_schedule_interval: epoch  # epoch | step (step: warmup and cosine per optimizer step)
 lr_warmup_fraction: 0.1      # share of the run spent in linear warmup
+# Open-ended schedule and stop rule (core/lr_schedule.py, core/convergence_stopping.py); the values below are the defaults
+# (cosine schedule, no stop rule) and exist so that an overlay can set them.
+lr_schedule_mode: cosine        # cosine | constant | stable_decay
+lr_warmup_steps: null           # constant and stable_decay: warmup length in steps
+lr_stable_fraction: 1.0         # constant and stable_decay: plateau as a share of lr
+lr_decay_epochs: null           # stable_decay: length of the final decay
+lr_decay_floor_fraction: 0.1    # stable_decay: end of the decay as a share of lr
+lr_switch_from_cosine: false    # accept continuing a cosine checkpoint in an open-ended mode
+lr_switch_ramp_steps: 0         # steps over which that change is spread (0 = at once)
+convergence_stopping: null      # null = off; see Docs/training/TRAINING_GUIDE.md
 early_stopping_patience: 15
 gradient_clip_val: 0.5
 optimiser_weight_decay: 1.0e-10

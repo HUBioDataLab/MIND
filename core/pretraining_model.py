@@ -18,6 +18,7 @@ from esa.utils.norm_layers import BN, LN
 from esa.masked_layers import ESA
 from esa.mlp_utils import SmallMLP
 # Sub-module imports
+from core import lr_schedule
 from core.pretraining_config import PretrainingConfig, create_pretraining_config
 from core.resume_checkpoint import CORPUS_IDENTITY_KEY
 from core.block_masking import legacy_oxt_eligible_node_mask, select_whole_blocks
@@ -296,6 +297,11 @@ def build_lr_scheduler(optimizer, config, trainer=None) -> dict:
     """Lightning scheduler config for ``config.lr_schedule_interval`` (epoch or step)."""
     interval = getattr(config, "lr_schedule_interval", "epoch")
     fraction = float(getattr(config, "lr_warmup_fraction", 0.1))
+    if lr_schedule.open_ended(config):
+        if interval != "step":
+            raise ValueError(f"lr_schedule_mode={config.lr_schedule_mode} needs lr_schedule_interval: step")
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_schedule.build_open_ended_factor(config))
+        return {"scheduler": scheduler, "interval": interval, "monitor": config.monitor_loss_name}
     if interval == "epoch":
         total_epochs = getattr(config, "max_epochs", 100)
         lr_lambda = lambda epoch: epoch_lr_factor(epoch, total_epochs, fraction)

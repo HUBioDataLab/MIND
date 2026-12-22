@@ -366,6 +366,18 @@ class PretrainingConfig:
     # total from the resolved trainer.
     lr_schedule_interval: str = "epoch"
     lr_warmup_fraction: float = 0.1
+    # Open-ended schedules (core/lr_schedule.py): "cosine" is the schedule above; "constant" and "stable_decay" have
+    # no planned length (warmup in steps, plateau at lr_stable_fraction x lr; stable_decay decays over
+    # lr_decay_epochs once core/convergence_stopping.py or the epoch ceiling starts it).
+    lr_schedule_mode: str = "cosine"
+    lr_warmup_steps: Optional[int] = None
+    lr_stable_fraction: float = 1.0
+    lr_decay_epochs: Optional[int] = None
+    lr_decay_floor_fraction: float = 0.1
+    lr_switch_from_cosine: bool = False   # accept continuing a cosine checkpoint in an open-ended mode
+    lr_switch_ramp_steps: int = 0
+    # Stop rule on several metrics (core/convergence_stopping.py); None = off.
+    convergence_stopping: Optional[dict] = None
     # Extra checkpoints next to best and last. Epoch milestones count completed epochs
     # (epoch-NNN.ckpt), step milestones count optimizer steps (step-NNNNNNNN.ckpt).
     checkpoint_every_n_epochs: int = 0
@@ -585,6 +597,11 @@ def validate_schedule_and_checkpoint_fields(config) -> None:
         raise ValueError(f"checkpoint_every_n_epochs must be a non-negative integer, got {every!r}")
     for name in ("checkpoint_milestone_epochs", "checkpoint_milestone_steps"):
         setattr(config, name, _milestone_list(getattr(config, name, None), name))
+    from core.convergence_stopping import normalize_convergence_stopping
+    from core.lr_schedule import validate_lr_schedule_fields
+
+    validate_lr_schedule_fields(config)
+    config.convergence_stopping = normalize_convergence_stopping(getattr(config, "convergence_stopping", None))
 
 
 def create_pretraining_config(**kwargs) -> PretrainingConfig:

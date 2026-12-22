@@ -46,6 +46,10 @@ HARD_CONFIG_FIELDS = ("coconut_masked_geometry_hiding", "protein_block_mlm_ratio
 # Top-level checkpoint key holding the corpus identity of the run that wrote it (see ``corpus_resume_problems``).
 CORPUS_IDENTITY_KEY = "corpus_identity"
 SOFT_CHECKS = ("seed", "schedule_length", "config")
+# Open-ended LR schedule settings (core/lr_schedule.py): the decay and ramp state restored with the scheduler belongs
+# to them, so they cannot change between a checkpoint and its resume (lr_switch_from_cosine is the way in, not state).
+SCHEDULE_SETTING_FIELDS = ("lr_schedule_mode", "lr_warmup_steps", "lr_stable_fraction", "lr_decay_epochs",
+                           "lr_decay_floor_fraction", "lr_switch_ramp_steps")
 REQUIRED_KEYS = ("state_dict", "optimizer_states", "lr_schedulers", "loops", "hyper_parameters", "epoch",
                  "global_step")
 
@@ -393,6 +397,44 @@ def _soft_comparable(name, value):
     return value
 
 
+def _check_schedule_and_stop_rule(source: ResumeSource, found, expected, schedulers) -> None:
+    """Refuse a change of the stop rule or of an open-ended LR schedule; a switch from cosine must be explicit."""
+    if found.convergence_stopping is not None and found.convergence_stopping != expected.convergence_stopping:
+        source.hard.append(f"convergence_stopping {_short(found.convergence_stopping)} was recorded in the checkpoint, "
+                           f"the selected config has {_short(expected.convergence_stopping)}: the window history "
+                           "stored in the checkpoint belongs to the recorded rule")
+    elif found.convergence_stopping is None and expected.convergence_stopping is not None:
+        source.notes.append("convergence_stopping starts without history (the checkpoint holds none): the first "
+                            "evaluation needs two full windows of new epochs")
+    was, now = found.lr_schedule_mode, expected.lr_schedule_mode
+    if was == "cosine" and now == "cosine":
+        return
+    if was != "cosine" and now == "cosine":
+        source.hard.append(f"the checkpoint uses lr_schedule_mode {was!r}; it cannot return to the cosine schedule")
+    elif was != "cosine":
+        changed = [f"{name} {_short(getattr(found, name))} -> {_short(getattr(expected, name))}"
+                   for name in SCHEDULE_SETTING_FIELDS if getattr(found, name) != getattr(expected, name)]
+        if changed:
+            source.hard.append("the LR schedule settings changed since the checkpoint (its decay/ramp state belongs to "
+                               "the recorded ones): " + "; ".join(changed))
+    elif not expected.lr_switch_from_cosine:
+        source.hard.append(f"the checkpoint was written with the cosine schedule, which ended near its floor; "
+                           f"lr_schedule_mode {now!r} changes the LR at the resume step. Set lr_switch_from_cosine: "
+                           "true (and optionally lr_switch_ramp_steps) to accept that change deliberately")
+    else:
+        from core.lr_schedule import build_open_ended_factor
+
+        state = schedulers[0] if len(schedulers) == 1 else {}
+        if "_last_lr" in state and source.global_step is not None:
+            stored = float(state["_last_lr"][0])
+            target = expected.lr * build_open_ended_factor(expected).target(source.global_step + 1)
+            source.notes.append(
+                f"LR schedule switches from cosine to {now}: stored LR {stored:.6g}, {now} level {target:.6g} "
+                f"(x{target / stored:.3g}), "
+                + (f"ramped over {expected.lr_switch_ramp_steps} steps" if expected.lr_switch_ramp_steps
+                   else "applied from the second update after the resume"))
+
+
 def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: dict, batches_per_epoch: int,
                               seed: int, lr: float, epochs: int, milestones=()) -> ResumeSource:
     """Load ``path`` on the CPU and check it against the run that would continue from it.
@@ -479,6 +521,7 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
         if found.lr_schedule_interval == "step" and schedulers[0].get("last_epoch") != source.global_step:
             source.hard.append(f"scheduler position {schedulers[0].get('last_epoch')} differs from global_step "
                                f"{source.global_step}")
+    _check_schedule_and_stop_rule(source, found, expected, schedulers)
     sampling = ((found.multi_domain or {}).get("atom_sampling") or {}).get("epoch_num_batches")
     if sampling != batches_per_epoch:
         source.hard.append(f"the checkpoint's run planned {sampling} batches per epoch, the selected config "
@@ -501,7 +544,8 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
                                "follow the data order of the new seed, while the restored random state (when the "
                                "checkpoint holds one) continues the checkpoint's own random stream for masking, dropout and "
                                "random edges")
-    if found.max_epochs != epochs and source.completed_epochs is not None and not source.hard:
+    if (found.max_epochs != epochs and source.completed_epochs is not None and not source.hard
+            and found.lr_schedule_mode == expected.lr_schedule_mode == "cosine"):
         before = _next_lr(found, source.global_step, found.max_epochs, batches_per_epoch)
         after = _next_lr(expected, source.global_step, epochs, batches_per_epoch)
         source.soft["schedule_length"] = (

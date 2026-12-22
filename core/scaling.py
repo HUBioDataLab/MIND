@@ -1263,15 +1263,20 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
     if files.run_json.is_file() and train_interrupted(files):
         if request.resume == "no":
             return None, []
-        terminal = files.train_dir / checkpoint_name(params.epochs)
+        try:
+            stop = early_stop(files.train_dir, params)
+        except ValueError as exc:
+            return None, [str(exc)]
+        final_epochs = params.epochs if stop is None else stop["completed_epochs"]
+        terminal = files.train_dir / checkpoint_name(final_epochs)
         if terminal.is_file():
             # cut after the terminal checkpoint and before the stage was marked done: nothing is left to train
             problems, _ = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
                                             returncode=None, commands=commands,
                                             first_csv_version=attempt_csv_version(files))
             if not problems:
-                return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": params.epochs,
-                        "global_step": params.epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
+                return {"path": str(terminal), "sha256": sha256_file(terminal), "completed_epochs": final_epochs,
+                        "global_step": final_epochs * config.batches_per_epoch, "kind": "complete", "forced": {},
                         "notes": [], "rng_state": False}, []
             # the terminal checkpoint holds every planned epoch, so no resume can follow it: say why the stage
             # cannot be completed from it instead of letting the resume checks report "EPOCHS is the total target"
@@ -1568,6 +1573,27 @@ def attempt_csv_version(files: RunFiles) -> Optional[int]:
     return version if isinstance(version, int) else None
 
 
+def early_stop(train_dir: Path, params: Params) -> Optional[dict]:
+    """The stop record of a run that converged before its planned EPOCHS (None: it ran to its planned end).
+
+    ``core.convergence_stopping`` writes the record when its rule ends the run; that is a successful ending, with
+    fewer epochs than the ceiling EPOCHS. A malformed record raises ValueError.
+    """
+    from core.stop_record import read_stop_record
+
+    record = read_stop_record(train_dir)
+    if record is None or record["reason"] != "convergence" or record["completed_epochs"] >= params.epochs:
+        return None
+    return record
+
+
+def effective_params(params: Params, record: dict) -> Params:
+    """``params`` with the epoch the run really ended at as its final epoch (for the snapshot and eval stages)."""
+    final = record["completed_epochs"]
+    return dataclasses.replace(params, epochs=final,
+                               milestones=tuple(sorted({k for k in params.milestones if k < final} | {final})))
+
+
 def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, worker_pid: Optional[int],
                       returncode: Optional[int], commands: Commands,
                       first_csv_version: Optional[int]) -> tuple[list, list]:
@@ -1579,6 +1605,19 @@ def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, wo
     from core import scale_pilot_summary as pilot
 
     problems, warnings = [], []
+    try:
+        stop = early_stop(train_dir, params)
+    except ValueError as exc:
+        problems.append(str(exc))
+        stop = None
+    if stop is not None:
+        warnings.append(f"the stop rule ended the run after {stop['completed_epochs']} of {params.epochs} epochs "
+                        f"({stop['reason']}); that counts as a finished training")
+        params = effective_params(params, stop)
+        if stop["global_step"] != params.epochs * config.batches_per_epoch:
+            problems.append(f"convergence_stop.json records global_step {stop['global_step']}, expected "
+                            f"{params.epochs * config.batches_per_epoch} ({params.epochs} epochs x "
+                            f"{config.batches_per_epoch} batches)")
     if returncode is not None and returncode != 0:
         problems.append(f"trainer exited with code {returncode}" +
                         (f" (signal {-returncode})" if returncode < 0 else ""))
@@ -1698,6 +1737,14 @@ class Driver:
         self.owner = process_record(os.getpid())
         write_json_atomic(self.files.driver_json, self.owner)
 
+    def _adopt_early_stop(self) -> None:
+        """After a run that the stop rule ended before EPOCHS, the later stages use the epoch it ended at as final."""
+        record = early_stop(self.files.train_dir, self.params)
+        if record is not None:
+            self.params = self.request.params = effective_params(self.params, record)
+            self.say(f"the stop rule ended the run after {record['completed_epochs']} epochs: the final epoch of the "
+                     "snapshot and eval stages is that one")
+
     def _pin_stage(self, stage: str) -> None:
         """Pin a snapshot/eval stage to the commit it first started on; a later start must run the same commit.
 
@@ -1792,6 +1839,8 @@ class Driver:
                     continue
                 current = stage
                 self.say(f"stage {stage}: start")
+                if stage != "train":
+                    self._adopt_early_stop()
                 self._pin_stage(stage)
                 problems, details = getattr(self, f"stage_{stage}")()
                 if problems:
@@ -1988,7 +2037,13 @@ class Driver:
                                                first_csv_version=first_csv_version)
         for warning in warnings:
             self.say(f"warning: {warning}")
-        return problems, {"returncode": code, "log": str(log), "warnings": warnings}
+        details = {"returncode": code, "log": str(log), "warnings": warnings}
+        if not problems:
+            stop = early_stop(files.train_dir, params)
+            if stop is not None:
+                details.update(stop_reason=stop["reason"], stopped_after_epochs=stop["completed_epochs"],
+                               stopped_at_step=stop["global_step"])
+        return problems, details
 
     def stage_snapshot(self) -> tuple[list, dict]:
         params, config = self.params, self.config
