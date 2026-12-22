@@ -37,6 +37,12 @@ A task with one split per seed (NPASS) trains seed ``k`` on the split of tag ``s
 ``<tag>.<split>``); ``--split-tag`` is optional and must then equal the tag of every seed.
 
 Results go to ``outputs/downstream/<task>/<model_id>/<protocol>.<pooling>/seed<k>/``.
+
+Opt-in probe overrides for sweeps (``--lr``, ``--weight-decay``, ``--mlp-hidden``, ``--mlp-dropout``, ``--head-variant``) replace
+the task.yaml ``probe`` values of one run. Without them nothing changes. With them the run must read embeddings from
+``--embeddings-root`` and write to a different ``--outputs-root`` (never the embeddings root or the default outputs root),
+the resolved values are recorded in config.json under ``probe`` and the typed ones under ``probe_overrides``, and
+``downstream.ledger`` refuses to ingest such a result (see ``downstream.probe_sweep``).
 """
 
 from __future__ import annotations
@@ -52,12 +58,14 @@ import torch
 from torch import nn
 
 from downstream.common import split_replicates
-from downstream.common.heads import HEADS, build_head
+from downstream.common.heads import HEADS, MLP_VARIANTS, build_head
 from downstream.common.metrics import (
     accuracy, evaluate, evaluate_multiclass, evaluate_multitask_classification, evaluate_ranking_regression,
     evaluate_pair_classification, evaluate_regression, multitarget_regression_errors, multitask_roc_auc, protein_fmax, rmse, train_term_ic,
 )
-from downstream.common.registry import embeddings_path, new_results_dir, resolve_model, run_record, write_text_atomic
+from downstream.common.registry import (
+    embeddings_path, new_results_dir, outputs_root as default_outputs_root, resolve_model, run_record, write_text_atomic,
+)
 from downstream.tasks import KINDS, TASKS, load_task
 from downstream.tasks.multiclass import split_roles
 from downstream.tasks.rnalig import embedding_check
@@ -88,6 +96,9 @@ SCALED_KINDS = ("multitarget_regression", "ranking_regression")  # heads fitted 
 SINGLE_VALUE_KINDS = ("regression", "ranking_regression", "pair_classification")  # one output per sample
 STANDARDIZED_SINGLE_KINDS = ("regression", "ranking_regression")  # single-value heads whose targets may be standardized
 FEATURE_SCALINGS = ("standardize", "none")
+PROBE_OVERRIDES = ("lr", "weight_decay", "mlp_hidden", "mlp_dropout", "head_variant")  # settings a CLI flag may replace
+MLP_ONLY_OVERRIDES = ("mlp_hidden", "mlp_dropout", "head_variant")
+IN_DIM = "in_dim"  # --mlp-hidden in_dim: hidden width = the width of the probe's input features
 
 
 class MaskedBCEWithLogitsLoss(nn.Module):
@@ -412,8 +423,8 @@ def train_probe(train_x, train_y, val_x, val_y, *, head_kind, settings, seed, lo
     if kind == "multiclass" and not num_classes:
         raise ValueError("a multiclass probe needs num_classes (task.yaml label_count)")
     out_dim = output_dim(kind, num_classes, train_y)
-    head = build_head(head_kind, train_x.shape[1], out_dim,
-                      hidden_dim=settings["mlp_hidden"], dropout=settings["mlp_dropout"])
+    head = build_head(head_kind, train_x.shape[1], out_dim, hidden_dim=settings["mlp_hidden"],
+                      dropout=settings["mlp_dropout"], variant=settings.get("head_variant", "relu"))
     optimizer = torch.optim.AdamW(head.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     loss_fn = build_loss(kind, settings)
     generator = torch.Generator().manual_seed(seed)
@@ -446,6 +457,76 @@ def train_probe(train_x, train_y, val_x, val_y, *, head_kind, settings, seed, lo
     head.load_state_dict(best["state"])
     best["fmax"] = best["score"]  # kept for the EC callers that read this key
     return head, best
+
+
+def hidden_width(text: str):
+    """``--mlp-hidden``: a positive integer, or ``in_dim`` (the input width of the features, known after loading)."""
+    if text == IN_DIM:
+        return IN_DIM
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive integer or {IN_DIM!r}")
+    return value
+
+
+def resolve_probe_settings(block: dict, *, head: str, kind: str, overrides: dict) -> tuple:
+    """``(settings, applied)``: the task.yaml ``probe`` block with the CLI overrides replaced (None = not given).
+
+    ``applied`` holds the overrides exactly as typed (``mlp_hidden`` may still be ``in_dim``, see ``resolve_in_dim``);
+    the settings are the task.yaml block itself when nothing is overridden, so a default run is unchanged.
+    """
+    unknown = set(overrides) - set(PROBE_OVERRIDES)
+    if unknown:
+        raise ValueError(f"unknown probe override(s) {sorted(unknown)}; choose from {PROBE_OVERRIDES}")
+    applied = {name: value for name, value in overrides.items() if value is not None}
+    if not applied:
+        return block, {}
+    if kind == "pair_classification":
+        raise ValueError("probe overrides are not supported for pair_classification tasks (their baselines train the "
+                         "head on column subsets of the features)")
+    if head == "linear" and set(applied) & set(MLP_ONLY_OVERRIDES):
+        raise ValueError(f"{sorted(set(applied) & set(MLP_ONLY_OVERRIDES))} apply to the mlp head only, not --head linear")
+    settings = dict(block)
+    settings.update(applied)
+    if not (isinstance(settings["lr"], (int, float)) and settings["lr"] > 0):
+        raise ValueError(f"probe lr must be positive, got {settings['lr']!r}")
+    if not (isinstance(settings["weight_decay"], (int, float)) and settings["weight_decay"] >= 0):
+        raise ValueError(f"probe weight_decay must be >= 0, got {settings['weight_decay']!r}")
+    if not (isinstance(settings["mlp_dropout"], (int, float)) and 0 <= settings["mlp_dropout"] < 1):
+        raise ValueError(f"probe mlp_dropout must be in [0, 1), got {settings['mlp_dropout']!r}")
+    if settings["mlp_hidden"] != IN_DIM and not (isinstance(settings["mlp_hidden"], int) and settings["mlp_hidden"] >= 1):
+        raise ValueError(f"probe mlp_hidden must be a positive integer or {IN_DIM!r}, got {settings['mlp_hidden']!r}")
+    if settings.get("head_variant", "relu") not in MLP_VARIANTS:
+        raise ValueError(f"probe head_variant must be one of {MLP_VARIANTS}, got {settings['head_variant']!r}")
+    if settings.get("head_variant") == "hf_tanh" and settings["mlp_hidden"] != IN_DIM:
+        raise ValueError("head_variant 'hf_tanh' has hidden width = input width: also pass --mlp-hidden in_dim")
+    return settings, applied
+
+
+def resolve_in_dim(settings: dict, in_dim: int) -> dict:
+    """The settings with ``mlp_hidden = in_dim`` replaced by the feature width (a copy; other settings are returned as is)."""
+    if settings.get("mlp_hidden") != IN_DIM:
+        return settings
+    return {**settings, "mlp_hidden": int(in_dim)}
+
+
+def check_override_roots(outputs_root, embeddings_root) -> None:
+    """Probe overrides need their own output root: explicit, not the embeddings root, not the default outputs root.
+
+    The default protocol cells live under the default root (``$MIND_OUTPUTS_ROOT`` or ``<repo>/outputs``) and a swept
+    result must never be written next to them.
+    """
+    if outputs_root is None or embeddings_root is None:
+        raise ValueError("probe overrides need both --outputs-root (where the sweep results go) and --embeddings-root "
+                         "(where the cached embeddings are read from)")
+    out, emb, default = (Path(path).resolve() for path in (outputs_root, embeddings_root, default_outputs_root()))
+    for name, root in (("--embeddings-root", emb), ("the default outputs root", default)):
+        if out == root or root in out.parents:
+            raise ValueError(f"probe overrides: --outputs-root {out} is or lies inside {name} {root}; sweep results must "
+                             "not be written next to the default protocol cells")
 
 
 def pair_baseline_blocks(*, tensors: dict, entity_index: dict, splits: tuple, head_kind: str, settings: dict, seed: int,
@@ -497,9 +578,24 @@ def main(argv=None) -> int:
     parser.add_argument("--feature-scaling", default="standardize", choices=FEATURE_SCALINGS,
                         help="standardize: train mean/std per feature (every encoder embedding); none: raw features "
                              "(sparse fingerprints, whose rare bits a train std would blow up)")
+    parser.add_argument("--embeddings-root", type=Path, default=None,
+                        help="read the cached embeddings from this outputs root instead of --outputs-root (needs "
+                             "--outputs-root: the results are written there)")
+    parser.add_argument("--lr", type=float, default=None, help="sweep override of probe.lr")
+    parser.add_argument("--weight-decay", type=float, default=None, help="sweep override of probe.weight_decay (AdamW)")
+    parser.add_argument("--mlp-hidden", type=hidden_width, default=None,
+                        help=f"sweep override of probe.mlp_hidden: an integer or {IN_DIM} (the input width); mlp head only")
+    parser.add_argument("--mlp-dropout", type=float, default=None, help="sweep override of probe.mlp_dropout; mlp head only")
+    parser.add_argument("--head-variant", choices=MLP_VARIANTS, default=None,
+                        help="sweep: relu (the default mlp head) or hf_tanh (Dropout-Linear(in,in)-Tanh-Dropout-Linear; "
+                             f"needs --mlp-hidden {IN_DIM}); mlp head only")
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    overrides = {name: getattr(args, name) for name in PROBE_OVERRIDES}
+    if args.embeddings_root is not None and args.outputs_root is None:
+        parser.error("--embeddings-root needs --outputs-root (the results are written there, never next to the embeddings)")
+    embeddings_root = args.embeddings_root if args.embeddings_root is not None else args.outputs_root
     if args.init_seed and not args.random_init:
         parser.error("--init-seed needs --random-init")
     if args.random_init and not args.model_id.endswith(embedding_check.random_init_suffix(args.init_seed)):
@@ -517,7 +613,12 @@ def main(argv=None) -> int:
     if args.split_tag and args.task != "lba" and not replicated and not split_tagged:
         parser.error("--split-tag applies to the lba task, to tasks with fixed split tags and to tasks with one split "
                      "per seed only")
-    settings = config["probe"]
+    try:
+        settings, applied = resolve_probe_settings(config["probe"], head=args.head, kind=kind, overrides=overrides)
+        if applied:
+            check_override_roots(args.outputs_root, args.embeddings_root)
+    except ValueError as exc:
+        parser.error(str(exc))
     pooling = args.pooling or settings["pooling"]
     protocol = f"{args.head}_probe"
     train_split, val_split, test_splits = split_roles(config)
@@ -550,12 +651,12 @@ def main(argv=None) -> int:
         verified = {}
         if kind == "pair_classification":
             # the exact bytes consumed are the ones whose digest the sidecar records
-            files = {name: embeddings_path(args.task, args.model_id, embedding_prefix(tag) + name, root=args.outputs_root)
+            files = {name: embeddings_path(args.task, args.model_id, embedding_prefix(tag) + name, root=embeddings_root)
                      for name in names}
             sidecars = {name: json.loads(path.with_suffix(".json").read_text()) for name, path in files.items()}
             verified = {name: embedding_check.load_verified(files[name], sidecars[name]) for name in names}
         data = {name: load_embeddings(args.task, args.model_id, embedding_prefix(tag) + name, pooling,
-                                      args.outputs_root, kind=kind, arrays=verified.get(name))
+                                      embeddings_root, kind=kind, arrays=verified.get(name))
                 for name in names}
         # a pair run keeps the sidecar read that verified its bytes; a second read could be another generation
         provenance = (sidecars if kind == "pair_classification" else
@@ -585,7 +686,7 @@ def main(argv=None) -> int:
             # the files are found by name; before anything is fitted they are tied to the processed splits they claim
             snapshot = embedding_check.model_identity(args.model_id, random_init=args.random_init,
                                                       init_seed=args.init_seed)
-            card_sha256 = resolve_model(snapshot, root=args.outputs_root, verify=False).card["sha256"]
+            card_sha256 = resolve_model(snapshot, root=embeddings_root, verify=False).card["sha256"]
             audit = embedding_check.check_embedding_set(config, task=args.task, tag=tag, model_id=args.model_id,
                                                 sha256=card_sha256, random_init=args.random_init,
                                                 init_seed=args.init_seed, paths=files, records=provenance,
@@ -601,6 +702,10 @@ def main(argv=None) -> int:
     embedding_check_audits: Dict[str, dict] = {}
     # One embedding set per split tag (a single one unless every seed has its own split), all read before any training.
     loaded = {tag: load_split_data(tag) for tag in dict.fromkeys(seed_tags.values())}
+    in_dims = {int(entry[4][train_split][0].shape[1]) for entry in loaded.values()}
+    if len(in_dims) != 1:
+        raise ValueError(f"the embedding sets of the split tags have different widths {sorted(in_dims)}")
+    settings = resolve_in_dim(settings, in_dims.pop())
     for seed in seeds:
         data, provenance, mean, std, tensors, subsets, scale, groups, pair_index = loaded[seed_tags[seed]]
         out = new_results_dir(args.task, args.model_id, protocol, seed, pooling=pooling,
@@ -651,9 +756,14 @@ def main(argv=None) -> int:
         torch.save({"state_dict": head.state_dict(), "feature_mean": mean, "feature_std": std,
                     "head": args.head, "in_dim": int(mean.shape[0]),
                     **({"target_mean": scale[0], "target_std": scale[1]} if scale is not None else {})}, out / "head.pt")
-        (out / "config.json").write_text(json.dumps({"args": vars(args) | {"data_root": str(args.data_root),
+        recorded_args = {name: value for name, value in vars(args).items()
+                         if value is not None or name not in (*PROBE_OVERRIDES, "embeddings_root")}  # new flags only when used
+        if args.embeddings_root is not None:
+            recorded_args["embeddings_root"] = str(args.embeddings_root)
+        (out / "config.json").write_text(json.dumps({"args": recorded_args | {"data_root": str(args.data_root),
                                                      "outputs_root": str(args.outputs_root)},
                                                      "probe": settings, "embeddings": provenance, "run": run,
+                                                     **({"probe_overrides": applied} if applied else {}),
                                                      **({"pair_embedding_check": embedding_check_audits[seed_tags[seed]]}
                                                         if embedding_check_audits else {})},
                                                     indent=1))

@@ -773,3 +773,44 @@ it on EC, GO, Fold, Reaction or LBA (`n/a`); `ecfp4_tuned` is required and summa
 probes (the report maps its pooling to the catalog's `table_pooling`, `mean_atoms`; a footnote names the real input);
 `ecfp4_tuned` has its own setting because its protocol differs, so `ds-compare` lists its cells as only in one model instead of
 comparing it. Add the models to `summary_models` of `<root>/comparisons.yaml` to give them a column in `summary.md`.
+
+## Probe pooling and hyperparameter sweeps (`make ds-probe-sweep`)
+
+`downstream/probe_sweep.py` runs `downstream.probe` repeatedly on cached embeddings (CPU only) to compare poolings and probe
+settings. It never writes next to the default protocol cells and never touches the results ledger.
+
+`downstream.probe` has opt-in overrides of the task.yaml `probe` block: `--lr`, `--weight-decay`, `--mlp-hidden` (an integer
+or `in_dim`, the width of the input features), `--mlp-dropout` and `--head-variant relu|hf_tanh` (`hf_tanh` =
+Dropout-Linear(in,in)-Tanh-Dropout-Linear, the Hugging Face classification-head layout; it needs `--mlp-hidden in_dim`).
+The mlp-only flags are refused with `--head linear`, and all overrides are refused for the RNA-ligand pair tasks. Without
+an override nothing changes (the head, the seeds and the recorded config are those of a run without the flags). With
+one, the run needs `--embeddings-root` (where the cached embeddings are read) and an explicit `--outputs-root` that is
+neither the embeddings root, nor the default outputs root, nor inside either. `config.json` records the resolved values
+under `probe` and the typed ones under `probe_overrides`; `downstream.ledger` refuses a result whose config carries
+`probe_overrides` (a sweep setting has no protocol id of its own, and the whole `ingest` call is rejected before anything is
+written). `--embeddings-root` alone (default settings) is also allowed and requires `--outputs-root`.
+
+```bash
+make ds-probe-sweep MODEL_ID=<snapshot> EMBEDDINGS_ROOT=<outputs root with the embeddings, read only> \
+    SWEEP_ROOT=<new directory> PLAN=1             # prints the job list and an estimate; writes nothing
+make ds-probe-sweep MODEL_ID=<snapshot> EMBEDDINGS_ROOT=<...> SWEEP_ROOT=<...> \
+    [EXPERIMENT=pooling|sweep|both] [SWEEP_TASKS=ec,go_mf,fold,lba,mn_esol] [SWEEP_SEEDS=0] [PROBE_JOBS=1] [DS_THREADS=8]
+```
+
+* `pooling`: for each task, the poolings it caches (`mean_atoms`, `ca`, `mean_residues`, plus the task default, e.g.
+  `concat_pocket_ligand` for LBA) with the linear and the mlp head; tasks that cache one pooling only are skipped.
+* `sweep`: the mlp head at the task's default pooling, the task.yaml baseline and then one factor at a time: hidden width 32
+  and `in_dim` (baseline 512), dropout 0 and 0.5 (baseline 0.2), lr 3e-4 and 3e-3 (baseline 1e-3), weight decay 1e-2 (baseline
+  1e-4), plus two variants: `peer` (hidden = input width, dropout 0) and `hf_tanh` (dropout 0.1). A linear head
+  (`--sweep-heads linear,mlp`) only takes the baseline, lr and weight-decay settings.
+* Every setting has its own outputs root `<SWEEP_ROOT>/<experiment>/<setting id>/`, so the usual layout
+  (`downstream/<task>/<model>/<protocol>.<pooling>/seed<k>/`) is kept inside it. The driver refuses a sweep root that is the
+  embeddings root, the default outputs root, inside either, inside `$MIND_RESULTS_ROOT`, or that already holds `downstream/` or
+  `models/`. Embeddings are read through `--embeddings-root`; nothing is copied or linked.
+* Selection uses the validation metric only (Fmax, accuracy, ROC-AUC higher; RMSE or MAE lower), the mean over the seeds, per
+  task and head. `SELECTION.md` (and `selection.json`) show the test metrics of the selected setting only; a group with a
+  missing setting is reported as incomplete and nothing is selected in it. The `metrics.json` of the other settings still
+  hold their test numbers and must not be used to choose. A setting whose `metrics.json` exist for every seed is skipped,
+  so an interrupted sweep resumes.
+* Detached like `ds-run` (log `logs/<MonthYear>/ds_probe_sweep_*.log` ends with `EXIT_CODE=<n>`; `FOREGROUND=1` runs in
+  the terminal). Random-init controls and the per-residue, ranking, pair and per-seed-split tasks are not supported.

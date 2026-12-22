@@ -509,6 +509,12 @@ def _model_fields(card: Optional[dict], card_path: Optional[Path], *, untrained:
 
 
 def _probe_provenance(config: dict, metrics: dict, where: str, missing: list) -> dict:
+    if "probe_overrides" in config:
+        # downstream.probe wrote these with CLI overrides of the task.yaml probe settings (a sweep): the protocol id
+        # (mlp_probe) does not name them, so the result would pass as a default-protocol cell of the ledger.
+        raise ValueError(f"{where}: this probe ran with overrides {config['probe_overrides']} of the task.yaml probe "
+                         "settings (a sweep result); the ledger holds the default protocol only and a sweep setting has no "
+                         "protocol id of its own, so it is not ingested")
     records = config["embeddings"]
     if not isinstance(records, dict) or not records:
         raise ValueError(f"{where}: config.json 'embeddings' must be a non-empty dict")

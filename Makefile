@@ -516,6 +516,9 @@ eval-counterfactual:
 #   ecfp4_tuned, scikit-learn logistic / ridge tuned on validation, seed 0 | both (default); finished work is skipped ->
 #   ledger add + report. Add the models to summary_models of comparisons.yaml to see them in summary.md.
 #   Runs detached like ds-run (EXIT_CODE in the log); DS_THREADS sets the threads of each probe process.
+# Probe pooling / hyperparameter sweeps on cached embeddings (downstream/probe_sweep.py; CPU, detached, never the ledger):
+#   make ds-probe-sweep MODEL_ID=<snapshot> EMBEDDINGS_ROOT=<shared outputs root, read only> SWEEP_ROOT=<new dir>
+#        [EXPERIMENT=pooling|sweep|both] [SWEEP_TASKS=ec,go_mf,fold,lba,mn_esol] [SWEEP_SEEDS=0] [PROBE_JOBS=1] [PLAN=1]
 # ===================================================================
 
 TASK ?= ec
@@ -558,7 +561,7 @@ DS_DOWNLOAD_ARGS = $(if $(filter mn_% npass_% rnalig_%,$(TASK)),$(DS_MOLNET_ARGS
 
 .PHONY: ds-snapshot ds-prepare ds-fetch-models ds-download ds-process ds-validate ds-leakage ds-embed ds-probe ds-finetune ds-report test-downstream \
 	ds-ledger-add ds-ledger-annotate ds-ledger-report ds-summary ds-missing ds-compare ds-ledger-verify ds-ledger-recompute \
-	ds-run ds-ecfp ds-status
+	ds-run ds-ecfp ds-probe-sweep ds-status
 
 ds-snapshot:
 	@test -n "$(CKPT)" -a -n "$(NAME)" || { echo "ERROR: set CKPT and NAME"; exit 1; }
@@ -737,6 +740,25 @@ else
 	$(CONDA_RUN) $(LEDGER_ENV) $(DS_ECFP_CMD)
 endif
 
+# Pooling and probe-hyperparameter sweeps on cached embeddings (downstream/probe_sweep.py; CPU, detached like ds-run).
+# Reads EMBEDDINGS_ROOT (the shared outputs root, read only), writes only under SWEEP_ROOT (a new directory, refused if it is
+# the embeddings root, the default outputs root or already an outputs root) and never touches the results ledger.
+EXPERIMENT ?= both
+SWEEP_TASKS ?= ec,go_mf,fold,lba,mn_esol
+SWEEP_SEEDS ?= 0
+DS_SWEEP_CMD = python -u -m downstream.probe_sweep --model-id "$(MODEL_ID)" --embeddings-root "$(EMBEDDINGS_ROOT)" \
+	--outputs-root "$(SWEEP_ROOT)" --experiment $(EXPERIMENT) --tasks $(SWEEP_TASKS) --seeds $(SWEEP_SEEDS) --jobs $(PROBE_JOBS) \
+	--threads $(DS_THREADS) --log-root $(LOG_MONTH_DIR) $(if $(filter 1,$(PLAN)),--plan,)
+
+ds-probe-sweep:
+	@test -n "$(MODEL_ID)" -a -n "$(EMBEDDINGS_ROOT)" -a -n "$(SWEEP_ROOT)" || { echo "ERROR: set MODEL_ID, EMBEDDINGS_ROOT and SWEEP_ROOT"; exit 1; }
+ifeq ($(filter 1,$(PLAN) $(FOREGROUND)),)
+	@mkdir -p $(LOG_MONTH_DIR)
+	$(call DS_DETACH,$(LOG_MONTH_DIR)/ds_probe_sweep_$(_LOG_DATETIME)_$$$$.log,$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" $(DS_SWEEP_CMD))
+else
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" $(DS_SWEEP_CMD)
+endif
+
 # Newest ds_*.log files of this month with their EXIT_CODE line. No EXIT_CODE: still running, killed, or a
 # foreground log; check the process (make status) before concluding anything.
 ds-status:
@@ -785,6 +807,7 @@ help:
 	@echo "                                         Embed + probe + ledger for one model (GPU, detached)"
 	@echo "                                         HEADS=linear,mlp,finetune adds fine-tuning; HEADS=finetune alone skips the probes"
 	@echo "    make ds-ecfp [TASKS=all|molnet|npass|mn_bbbp,..] [PLAN=1]   ECFP4 fingerprint baselines of the MoleculeNet and NPASS tasks (CPU, detached)"
+	@echo "    make ds-probe-sweep MODEL_ID=<snapshot> EMBEDDINGS_ROOT=<outputs root> SWEEP_ROOT=<new dir> [PLAN=1]   Pooling / probe-setting sweeps on cached embeddings (CPU, detached)"
 	@echo "    make ds-status                       Recent ds-* logs with their EXIT_CODE"
 	@echo "    make ds-snapshot CKPT=<ckpt> NAME=<snapshot> ALIAS=current_best"
 	@echo "    make ds-download TASK=ec / ds-process TASK=ec WORKERS=16   (data, explicit decision)"
