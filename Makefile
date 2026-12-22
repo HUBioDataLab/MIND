@@ -137,7 +137,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data eval-pretrain eval-counterfactual pilot-summary scale-eta \
+.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data seen-counts eval-pretrain eval-counterfactual pilot-summary scale-eta \
 	scale-run scale-status scale-stop scale-pilot scale-pilot-pick
 
 PLAN_EPOCHS ?= 5
@@ -180,6 +180,13 @@ verify-data:
 	if [ $$rc -ne 0 ]; then grep -E '^FAIL' $$verify_log >&2; fi; \
 	echo "log: $$verify_log"; \
 	exit $$rc
+
+# Planned visits per dataset and per example over a config's train epochs (CPU, metadata only, detached):
+# OUT=<new dir> (required); CONFIG, SEED, EPOCHS as for train; SEEN_ARGS="--every 10 --mol-ids". Summary: <OUT>/summary.json.
+seen-counts:
+	@test -n "$(OUT)" || { echo "ERROR: set OUT=<new dir>"; exit 1; }
+	@mkdir -p $(LOG_MONTH_DIR)
+	@$(call DS_DETACH,$(LOG_MONTH_DIR)/seen_counts_$(CONFIG_TAG)_$(_LOG_DATETIME).log,$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 10 python -u -m core.seen_counts --config-yaml-path $(CONFIG_FILE) $(TRAIN_SEED_ARGS) $(TRAIN_EPOCH_ARGS) --out-dir "$(OUT)" $(SEEN_ARGS))
 
 train:
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then \
@@ -764,6 +771,7 @@ help:
 	@echo "    make scale-pilot SIZE=30m LRS=\"<lr> ..\" GPUS=\"<id> ..\" EPOCHS=10 SEED=42  One pilot per LR; scale-pilot-pick SIZE=30m"
 	@echo "    make train CONFIG=pretraining_config_protein_only EPOCHS=500 SEED=42  Protein-only (outputs/protein_only/)"
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
+	@echo "    make seen-counts OUT=<new dir> [CONFIG=<config>] [SEED=42] [EPOCHS=100]  Planned visits per dataset and example (CPU, detached)"
 	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"
 	@echo "    make test-unit                       Run the complete unit-test suite"
 	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"

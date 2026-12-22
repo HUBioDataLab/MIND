@@ -294,6 +294,38 @@ describes the plan only; it does not show that Lightning consumed all of it. Wit
 and `cycle_to_quota` is `false`. Dynamic batching is also used for validation and test
 when enabled; those loaders are deterministic and single-pass.
 
+## Counting how often each dataset and example is seen
+
+The epoch plan is deterministic (seed, epoch and chunk metadata only), so the number of
+times every train example is visited can be reproduced on the CPU without training:
+
+```bash
+make seen-counts CONFIG=pretraining_config_scale_30m SEED=42 EPOCHS=100 OUT=<new directory>
+```
+
+[`core/seen_counts.py`](../../core/seen_counts.py) builds the trainer's own train split and
+`ImprovedDynamicBatchSampler`, replays `set_epoch(e)` for the epoch range and counts the planned
+visits (it reads chunk metadata only; measured for the 100-epoch plan of a four-domain config: about
+20 GB of RAM and about 22 minutes on one CPU core). Epochs are the 0-based sampler epochs the trainer
+passes to `set_epoch` (the n-th training epoch is sampler epoch n-1). Output directory:
+
+- `epoch_totals.csv`: per epoch and domain `samples`, `unique`, `repeated`, `atoms`, `available`,
+  `planned_batches`. Each row is recounted from the plan and must equal the sampler's own plan
+  summary (the per-domain `samples= unique= repeated=` log line), otherwise the tool stops.
+- `visits_<domain>.npz`: one array per train example of the domain, aligned: `global_index`
+  (dataset index), `chunk_index`, `local_index`, `visits` (smallest unsigned integer type that
+  fits); `--mol-ids` (`SEEN_ARGS="--mol-ids"`) adds `mol_id`. `chunks.json` maps `chunk_index` to the
+  chunk file, domain, split tag and index range. Examples never selected stay in the arrays with 0.
+- `summary.json`: per domain total visits, mean passes (visits per train example), coverage
+  fraction, never-seen count, maximum and the full histogram of visit counts, for the whole run and
+  after every `--every` epochs (default 10).
+
+Scope: these are PLANNED visits of the train split. The tool does not read trainer progress, so
+it does not show that the trainer consumed every planned batch (see the epoch-length note
+above), and it covers the global plan only (the plan is the same for any number of GPUs).
+Only `ImprovedDynamicBatchSampler` configs are supported; other samplers, `max_samples`
+and configs without dynamic atom batching are refused.
+
 ## Integrity checks
 
 Before using a new chunk, check metadata, graph tensor lengths, edge bounds,
