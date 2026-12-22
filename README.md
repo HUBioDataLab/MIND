@@ -1,4 +1,4 @@
-# MIND — Molecular INtelligence through Domains
+# MIND — Molecular Intelligence for Novel Discovery
 
 MIND is a self-supervised **foundation-model pretraining framework for molecules**.
 One shared graph transformer is trained on **proteins, RNA and small molecules at the
