@@ -2111,6 +2111,46 @@ def test_launch_fails_when_the_driver_died_in_a_non_terminal_state(env, capsys, 
     assert "FAILED" in out and repr(phase) in out and "Running:" not in out
 
 
+@pytest.mark.parametrize("phase", ["training", "snapshot", "waiting_for_gpus", "eval"])
+def test_launch_fails_when_the_driver_died_after_it_left_the_pre_stage_states(env, capsys, phase):
+    request = _bound_run(env)
+    check = env.preflight(request)
+
+    def spawn(argv, log):
+        process = subprocess.Popen([sys.executable, "-c", "pass"])      # a real process that has really exited
+        process.wait(timeout=10)
+        assert scaling.read_proc(process.pid) is None
+        scaling.write_json_atomic(request.files.state_json, {"state": phase, "driver_pid": process.pid})
+        return process.pid
+
+    assert scaling.launch(request, check, env.commands, spawn=spawn, ready_timeout=0.2) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and repr(phase) in out and "scale-status" in out and "Running:" not in out
+
+
+def test_wait_ready_fails_for_a_zombie_driver_in_the_training_state(env):
+    request = _bound_run(env)
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.monotonic() + 10
+        while getattr(scaling.read_proc(process.pid), "state", None) != "Z":
+            assert time.monotonic() < deadline, "the child never became a zombie"
+            time.sleep(0.01)
+        scaling.write_json_atomic(request.files.state_json, {"state": "training", "driver_pid": process.pid})
+        state = scaling.wait_ready(request.files, process.pid, timeout=5, poll=0.01)
+    finally:
+        process.wait(timeout=10)
+    assert state["state"] == "failed" and "'training'" in state["reason"]
+
+
+@pytest.mark.parametrize("phase", ["training", "snapshot", "waiting_for_gpus", "eval"])
+def test_wait_ready_still_returns_the_state_of_a_live_driver_beyond_the_pre_stage(env, phase):
+    request = _bound_run(env)
+    scaling.write_json_atomic(request.files.state_json, {"state": phase, "driver_pid": os.getpid()})
+    assert scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01) == {
+        "state": phase, "driver_pid": os.getpid()}
+
+
 @pytest.mark.parametrize("final", ["done", "failed"])
 def test_wait_ready_still_returns_the_terminal_state_of_a_dead_driver(env, final):
     request = _bound_run(env)

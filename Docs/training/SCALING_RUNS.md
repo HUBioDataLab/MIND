@@ -115,11 +115,13 @@ scope, so a `KeyboardInterrupt` there leaves no ended-driver record (and the loc
 waits up to `--ready-timeout` (300 s) for the first state beyond `verifying_data` and `starting`; if the driver is
 still verifying then, the command exits 0 and says that the data is not verified yet and no stage has started (it does
 not report a verified inventory or a started training), and the driver keeps running. If the driver process has
-already exited while the state is still `starting` or `verifying_data`, or before it wrote any state, the command
-fails with exit 1 and names that state; only a terminal `done` or `failed` written by that driver is reported as its
-outcome. The command returns as soon as the state is any other one (`training`, `snapshot`, `waiting_for_gpus`, `eval`),
-without checking whether the driver is alive: a driver that dies in one of those states is not detected by `make
-scale-run` (it exits 0 and prints `Running`); check liveness with `make scale-status`.
+already exited while the state is `starting` or `verifying_data`, or before it wrote any state, the command fails with
+exit 1 and names that state; the same holds when the driver has exited while the state is any other non-terminal one
+(`training`, `snapshot`, `waiting_for_gpus`, `eval`) at the time the command checks. Only a terminal `done` or `failed`
+written by that driver is reported as its outcome. The command returns as soon as the driver is alive and its state is
+beyond `verifying_data`; it does not watch the run afterwards, so a driver that dies later is found with `make
+scale-status` (verdict `NOT_RUNNING`). A failure reported for a dead driver does not stop a training process that the
+driver started in its own session: `make scale-status` shows whether one is still alive.
 
 | Stage | What it does | Failed when |
 |---|---|---|
