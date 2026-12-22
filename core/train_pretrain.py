@@ -45,7 +45,7 @@ from data_loading.cache_to_pyg import OptimizedUniversalQM9Dataset
 from data_loading.pretraining_transforms import MaskAtomTypes, AddRandomNoise
 from data_loading.chunk_names import is_staging_chunk_dir
 from data_loading.chunk_sampler import ChunkAwareSampler
-from data_loading.corpus_exclusions import corpus_exclusions_from_config_value
+from data_loading.corpus_exclusions import corpus_exclusions_from_config_value, verify_manifest_identity
 from data_loading.dynamic_chunk_sampler import DynamicChunkAwareBatchSampler
 from data_loading.pt_schema import edge_free_runtime_contract_from_config
 from data_loading.improved_dynamic_sampler import ImprovedDynamicBatchSampler
@@ -217,11 +217,18 @@ def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_file
         return None, {}
     loaded = {str(Path(f).resolve()) for f in loaded_chunk_files}
     inventory = {}
+    identity_dirs = {}
+    unimol_prefix = None
     for dtype, dtype_config in multi_domain_config['datasets'].items():
         domain = METADATA_DOMAIN_NAMES.get(dtype, dtype)
         if not dtype_config.get('enabled', False) or domain not in manifest.mol_ids:
             continue
         splits_config = dtype_config.get('splits')
+        split_dirs = ({name: (splits_config.get(name) or {}).get('chunk_dir') for name in ('train', 'val', 'test')}
+                      if splits_config is not None else None)
+        identity_dirs[domain] = split_dirs if split_dirs is not None and all(split_dirs.values()) else None
+        if domain == 'unimol' and identity_dirs[domain] is not None and split_dirs['train'].endswith('_train'):
+            unimol_prefix = split_dirs['train'][:-len('_train')]
         chunk_dirs = ([s['chunk_dir'] for s in splits_config.values() if s is not None and s.get('chunk_dir')]
                       if splits_config is not None else [dtype_config.get('chunk_dir', '')])
         for chunk_dir in chunk_dirs:
@@ -232,6 +239,8 @@ def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_file
                     inventory.setdefault(domain, [])
                     if pt_file not in inventory[domain]:
                         inventory[domain].append(pt_file)
+    # The recorded build/plan/metadata identity must equal that of the data opened here (fails on any difference).
+    verify_manifest_identity(manifest, identity_dirs, unimol_build_prefix=unimol_prefix)
     return manifest, {
         'excluded_ids_by_domain': manifest.mol_ids,
         'exclusion_inventory_chunk_files': inventory,
@@ -244,6 +253,7 @@ def corpus_exclusion_provenance(manifest, dataset) -> dict:
         'manifest': manifest.path,
         'sha256': manifest.sha256,
         'requested_ids_by_domain': manifest.requested_counts(),
+        'verified_identity': manifest.verified_identity,
         'per_domain': dataset.corpus_exclusion_report,
     }
 

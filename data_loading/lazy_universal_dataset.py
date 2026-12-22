@@ -771,7 +771,9 @@ class LazyUniversalDataset(Dataset):
                 if not isinstance(mol_id, str):
                     raise ValueError(
                         f"cannot exclude {domain} graphs by id: chunk {self.chunk_pt_files[chunk_idx]} has a "
-                        f"sample without a string mol_id (idx={sample.get('idx')}, mol_id={mol_id!r})"
+                        f"sample without a string mol_id (idx={sample.get('idx')}, mol_id={mol_id!r}); the "
+                        f"chunk stores no per-graph ids, so a manifest that lists {domain} ids cannot be "
+                        f"applied to it (use chunks that store ids, or a manifest without a {domain} section)"
                     )
                 if mol_id not in ids:
                     continue
@@ -827,7 +829,8 @@ class LazyUniversalDataset(Dataset):
                 if not isinstance(mol_id, str):
                     raise ValueError(
                         f"exclusion inventory chunk {pt_file} has a sample without a string mol_id "
-                        f"(idx={sample.get('idx')}, mol_id={mol_id!r})"
+                        f"(idx={sample.get('idx')}, mol_id={mol_id!r}); the chunk stores no per-graph ids, "
+                        f"so a manifest that lists {domain} ids cannot be applied to it"
                     )
                 if mol_id in wanted:
                     found.add(mol_id)

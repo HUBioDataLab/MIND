@@ -9,7 +9,8 @@ File format (JSON, schema ``mind_corpus_exclusions_v1``)::
       "domains": {
         "protein": {"mol_ids": ["<id>", ...]},
         "rna":     {"mol_ids": ["<id>", ...]},
-        "coconut": {"mol_ids": ["<id>", ...]}
+        "coconut": {"mol_ids": ["<id>", ...]},
+        "unimol":  {"mol_ids": ["unimol_<record>", ...]}
       },
       "counts":  {...},
       "sources": {...}
@@ -17,32 +18,36 @@ File format (JSON, schema ``mind_corpus_exclusions_v1``)::
 
 Domain keys are the chunk-metadata ``dataset_type`` names the multi-domain loader uses
 (config key ``pdb`` is ``protein``, ``metabolite`` is ``coconut``). A ``mol_id`` is the exact
-string stored in the chunk metadata ``samples[].mol_id``. ``counts`` and ``sources`` are
-informational and not validated. UniMol chunk metadata carries no per-graph id, so a manifest
-that names ``unimol`` is refused.
+string stored in the chunk metadata ``samples[].mol_id``. ``counts`` is informational and not
+validated. ``sources.chunk_metadata[<domain>]`` records the identity of the chunk metadata the ids were
+verified against (number of metadata files and a SHA-256 over their names and bytes); the loader
+recomputes it for every domain it loads and refuses a manifest whose recorded identity differs from the
+data it opens (``verify_manifest_identity``). A UniMol manifest also records the build manifest and plan
+hashes (``sources.unimol.build``), which are checked the same way.
+
+UniMol ids can only be matched in chunks whose metadata stores one ``mol_id`` per graph (the
+chunks of ``data_loading.build_unimol``). Chunks built without per-graph ids cannot be matched:
+applying a manifest that names ``unimol`` to them is refused by the dataset, never ignored. A
+manifest without a ``unimol`` section does not touch UniMol chunks of either kind.
 """
 
 import hashlib
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Mapping, Optional
+
+from data_loading.chunk_names import is_staging_chunk_dir
 
 CORPUS_EXCLUSION_SCHEMA = "mind_corpus_exclusions_v1"
 # Metadata dataset types whose chunk metadata stores one ``mol_id`` per graph.
-EXCLUSION_DOMAINS = ("protein", "rna", "coconut")
-# Known domains whose chunk metadata has no per-graph id (nothing to match against).
-DOMAINS_WITHOUT_CHUNK_IDS = ("unimol",)
+EXCLUSION_DOMAINS = ("protein", "rna", "coconut", "unimol")
 
 
 def validate_excluded_ids(domain: str, ids: Iterable, origin: str) -> frozenset:
     """Check one domain's id collection and return it as a frozenset of non-empty strings."""
     if not isinstance(domain, str) or domain not in EXCLUSION_DOMAINS:
-        if domain in DOMAINS_WITHOUT_CHUNK_IDS:
-            raise ValueError(
-                f"{origin}: domain {domain!r} has no per-graph ids in its chunk metadata, so its "
-                "graphs cannot be excluded by id; remove it from the exclusions"
-            )
         raise ValueError(
             f"{origin}: unknown exclusion domain {domain!r}; expected one of {list(EXCLUSION_DOMAINS)}"
         )
@@ -73,6 +78,9 @@ class CorpusExclusions:
     path: str
     sha256: str
     mol_ids: Dict[str, frozenset]
+    sources: Any = field(default=None, compare=False)
+    # filled by ``verify_manifest_identity``: domain -> the identity that was recomputed from the opened data
+    verified_identity: Dict[str, dict] = field(default_factory=dict, compare=False)
 
     def requested_counts(self) -> Dict[str, int]:
         return {domain: len(ids) for domain, ids in sorted(self.mol_ids.items())}
@@ -106,6 +114,7 @@ def load_corpus_exclusions(path) -> CorpusExclusions:
         path=str(manifest_path.resolve()),
         sha256=hashlib.sha256(raw).hexdigest(),
         mol_ids=mol_ids,
+        sources=manifest.get("sources"),
     )
 
 
@@ -116,3 +125,131 @@ def corpus_exclusions_from_config_value(value: Optional[str]) -> Optional[Corpus
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError(f"multi_domain.corpus_exclusions must be null or a manifest path, got {value!r}")
     return load_corpus_exclusions(value)
+
+
+# --------------------------------------------------------------------------- build identity
+
+IDENTITY_SPLITS = ("train", "val", "test")
+_CHUNK_DIR_NAME = re.compile(r"_chunk_(\d+)$")
+
+
+def metadata_digest_line(chunk_dir_name: str, file_name: str, raw: bytes) -> bytes:
+    """One line of the chunk-metadata digest; the manifest generator and the loader share this format."""
+    return f"{chunk_dir_name}/{file_name} {hashlib.sha256(raw).hexdigest()} {len(raw)}\n".encode()
+
+
+def chunk_metadata_identity(split_chunk_dirs: Mapping[str, str]) -> dict:
+    """Identity of the chunk metadata of one domain: ``{"metadata_files": n, "metadata_digest_sha256": hex}``.
+
+    ``split_chunk_dirs`` maps each of train, val and test to the configured ``chunk_dir`` of that split; its
+    finished chunk directories are ``<chunk_dir>_chunk_*``. The digest covers, split by split and chunk
+    directory by chunk directory in name order, the directory name, the metadata file name, the SHA-256 and
+    the size of the single ``processed/*_metadata.json``. It does not depend on the absolute location.
+    """
+    if sorted(split_chunk_dirs) != sorted(IDENTITY_SPLITS):
+        raise ValueError(f"chunk metadata identity needs the splits {list(IDENTITY_SPLITS)}, got {sorted(split_chunk_dirs)}")
+    digest = hashlib.sha256()
+    files = 0
+    for split in IDENTITY_SPLITS:
+        base = Path(split_chunk_dirs[split])
+        found = [path for path in sorted(base.parent.glob(f"{base.name}_chunk_*")) if not is_staging_chunk_dir(path)]
+        for path in found:
+            if not path.is_dir() or _CHUNK_DIR_NAME.search(path.name) is None:
+                raise ValueError(f"unexpected entry among the chunks of {base}: {path}")
+        if not found:
+            raise ValueError(f"no chunk directories found for {base}_chunk_*")
+        for chunk_dir in found:
+            metadata_files = sorted((chunk_dir / "processed").glob("*_metadata.json"))
+            if len(metadata_files) != 1:
+                raise ValueError(
+                    f"{chunk_dir}: expected exactly one processed/*_metadata.json, found {len(metadata_files)}"
+                )
+            digest.update(metadata_digest_line(chunk_dir.name, metadata_files[0].name, metadata_files[0].read_bytes()))
+            files += 1
+    return {"metadata_files": files, "metadata_digest_sha256": digest.hexdigest()}
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_manifest_identity(
+    manifest: CorpusExclusions,
+    split_chunk_dirs_by_domain: Mapping[str, Optional[Mapping[str, str]]],
+    unimol_build_prefix: Optional[str] = None,
+) -> Dict[str, dict]:
+    """Refuse a manifest that was produced for a different build than the one being opened.
+
+    For every domain of ``split_chunk_dirs_by_domain`` that the manifest lists, the recorded chunk-metadata
+    identity must equal the identity recomputed from the opened chunk directories. A manifest that records no
+    identity for such a domain, or a domain whose configured layout has no train/val/test chunk directories
+    (value ``None``), is refused too: nothing is skipped silently. For ``unimol`` the recorded build manifest
+    and plan hashes are compared with ``<unimol_build_prefix>_build_manifest.json`` as well.
+    Returns ``domain -> verified identity``.
+    """
+    sources = manifest.sources if isinstance(manifest.sources, dict) else {}
+    recorded_all = sources.get("chunk_metadata") if isinstance(sources.get("chunk_metadata"), dict) else {}
+    verified: Dict[str, dict] = {}
+    for domain in sorted(manifest.mol_ids):
+        if domain not in split_chunk_dirs_by_domain:
+            continue
+        origin = f"corpus exclusion manifest {manifest.path}, domain {domain!r}"
+        dirs = split_chunk_dirs_by_domain[domain]
+        if dirs is None:
+            raise ValueError(
+                f"{origin}: the data selection of this domain has no train/val/test chunk directories, so the build "
+                f"identity recorded in the manifest cannot be compared with the data that would be opened"
+            )
+        recorded = recorded_all.get(domain)
+        if not isinstance(recorded, dict) or not {"metadata_files", "metadata_digest_sha256"} <= set(recorded):
+            raise ValueError(
+                f"{origin}: the manifest records no chunk-metadata identity (sources.chunk_metadata.{domain}); "
+                f"regenerate it with data_loading.build_corpus_exclusion_manifest"
+            )
+        actual = chunk_metadata_identity(dirs)
+        if (recorded["metadata_files"], recorded["metadata_digest_sha256"]) != (
+                actual["metadata_files"], actual["metadata_digest_sha256"]):
+            raise ValueError(
+                f"{origin} was produced for a different build than the one being opened. Recorded identity: "
+                f"{recorded['metadata_files']} metadata files, digest {recorded['metadata_digest_sha256']} "
+                f"(prefix {recorded.get('prefix')}). Opened data: {actual['metadata_files']} metadata files, digest "
+                f"{actual['metadata_digest_sha256']} (chunk directories {dict(dirs)}). Regenerate the manifest for "
+                f"this build or open the build it was made for"
+            )
+        verified[domain] = {**actual, "chunk_dirs": dict(dirs)}
+        if domain == "unimol":
+            verified[domain]["build"] = _verify_unimol_build(sources, unimol_build_prefix, origin)
+    manifest.verified_identity.update(verified)
+    return verified
+
+
+def _verify_unimol_build(sources: dict, prefix: Optional[str], origin: str) -> dict:
+    unimol = sources.get("unimol") if isinstance(sources.get("unimol"), dict) else {}
+    recorded = unimol.get("build") if isinstance(unimol.get("build"), dict) else {}
+    recorded_manifest = recorded.get("build_manifest") if isinstance(recorded.get("build_manifest"), dict) else {}
+    if not recorded_manifest.get("sha256") or not recorded.get("plan_sha256"):
+        raise ValueError(
+            f"{origin}: the manifest records no UniMol build manifest or plan hash (sources.unimol.build); "
+            f"regenerate it with data_loading.build_corpus_exclusion_manifest"
+        )
+    if not prefix:
+        raise ValueError(f"{origin}: the UniMol build prefix of the opened data is unknown")
+    path = Path(f"{prefix}_build_manifest.json")
+    if not path.is_file():
+        raise ValueError(f"{origin}: the build manifest of the opened data is missing: {path}")
+    actual_sha = _sha256_file(path)
+    try:
+        actual_plan = json.loads(path.read_text()).get("plan_sha256")
+    except ValueError as error:
+        raise ValueError(f"{origin}: {path} is not valid JSON: {error}") from error
+    if actual_sha != recorded_manifest["sha256"] or actual_plan != recorded["plan_sha256"]:
+        raise ValueError(
+            f"{origin} was produced for a different UniMol build than the one being opened. Recorded: build manifest "
+            f"sha256 {recorded_manifest['sha256']}, plan sha256 {recorded['plan_sha256']}. Opened ({path}): build "
+            f"manifest sha256 {actual_sha}, plan sha256 {actual_plan}"
+        )
+    return {"build_manifest": str(path), "build_manifest_sha256": actual_sha, "plan_sha256": actual_plan}

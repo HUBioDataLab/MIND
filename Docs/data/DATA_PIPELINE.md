@@ -251,8 +251,12 @@ Every chunk of a split prefix then belongs to that split as a whole. `splits` an
 `train`/`val`/`test` keys are accepted and an empty split raises. Domains without
 `splits:` are pooled and split randomly 80/10/10 with the run seed
 (`split_dataset` in [`train_pretrain.py`](../../core/train_pretrain.py)). The
-1M protein, full RNA, UniMol (train chunks 0-197, val 198, test 199) and COCONUT
-(0-494 / 495 / 496) configs use fixed splits.
+1M protein, full RNA, UniMol and COCONUT configs use fixed splits. A `chunk_range` indexes the
+name-sorted list of chunk directories found for a prefix, not the number in the directory name
+(the legacy UniMol prefix lists `chunk_100` before `chunk_11`, so the list position 198 is
+`universal_unimol_chunk_98`). The configs that read the legacy `universal_unimol` prefix select list
+positions 0-197 / 198 / 199 of that one pooled prefix. A UniMol prefix built by `make build-unimol`
+has one directory prefix per split and needs no range.
 
 With dynamic batching, [`ImprovedDynamicBatchSampler`](../../data_loading/improved_dynamic_sampler.py)
 packs complete graphs up to `max_atoms_per_batch`. That value is a packing
@@ -332,8 +336,11 @@ and configs without dynamic atom batching are refused.
 `CORPUS=clean` the graphs listed in an exclusion manifest are skipped at load time in all
 splits (train, validation, test); the samplers and the evaluation loader never see them.
 Chunk files and their metadata are not changed, so the same chunks serve both settings.
-UniMol is not affected: its chunk metadata has no per-graph id, and a manifest that names
-it is refused.
+UniMol is matched by id like the other domains, but only in chunks whose metadata stores one
+`mol_id` per graph (`unimol_<record>`, written by `data_loading/build_unimol.py`). UniMol
+chunks built without ids store none: a manifest that has a `unimol` section is refused for them
+with an error, never applied as a no-op, while a manifest without that section leaves UniMol
+chunks of either kind untouched.
 
 ```bash
 make train CONFIG=m CORPUS=clean CORPUS_MANIFEST=<manifest json> ...
@@ -354,7 +361,8 @@ Manifest (JSON, schema `mind_corpus_exclusions_v1`):
 
 ```json
 {"schema": "mind_corpus_exclusions_v1",
- "domains": {"protein": {"mol_ids": ["<id>"]}, "rna": {"mol_ids": ["<id>"]}, "coconut": {"mol_ids": ["<id>"]}},
+ "domains": {"protein": {"mol_ids": ["<id>"]}, "rna": {"mol_ids": ["<id>"]}, "coconut": {"mol_ids": ["<id>"]},
+             "unimol": {"mol_ids": ["unimol_<record>"]}},
  "counts": {}, "sources": {}}
 ```
 
@@ -363,11 +371,52 @@ A `mol_id` is the exact string in the chunk metadata (`samples[].mol_id`) of tha
 run; an id that sits only in a chunk outside the loaded selection (another split or
 outside `chunk_range`) is counted and reported. The manifest path, its SHA-256 and the
 per-domain counts are logged and recorded with the run. The manifest is produced by a
-separate tool; this loader only reads it.
+separate tool (`data_loading/build_corpus_exclusion_manifest.py`); this loader only reads it.
+
+Build identity. The manifest records, per domain, the identity of the chunk metadata its ids
+were verified against (`sources.chunk_metadata.<domain>`: the number of metadata files and a
+SHA-256 over the chunk directory names, metadata file names, file hashes and sizes of all
+train, validation and test chunks), and for UniMol the SHA-256 of the build manifest and of the
+plan (`sources.unimol.build`). When a manifest is applied, the loader recomputes these values for
+every domain it opens and stops with an error that names both identities if they differ; a manifest
+that records no identity for an opened domain, or a domain configured without separate
+train/validation/test chunk directories, is refused as well. A domain that the run does not enable is
+not opened and not compared. The check is by content, so a rebuilt or extended corpus (for example a
+record that failed in one build and was built in another) needs a regenerated manifest; the path of the
+data does not matter.
+
+The tool's UniMol section is optional (without its options the manifest has no `unimol`
+domain). It needs the finished UniMol build (`<prefix>_plan.csv.gz`, chunks, and a complete
+`<prefix>_build_manifest.json` that records the same plan), a SMILES list that contains every
+SMILES of the build input, and the table of downstream validation and test molecules. Matching is
+at connectivity level: a UniMol molecule is excluded when the first 14 characters of its
+InChIKey (RDKit) equal those of a downstream molecule, so stereoisomers, charge and isotope
+variants of a downstream molecule are excluded as well. Salts and mixtures are not stripped: a
+multi-component molecule matches only when its whole-molecule InChIKey agrees. Every planned record
+of a matched molecule is verified, and only the built ones are listed (a molecule can occupy several
+records): each planned record must be in the chunk metadata or be a recorded build failure of the
+planned chunk. Records that are recorded failures are not in the manifest (they appear in its counts
+only), which is why the build identity above is checked. A molecule RDKit cannot parse has no
+InChIKey and is not matched; such counts are reported in `counts`.
+
+Downstream reference table. The molecule sections (COCONUT and UniMol) compare against a table of
+the validation and test molecules of the downstream tasks (`dataset, task, split, smiles, inchikey`).
+The generator derives the active tasks from the downstream task registry and refuses a table
+that has no validation or test row for any task with a molecule side (the MoleculeNet and NPASS
+tasks, the ligands of the ATOM3D-LBA identity splits, and the ligands of every split tag of the
+RNA-ligand tasks), a row of an unknown task, or a task whose modality it does not know. A new
+downstream task with molecules therefore stops the generator until its rows are added. The covered scope (rows
+per task and split) is recorded in `sources.downstream_reference_scope`. Only validation and test
+molecules are listed; the training molecules of a downstream task are not excluded. The plan carries a
+64-bit hash of each molecule's SMILES, and the SMILES list is looked up through it; a planned
+molecule without a SMILES in the list stops the run. Before the build is finished the same
+matching can be run on the plan alone (`--unimol-plan-report`), which writes a report that no
+loader accepts and reads no chunk.
 
 What the manifest covers is whatever its producer listed, by exact id. This switch does not
-add structural similarity filtering, removal of homologs below the identity threshold used to
-build the list, or any check of UniMol against MoleculeNet overlap.
+add structural similarity filtering or removal of homologs below the identity threshold used to
+build the list. For UniMol only copies of downstream molecules (same connectivity) are excluded;
+close analogues, scaffold neighbours and molecules without an InChIKey stay in the corpus.
 
 ## Integrity checks
 

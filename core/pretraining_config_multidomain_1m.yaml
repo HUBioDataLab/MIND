@@ -63,7 +63,7 @@ multi_domain:
       unimol: 20
   max_cache_chunks: 10
   # null = no exclusion. Or the path of a mind_corpus_exclusions_v1 JSON manifest (graph ids per domain
-  # protein/rna/coconut) removed from train, val and test at load time; no chunk file is rewritten.
+  # protein/rna/coconut/unimol) removed from train, val and test at load time; no chunk file is rewritten.
   # `--corpus-exclusions PATH` overrides it.
   corpus_exclusions: null
 

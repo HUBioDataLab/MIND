@@ -17,7 +17,7 @@ from core.train_pretrain import (
     load_universal_dataset,
     split_dataset,
 )
-from data_loading.corpus_exclusions import CORPUS_EXCLUSION_SCHEMA, load_corpus_exclusions
+from data_loading.corpus_exclusions import CORPUS_EXCLUSION_SCHEMA, chunk_metadata_identity, load_corpus_exclusions
 from data_loading.lazy_universal_dataset import LazyUniversalDataset
 
 # Metadata dataset types of the loader: config key pdb -> protein, metabolite -> coconut.
@@ -50,7 +50,38 @@ def _write_chunk(root, prefix, index, sizes, dataset_type, split=None, with_ids=
     return str(pt_file)
 
 
+# Chunk directory prefixes of the three fixture layouts, per manifest domain (train, val, test).
+_LAYOUT_PREFIXES = {"protein": ("ptrain", "pval", "ptest"), "rna": ("rtrain", "rval", "rtest"),
+                    "unimol": ("u_train", "u_val", "u_test")}
+UNIMOL_PLAN_SHA = "ab" * 32
+
+
+def _write_unimol_build_manifest(tmp_path, plan_sha=UNIMOL_PLAN_SHA):
+    path = tmp_path / "u_build_manifest.json"
+    path.write_text(json.dumps({"status": "complete", "plan_sha256": plan_sha}))
+    return path
+
+
+def _identity_sources(tmp_path, domains):
+    """``sources.chunk_metadata`` for the domains whose fixture chunks exist, as the generator records them."""
+    recorded = {}
+    for domain in domains:
+        prefixes = _LAYOUT_PREFIXES.get(domain)
+        if prefixes is not None and all((tmp_path / f"{prefix}_chunk_000").is_dir() for prefix in prefixes):
+            recorded[domain] = chunk_metadata_identity(
+                dict(zip(("train", "val", "test"), (str(tmp_path / prefix) for prefix in prefixes))))
+    sources = {"chunk_metadata": recorded}
+    build_manifest = tmp_path / "u_build_manifest.json"
+    if "unimol" in recorded and build_manifest.is_file():
+        sources["unimol"] = {"build": {
+            "build_manifest": {"sha256": hashlib.sha256(build_manifest.read_bytes()).hexdigest()},
+            "plan_sha256": json.loads(build_manifest.read_text())["plan_sha256"]}}
+    return sources
+
+
 def _manifest(tmp_path, domains, name="exclusions.json", **extra):
+    if "sources" not in extra:
+        extra["sources"] = _identity_sources(tmp_path, domains)
     body = {"schema": CORPUS_EXCLUSION_SCHEMA,
             "domains": {d: {"mol_ids": sorted(ids)} for d, ids in domains.items()}, **extra}
     path = tmp_path / name
@@ -158,9 +189,12 @@ def test_listed_ids_disappear_from_train_val_and_test(corpus):
 
 
 def test_provenance_records_manifest_path_sha_and_counts(corpus):
-    manifest = _manifest(corpus, LISTED, counts={"anything": 1}, sources={"x": "y"})
+    manifest = _manifest(corpus, LISTED, counts={"anything": 1})
     dataset = load_universal_dataset(_config(corpus, manifest), "PDB", "")
     record = dataset.corpus_exclusion_provenance
+    identity = record["verified_identity"]
+    assert sorted(identity) == ["protein", "rna"] and identity["protein"]["metadata_files"] == 6
+    assert identity["rna"]["metadata_files"] == 3
     assert record["manifest"] == str(corpus / "exclusions.json")
     assert record["sha256"] == hashlib.sha256((corpus / "exclusions.json").read_bytes()).hexdigest()
     assert record["requested_ids_by_domain"] == {"protein": 4, "rna": 2}
@@ -298,7 +332,8 @@ def test_default_off_oversized_golden_values(corpus):
     ({"schema": CORPUS_EXCLUSION_SCHEMA}, "non-empty object"),
     ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {}}, "non-empty object"),
     ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"pdb": {"mol_ids": ["a"]}}}, "unknown exclusion domain"),
-    ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"unimol": {"mol_ids": ["a"]}}}, "no per-graph ids"),
+    ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"unimol": {"mol_ids": []}}}, "lists no ids"),
+    ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"unimol": {"mol_ids": ["unimol_1", "unimol_1"]}}}, "duplicate"),
     ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"protein": {"mol_ids": []}}}, "lists no ids"),
     ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"protein": {"mol_ids": ["a", 3]}}}, "non-empty strings"),
     ({"schema": CORPUS_EXCLUSION_SCHEMA, "domains": {"protein": {"mol_ids": ["a", ""]}}}, "non-empty strings"),
@@ -349,8 +384,8 @@ def test_dataset_constructor_validation(corpus):
     kwargs = dict(chunk_pt_files=files, verbose=False, load_metadata=True, chunk_split_tags=["train"])
     with pytest.raises(ValueError, match="unknown exclusion domain 'pdb'"):
         LazyUniversalDataset(excluded_ids_by_domain={"pdb": {"a"}}, **kwargs)
-    with pytest.raises(ValueError, match="no per-graph ids"):
-        LazyUniversalDataset(excluded_ids_by_domain={"unimol": {"a"}}, **kwargs)
+    with pytest.raises(ValueError, match="unknown exclusion domain 'metabolite'"):
+        LazyUniversalDataset(excluded_ids_by_domain={"metabolite": {"a"}}, **kwargs)
     with pytest.raises(ValueError, match="lists no ids"):
         LazyUniversalDataset(excluded_ids_by_domain={"protein": set()}, **kwargs)
     with pytest.raises(ValueError, match="non-empty strings"):
@@ -475,3 +510,199 @@ def test_base_configs_declare_the_key_so_an_overlay_can_set_it(tmp_path):
     overlay.write_text(f"base_config: {bare}\nmulti_domain:\n  corpus_exclusions: /m/clean.json\n")
     with pytest.raises(KeyError, match="multi_domain.corpus_exclusions"):
         load_config_yaml(overlay)
+
+
+# (5) UniMol: ids are matched in chunks that store them, refused in chunks that do not -------------
+
+
+def _unimol_split_config(tmp_path, exclusions):
+    config = _config(tmp_path, exclusions)
+    config.multi_domain["datasets"]["unimol"] = {"enabled": True, "splits": {
+        split: {"chunk_dir": str(tmp_path / f"u_{split}"), "chunk_range": None} for split in ("train", "val", "test")
+    }}
+    return config
+
+
+@pytest.fixture
+def unimol_corpus(corpus):
+    """The corpus with a second UniMol layout: per-split chunks whose metadata stores ``mol_id``."""
+    import shutil
+
+    shutil.rmtree(corpus / "mol_chunk_000")
+    _write_chunk(corpus, "u_train", 0, [5] * 12, "unimol", split="train")
+    _write_chunk(corpus, "u_train", 1, [5] * 12, "unimol", split="train")
+    _write_chunk(corpus, "u_val", 0, [5] * 6, "unimol", split="val")
+    _write_chunk(corpus, "u_test", 0, [5] * 6, "unimol", split="test")
+    _write_unimol_build_manifest(corpus)
+    return corpus
+
+
+def test_unimol_ids_are_excluded_in_every_split(unimol_corpus):
+    listed = {"u_train0_3", "u_train1_11", "u_val0_2", "u_test0_5"}
+    manifest = _manifest(unimol_corpus, {"unimol": listed})
+    dataset = load_universal_dataset(_unimol_split_config(unimol_corpus, manifest), "PDB", "")
+    assert {r["mol_id"] for r in dataset.id_excluded_records} == listed
+    report = dataset.corpus_exclusion_report["unimol"]
+    assert report["excluded_by_split"] == {"train": 2, "val": 1, "test": 1}
+    assert report["requested_ids"] == 4 and report["domain_loaded"] is True
+    train, val, test = split_dataset(dataset, seed=3)
+    for subset in (train, val, test):
+        for index in subset.indices:
+            assert index not in dataset.excluded_indices
+    assert dataset.excluded_records == []
+
+
+def test_unimol_id_found_nowhere_raises_and_one_in_an_unloaded_chunk_is_reported(unimol_corpus):
+    missing = _manifest(unimol_corpus, {"unimol": {"u_train0_3", "unimol_999"}}, name="missing.json")
+    with pytest.raises(ValueError, match=r"found in no loaded chunk.*unimol_999"):
+        load_universal_dataset(_unimol_split_config(unimol_corpus, missing), "PDB", "")
+    config = _unimol_split_config(unimol_corpus, _manifest(unimol_corpus, {"unimol": {"u_train0_3", "u_train1_4"}}))
+    config.multi_domain["datasets"]["unimol"]["splits"]["train"]["chunk_range"] = [0, 0]
+    report = load_universal_dataset(config, "PDB", "").corpus_exclusion_report["unimol"]
+    assert report["excluded_graphs"] == 1 and report["ids_outside_loaded_range"] == 1
+
+
+def test_manifest_with_unimol_section_is_refused_for_chunks_without_ids(corpus):
+    """The id-less UniMol layout stores no id: the unimol section must fail loudly, not match nothing."""
+    manifest = _manifest(corpus, {"unimol": {"unimol_1"}})
+    with pytest.raises(ValueError, match="no train/val/test chunk directories"):
+        load_universal_dataset(_config(corpus, manifest), "PDB", "")
+    mixed = _manifest(corpus, {"protein": {"ptrain0_3"}, "unimol": {"unimol_1"}}, name="mixed.json")
+    with pytest.raises(ValueError, match="no train/val/test chunk directories"):
+        load_universal_dataset(_config(corpus, mixed), "PDB", "")
+
+
+def test_manifest_without_unimol_section_leaves_id_less_unimol_chunks_untouched(corpus):
+    """A manifest that does not name unimol works with id-less UniMol chunks as it does without a manifest."""
+    baseline = load_universal_dataset(_config(corpus), "PDB", "")
+    dataset = load_universal_dataset(_config(corpus, _manifest(corpus, LISTED)), "PDB", "")
+    unimol = lambda ds: [i for i, m in enumerate(ds.sample_metadata_index) if m["dataset_type"] == "unimol"]
+    assert unimol(dataset) == unimol(baseline) != []
+    assert not set(unimol(dataset)) & dataset.excluded_indices
+    assert "unimol" not in dataset.corpus_exclusion_report
+
+
+def test_unimol_domain_not_loaded_is_reported_not_an_error(corpus):
+    config = _config(corpus, _manifest(corpus, {"protein": {"ptrain0_3"}, "unimol": {"unimol_1"}}))
+    config.multi_domain["datasets"]["unimol"]["enabled"] = False
+    config.multi_domain["atom_sampling"]["domain_weights"] = {"protein": 60, "rna": 20}
+    report = load_universal_dataset(config, "PDB", "").corpus_exclusion_report["unimol"]
+    assert report["domain_loaded"] is False and report["ids_domain_not_loaded"] == 1
+
+
+# (6) the manifest must belong to the build that is opened ------------------------------------------------
+
+
+def _unimol_metadata_path(corpus):
+    return corpus / "u_train_chunk_000" / "processed" / "u_train_0_metadata.json"
+
+
+def _index_of(dataset, mol_id):
+    for index, meta in enumerate(dataset.sample_metadata_index):
+        if dataset.chunk_metadata[meta["chunk_idx"]]["samples"][meta["local_idx"]].get("mol_id") == mol_id:
+            return index
+    raise AssertionError(f"{mol_id} is not in the dataset")
+
+
+def _failed_build_a(corpus):
+    """Metadata of 'build A': the last train record failed to build; returns the metadata of 'build B' (all built)."""
+    path = _unimol_metadata_path(corpus)
+    build_b = json.loads(path.read_text())
+    build_a = {**build_b, "samples": build_b["samples"][:-1], "num_samples": len(build_b["samples"]) - 1,
+               "failures": [{"id": "u_train0_11", "reason": "conformer failed"}]}
+    path.write_text(json.dumps(build_a))
+    return build_b
+
+
+def test_a_manifest_of_another_build_is_refused_when_a_failed_record_was_recovered(unimol_corpus, monkeypatch):
+    """The manifest was made for build A (record u_train0_11 failed); the opened data is build B (it was built)."""
+    build_b = _failed_build_a(unimol_corpus)
+    manifest = _manifest(unimol_corpus, {"unimol": {"u_train0_3"}})            # identity of build A
+    recorded = json.loads((unimol_corpus / "exclusions.json").read_text())["sources"]["chunk_metadata"]["unimol"]
+    _unimol_metadata_path(unimol_corpus).write_text(json.dumps(build_b))       # build B is opened
+    actual = chunk_metadata_identity({split: str(unimol_corpus / f"u_{split}") for split in ("train", "val", "test")})
+    assert actual["metadata_digest_sha256"] != recorded["metadata_digest_sha256"]
+    with pytest.raises(ValueError, match="different build than the one being opened") as raised:
+        load_universal_dataset(_unimol_split_config(unimol_corpus, manifest), "PDB", "")
+    message = str(raised.value)
+    assert recorded["metadata_digest_sha256"] in message and actual["metadata_digest_sha256"] in message
+    # without the identity check the recovered record would be trained on (the defect this check closes)
+    monkeypatch.setattr("core.train_pretrain.verify_manifest_identity", lambda *args, **kwargs: {})
+    dataset = load_universal_dataset(_unimol_split_config(unimol_corpus, manifest), "PDB", "")
+    train, _, _ = split_dataset(dataset, seed=3)
+    assert _index_of(dataset, "u_train0_11") in set(train.indices)
+    monkeypatch.undo()
+    # the manifest made for build B itself is accepted and lists nothing more than before
+    ok = _manifest(unimol_corpus, {"unimol": {"u_train0_3"}}, name="build_b.json")
+    dataset = load_universal_dataset(_unimol_split_config(unimol_corpus, ok), "PDB", "")
+    assert {r["mol_id"] for r in dataset.id_excluded_records} == {"u_train0_3"}
+
+
+def test_identity_digest_format_and_sensitivity(corpus):
+    manifest = _manifest(corpus, {"protein": {"ptrain0_3"}})
+    recorded = json.loads((corpus / "exclusions.json").read_text())["sources"]["chunk_metadata"]["protein"]
+    digest = hashlib.sha256()
+    for prefix in ("ptrain", "pval", "ptest"):                                  # split order, then chunk order
+        for chunk_dir in sorted(corpus.glob(f"{prefix}_chunk_*")):
+            file = next((chunk_dir / "processed").glob("*_metadata.json"))
+            raw = file.read_bytes()
+            digest.update(f"{chunk_dir.name}/{file.name} {hashlib.sha256(raw).hexdigest()} {len(raw)}\n".encode())
+    assert recorded == {"metadata_files": 6, "metadata_digest_sha256": digest.hexdigest()}
+    config = _config(corpus, manifest)
+    load_universal_dataset(config, "PDB", "")                                   # unchanged data: accepted
+    path = corpus / "pval_chunk_001" / "processed" / "pval_1_metadata.json"      # a chunk outside chunk_range [0, 0]
+    path.write_text(path.read_text() + " ")                                     # one byte
+    with pytest.raises(ValueError, match="different build than the one being opened"):
+        load_universal_dataset(config, "PDB", "")
+    path.write_text(path.read_text().rstrip())
+    load_universal_dataset(config, "PDB", "")                                   # restored bytes: accepted again
+    _write_chunk(corpus, "ptest", 1, [10, 12], "protein", split="test")         # a new chunk appeared
+    with pytest.raises(ValueError, match="different build than the one being opened"):
+        load_universal_dataset(config, "PDB", "")
+
+
+def test_a_manifest_without_recorded_identity_is_refused_for_a_loaded_domain_only(corpus):
+    bare = _manifest(corpus, {"protein": {"ptrain0_3"}}, sources={})
+    with pytest.raises(ValueError, match="records no chunk-metadata identity"):
+        load_universal_dataset(_config(corpus, bare), "PDB", "")
+    config = _config(corpus, bare)
+    config.multi_domain["datasets"]["pdb"]["enabled"] = False                    # the domain is not opened: nothing to compare
+    config.multi_domain["atom_sampling"]["domain_weights"] = {"rna": 20, "unimol": 20}
+    report = load_universal_dataset(config, "PDB", "").corpus_exclusion_report["protein"]
+    assert report["domain_loaded"] is False
+
+
+def test_the_evaluation_loader_verifies_the_identity_too(corpus):
+    from core.evaluate_pretrain import load_split_dataset
+
+    manifest = _manifest(corpus, {"protein": {"pval0_1"}})
+    path = corpus / "ptrain_chunk_000" / "processed" / "ptrain_0_metadata.json"
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(ValueError, match="different build than the one being opened"):
+        load_split_dataset(_config(corpus, manifest), "val", ["protein"])
+
+
+def test_unimol_build_and_plan_hashes_must_match_the_opened_build(unimol_corpus):
+    manifest = _manifest(unimol_corpus, {"unimol": {"u_train0_3"}})
+    config = _unimol_split_config(unimol_corpus, manifest)
+    load_universal_dataset(config, "PDB", "")                                    # build manifest and plan agree
+    _write_unimol_build_manifest(unimol_corpus, plan_sha="cd" * 32)             # another plan under the same chunks
+    with pytest.raises(ValueError, match="different UniMol build than the one being opened"):
+        load_universal_dataset(config, "PDB", "")
+    (unimol_corpus / "u_build_manifest.json").unlink()
+    with pytest.raises(ValueError, match="build manifest of the opened data is missing"):
+        load_universal_dataset(config, "PDB", "")
+    _write_unimol_build_manifest(unimol_corpus)
+    body = json.loads((unimol_corpus / "exclusions.json").read_text())
+    del body["sources"]["unimol"]
+    unimol_manifest = _raw_manifest(unimol_corpus, body, name="no_build_record.json")
+    with pytest.raises(ValueError, match="records no UniMol build manifest or plan hash"):
+        load_universal_dataset(_unimol_split_config(unimol_corpus, unimol_manifest), "PDB", "")
+
+
+def test_default_off_never_computes_an_identity(corpus, monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("identity computed without a manifest")
+
+    monkeypatch.setattr("data_loading.corpus_exclusions.chunk_metadata_identity", boom)
+    assert load_universal_dataset(_config(corpus), "PDB", "").corpus_exclusion_report is None

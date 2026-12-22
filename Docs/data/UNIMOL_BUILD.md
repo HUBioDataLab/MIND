@@ -76,6 +76,16 @@ shuffled (`--shuffle-seed`) and cut into `ceil(n / --chunk-size)` balanced chunk
 or tautomers with different SMILES strings can still fall in different splits. At most 1,000 chunks per split
 are supported.
 
+**The splits are disjoint as SMILES strings, not as chemical identities.** The split key is the SMILES string, so
+two strings that describe the same molecule (stereoisomers, tautomers, charge or salt forms, another atom
+order) are different keys and can sit in different splits. A key-level scan of a complete build (RDKit InChIKeys
+of its 13.17 million distinct built SMILES) found 239,149 full InChIKeys and 706,389 connectivity blocks (the
+first 14 characters of the InChIKey) that occur in the train split and in the validation or test split. The
+same SMILES string never occurs in two splits. The UniMol part of an internal validation or test loss therefore
+measures molecules whose SMILES string was not seen in training; it must not be read as a loss on chemically
+unseen molecules or as evidence of generalisation to unseen molecules. A split that is disjoint by InChIKey
+needs the group key changed to a canonical identity and a new build under a new prefix.
+
 ## Books and provenance
 
 `raw rows = rejected + failed + built` must hold exactly, planned chunks must equal built chunks, and every
