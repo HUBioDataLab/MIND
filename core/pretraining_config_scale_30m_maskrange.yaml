@@ -1,0 +1,14 @@
+# ===================================================================
+# MIND - pretraining_config_scale_30m.yaml (W640-L6) with ONE change
+# ===================================================================
+# protein_block_mlm_ratio_range: [0.15, 0.50]: in training every protein graph draws its masked-residue
+# ratio uniformly from this range. Validation, test and offline evaluation keep protein_block_mlm_ratio
+# (0.15). Width, data, sampling, other domains' masking, hiding, losses and the LR schedule come from the
+# base file; the matched control is pretraining_config_scale_30m with the same EPOCHS, SEED and --lr.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_30m_maskrange EPOCHS=<n> SEED=<seed> LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_scale_30m.yaml
+wandb_run_name: "scale-30m-maskrange"
+
+protein_block_mlm_ratio_range: [0.15, 0.50]

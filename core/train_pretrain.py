@@ -961,6 +961,10 @@ def train_universal_pretraining(
             block_ratio = getattr(config, 'protein_block_mlm_ratio', 0.15)
             print(f"✅ Protein Block-MLM ENABLED — residue-level mask "
                   f"(ratio={block_ratio}); other molecule types stay atom-level.")
+            ratio_range = getattr(config, 'protein_block_mlm_ratio_range', None)
+            if ratio_range is not None:
+                print(f"   Protein training ratio drawn per graph uniformly from "
+                      f"[{ratio_range[0]}, {ratio_range[1]}]; validation stays at {block_ratio}.")
         else:
             print("ℹ️  Protein Block-MLM disabled — proteins stay atom-level.")
         if getattr(config, 'rna_block_mlm', False):

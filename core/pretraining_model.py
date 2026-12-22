@@ -1024,6 +1024,12 @@ class PretrainingESAModel(pl.LightningModule):
             self.config, 'protein_block_mlm_ratio', 0.15
         )
         rna_block_mask_ratio = getattr(self.config, 'rna_block_mlm_ratio', 0.15)
+        # Training only: a per-graph protein ratio drawn from this range. Validation, test and
+        # offline evaluation always use the fixed protein_block_mlm_ratio.
+        protein_ratio_range = (
+            None if is_validation
+            else getattr(self.config, 'protein_block_mlm_ratio_range', None)
+        )
         mask_token = 0
         z = batch.z.long()
         batch.original_types = z.clone()
@@ -1112,6 +1118,9 @@ class PretrainingESAModel(pl.LightningModule):
                 block_mask_ratio = None
                 if is_protein and use_block_for_protein:
                     block_mask_ratio = protein_block_mask_ratio
+                    if protein_ratio_range is not None:
+                        low, high = protein_ratio_range
+                        block_mask_ratio = low + (high - low) * float(torch.rand(1).item())
                 elif is_rna and use_block_for_rna:
                     block_mask_ratio = rna_block_mask_ratio
 

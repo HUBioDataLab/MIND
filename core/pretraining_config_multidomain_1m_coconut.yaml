@@ -211,6 +211,7 @@ log_coconut_masking_frequency: 50
 # UniMol and COCONUT stay atom-level. Validation masks are seeded.
 protein_block_mlm: true
 protein_block_mlm_ratio: 0.15  # Fraction of residues to mask per protein graph
+protein_block_mlm_ratio_range: null  # Training only: [low, high] draws a ratio per protein graph; null = fixed ratio
 rna_block_mlm: true
 rna_block_mlm_ratio: 0.15
 use_domain_local_slot_embedding: true

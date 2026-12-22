@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
 
 import yaml
 
@@ -332,6 +332,10 @@ class PretrainingConfig:
     log_coconut_masking_frequency: int = 50  # log every N training batches (0 = every step)
     protein_block_mlm: bool = False
     protein_block_mlm_ratio: float = 0.15
+    # Training only: when set, every protein graph draws its own masked-residue ratio
+    # uniformly from [low, high]. Validation, test and offline evaluation keep
+    # protein_block_mlm_ratio. None keeps the fixed ratio (and the legacy RNG stream).
+    protein_block_mlm_ratio_range: Optional[Tuple[float, float]] = None
     rna_block_mlm: bool = False
     rna_block_mlm_ratio: float = 0.15
 
@@ -420,6 +424,27 @@ def check_yaml_keys(config_dict: dict, source) -> None:
 LR_SCHEDULE_INTERVALS = ("epoch", "step")
 
 
+def normalize_protein_block_mlm_ratio_range(value):
+    """Return None (off) or a ``(low, high)`` tuple of floats with ``0 < low <= high < 1``."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise TypeError(
+            f"protein_block_mlm_ratio_range must be null or a [low, high] pair, got {value!r}"
+        )
+    for bound in value:
+        if isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(bound):
+            raise TypeError(
+                f"protein_block_mlm_ratio_range bounds must be finite numbers, got {value!r}"
+            )
+    low, high = float(value[0]), float(value[1])
+    if not 0.0 < low <= high < 1.0:
+        raise ValueError(
+            f"protein_block_mlm_ratio_range must satisfy 0 < low <= high < 1, got {value!r}"
+        )
+    return (low, high)
+
+
 def _milestone_list(value, name: str) -> List[int]:
     if value is None:
         return []
@@ -464,6 +489,14 @@ def create_pretraining_config(**kwargs) -> PretrainingConfig:
             f"xformers_or_torch_attn={config.xformers_or_torch_attn!r} is not supported: the torch "
             "and xformers attention backends were removed, set xformers_or_torch_attn: flash_varlen"
         )
+    config.protein_block_mlm_ratio_range = normalize_protein_block_mlm_ratio_range(
+        getattr(config, "protein_block_mlm_ratio_range", None)
+    )
+    if config.protein_block_mlm_ratio_range is not None:
+        if not getattr(config, "protein_block_mlm", False):
+            raise ValueError("protein_block_mlm_ratio_range requires protein_block_mlm=true")
+        if "mlm" not in (getattr(config, "pretraining_tasks", None) or ()):
+            raise ValueError("protein_block_mlm_ratio_range requires the mlm task")
     config.masked_slot_template = normalize_masked_slot_template_config(
         getattr(config, "masked_slot_template", None), allow_enabled=True
     )
