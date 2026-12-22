@@ -61,6 +61,8 @@ def main() -> int:
     parser.add_argument("--config-yaml-path", required=True)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--corpus-exclusions", default=None,
+                        help="Override multi_domain.corpus_exclusions: plan the corpus without the manifest's graph ids")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
@@ -69,6 +71,10 @@ def main() -> int:
     check_yaml_keys(config_dict, args.config_yaml_path)
     if args.seed is not None:
         config_dict["seed"] = args.seed
+    if args.corpus_exclusions is not None:
+        if not isinstance(config_dict.get("multi_domain"), dict):
+            parser.error("--corpus-exclusions needs a config with a multi_domain section")
+        config_dict["multi_domain"] = {**config_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
     config = create_pretraining_config(**config_dict)
     fixed, rows = natural_plan_counts(config, args.epochs)
     counts = [row["natural_batches"] for row in rows]

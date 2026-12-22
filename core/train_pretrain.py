@@ -45,6 +45,7 @@ from data_loading.cache_to_pyg import OptimizedUniversalQM9Dataset
 from data_loading.pretraining_transforms import MaskAtomTypes, AddRandomNoise
 from data_loading.chunk_names import is_staging_chunk_dir
 from data_loading.chunk_sampler import ChunkAwareSampler
+from data_loading.corpus_exclusions import corpus_exclusions_from_config_value
 from data_loading.dynamic_chunk_sampler import DynamicChunkAwareBatchSampler
 from data_loading.pt_schema import edge_free_runtime_contract_from_config
 from data_loading.improved_dynamic_sampler import ImprovedDynamicBatchSampler
@@ -188,6 +189,65 @@ def _discover_chunk_files(label: str, chunk_dir: str, chunk_range) -> list:
     return dtype_chunks
 
 
+def _inventory_chunk_files(chunk_dir: str) -> list:
+    """Data PT of every finished ``<chunk_dir>_chunk_*`` directory, ignoring ``chunk_range`` and printing nothing."""
+    dataset_dir_path = Path(chunk_dir)
+    chunk_dirs = sorted(dataset_dir_path.parent.glob(f"{dataset_dir_path.name}_chunk_*"))
+    found = []
+    for chunk_dir_path in chunk_dirs:
+        if is_staging_chunk_dir(chunk_dir_path):
+            continue
+        pt_files = [f for f in (chunk_dir_path / "processed").glob("*.pt")
+                    if 'pre_filter' not in f.name and 'pre_transform' not in f.name]
+        if pt_files:
+            found.append(str(pt_files[0]))
+    return found
+
+
+def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_files: list):
+    """Return ``(manifest, LazyUniversalDataset kwargs)`` for ``multi_domain.corpus_exclusions``.
+
+    The default (key absent or null) returns ``(None, {})``: no keyword reaches the dataset and
+    nothing changes. Otherwise the manifest is read and validated, and the inventory of chunks that
+    exist for each manifest domain but are not loaded (other splits, chunks outside ``chunk_range``)
+    is listed so the dataset can tell ids in unloaded chunks from ids that exist nowhere.
+    """
+    manifest = corpus_exclusions_from_config_value(multi_domain_config.get('corpus_exclusions'))
+    if manifest is None:
+        return None, {}
+    loaded = {str(Path(f).resolve()) for f in loaded_chunk_files}
+    inventory = {}
+    for dtype, dtype_config in multi_domain_config['datasets'].items():
+        domain = METADATA_DOMAIN_NAMES.get(dtype, dtype)
+        if not dtype_config.get('enabled', False) or domain not in manifest.mol_ids:
+            continue
+        splits_config = dtype_config.get('splits')
+        chunk_dirs = ([s['chunk_dir'] for s in splits_config.values() if s is not None and s.get('chunk_dir')]
+                      if splits_config is not None else [dtype_config.get('chunk_dir', '')])
+        for chunk_dir in chunk_dirs:
+            if not chunk_dir:
+                continue
+            for pt_file in _inventory_chunk_files(chunk_dir):
+                if str(Path(pt_file).resolve()) not in loaded:
+                    inventory.setdefault(domain, [])
+                    if pt_file not in inventory[domain]:
+                        inventory[domain].append(pt_file)
+    return manifest, {
+        'excluded_ids_by_domain': manifest.mol_ids,
+        'exclusion_inventory_chunk_files': inventory,
+    }
+
+
+def corpus_exclusion_provenance(manifest, dataset) -> dict:
+    """Manifest path, sha256, requested ids and the dataset's per-domain exclusion report."""
+    return {
+        'manifest': manifest.path,
+        'sha256': manifest.sha256,
+        'requested_ids_by_domain': manifest.requested_counts(),
+        'per_domain': dataset.corpus_exclusion_report,
+    }
+
+
 def load_universal_dataset(config: PretrainingConfig, dataset_name: str, dataset_dir: str):
     """
     Load universal dataset with optimized caching.
@@ -283,6 +343,8 @@ def load_universal_dataset(config: PretrainingConfig, dataset_name: str, dataset
             if sub.is_dir():
                 metadata_search_paths.append(str(sub))
 
+        exclusion_manifest, exclusion_kwargs = corpus_exclusion_dataset_kwargs(multi_domain_config, all_chunk_files)
+
         full_dataset = LazyUniversalDataset(
             chunk_pt_files=all_chunk_files,
             transform=transforms,
@@ -304,7 +366,11 @@ def load_universal_dataset(config: PretrainingConfig, dataset_name: str, dataset
             },
             edge_free_runtime=edge_free_runtime_contract_from_config(config),
             chunk_split_tags=chunk_split_tags,
+            **exclusion_kwargs,
         )
+        if exclusion_manifest is not None:
+            full_dataset.corpus_exclusion_provenance = corpus_exclusion_provenance(exclusion_manifest, full_dataset)
+            print(f"Corpus exclusions: {full_dataset.corpus_exclusion_provenance}")
 
         print(f"\n✅ Multi-domain dataset loaded:")
         print(f"   Total chunks: {len(all_chunk_files)}")
@@ -314,6 +380,9 @@ def load_universal_dataset(config: PretrainingConfig, dataset_name: str, dataset
         print("=" * 60)
 
         return full_dataset
+
+    if (multi_domain_config or {}).get('corpus_exclusions') is not None:
+        raise ValueError("multi_domain.corpus_exclusions needs multi_domain.enabled: true (single-dataset mode has no chunk ids)")
 
     # SINGLE-DOMAIN MODE (original behavior)
     print(f"🔄 Loading universal representation dataset: {dataset_name}")
@@ -983,6 +1052,11 @@ def train_universal_pretraining(
     # Load dataset
     print("🔄 Loading universal dataset...")
     full_dataset = load_universal_dataset(config, dataset_name, dataset_dir)
+    exclusion_provenance = getattr(full_dataset, 'corpus_exclusion_provenance', None)
+    if exclusion_provenance is not None and os.environ.get("LOCAL_RANK", "0") == "0":
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "corpus_exclusions.json").write_text(
+            json.dumps(exclusion_provenance, indent=2, sort_keys=True) + "\n")
 
     # Create data loaders
     train_loader, val_loader, test_loader = create_data_loaders(full_dataset, config)
@@ -1244,6 +1318,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state (low-level path: nothing is validated against the run; use core.scaling for the checks)")
     parser.add_argument("--output-dir", type=str, default="./outputs/universal_pretrain", help="Output directory")
     parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
+    parser.add_argument("--corpus-exclusions", type=str, default=None,
+                        help="Override multi_domain.corpus_exclusions: a mind_corpus_exclusions_v1 JSON manifest of graph ids "
+                             "removed from train, val and test at load time")
     parser.add_argument("--checkpoint-every-n-epochs", type=_non_negative_int, default=None,
                         help="Override checkpoint_every_n_epochs (0 = off)")
     parser.add_argument("--checkpoint-epochs", type=_positive_int_list, default=None,
@@ -1295,6 +1372,12 @@ def apply_cli_overrides(config_dict: dict, args, parser) -> dict:
     if args.lr is not None:
         config_dict['lr'] = args.lr
         print(f"Using learning rate: {args.lr}")
+
+    if args.corpus_exclusions is not None:
+        if not isinstance(config_dict.get('multi_domain'), dict):
+            parser.error("--corpus-exclusions needs a config with a multi_domain section")
+        config_dict['multi_domain'] = {**config_dict['multi_domain'], 'corpus_exclusions': args.corpus_exclusions}
+        print(f"Using corpus exclusion manifest: {args.corpus_exclusions}")
 
     if args.checkpoint_every_n_epochs is not None:
         config_dict['checkpoint_every_n_epochs'] = args.checkpoint_every_n_epochs

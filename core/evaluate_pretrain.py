@@ -297,6 +297,8 @@ def load_split_dataset(config, split: str, domains: Sequence[str]):
     from core.train_pretrain import (
         METADATA_DOMAIN_NAMES,
         _discover_chunk_files,
+        corpus_exclusion_dataset_kwargs,
+        corpus_exclusion_provenance,
         create_pretraining_data_transforms,
         load_universal_dataset,
         split_dataset,
@@ -323,6 +325,7 @@ def load_split_dataset(config, split: str, domains: Sequence[str]):
                 limits[meta_name] = int(settings["max_graph_atoms"])
             if settings.get("oversized_graphs") is not None:
                 policies[meta_name] = settings["oversized_graphs"]
+        exclusion_manifest, exclusion_kwargs = corpus_exclusion_dataset_kwargs(config.multi_domain, files)
         dataset = LazyUniversalDataset(
             chunk_pt_files=files,
             transform=create_pretraining_data_transforms(config),
@@ -334,7 +337,11 @@ def load_split_dataset(config, split: str, domains: Sequence[str]):
             oversized_graph_policy_by_domain=policies,
             edge_free_runtime=edge_free_runtime_contract_from_config(config),
             chunk_split_tags=[split] * len(files),
+            **exclusion_kwargs,
         )
+        if exclusion_manifest is not None:
+            dataset.corpus_exclusion_provenance = corpus_exclusion_provenance(exclusion_manifest, dataset)
+            print(f"Corpus exclusions: {dataset.corpus_exclusion_provenance}")
         indices = [i for i in range(len(dataset)) if i not in dataset.excluded_indices]
         source = "fixed split chunks"
     else:
@@ -627,6 +634,9 @@ def parse_args(argv=None):
                         help="YAML for the data selection/masking protocol (default: the checkpoint's config)")
     parser.add_argument("--split", choices=("val", "test"), required=True)
     parser.add_argument("--seed", type=int, required=True, help="evaluation mask/RNG seed")
+    parser.add_argument("--corpus-exclusions", default=None,
+                        help="Override multi_domain.corpus_exclusions (a mind_corpus_exclusions_v1 manifest of graph ids "
+                             "dropped from the evaluated split; default: the evaluation config's setting)")
     parser.add_argument("--domains", default=None, help="comma list (protein,rna,unimol,coconut); default: all enabled")
     parser.add_argument("--max-batches", type=int, default=None, help="cap on batches per domain")
     parser.add_argument("--max-atoms-per-batch", type=int, default=None, help="override the config atom budget")
@@ -729,6 +739,10 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
         eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
     if args.num_workers is not None:
         eval_dict["num_workers"] = int(args.num_workers)
+    if args.corpus_exclusions is not None:
+        if not isinstance(eval_dict.get("multi_domain"), dict):
+            raise ValueError("--corpus-exclusions needs an evaluation config with a multi_domain section")
+        eval_dict["multi_domain"] = {**eval_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:
@@ -835,6 +849,7 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
             "seed": int(args.seed),
             "domains": domains,
             "data_source": source,
+            "corpus_exclusions": getattr(dataset, "corpus_exclusion_provenance", None),
             "config_yaml_path": str(Path(args.config_yaml_path).resolve()) if args.config_yaml_path else None,
             "yaml_keys_not_applied": ignored,
             "counterfactual": {k: counterfactual_block[k] for k in ("mode", "sigma", "domains", "mode_revision")

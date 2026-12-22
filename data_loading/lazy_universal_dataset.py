@@ -32,7 +32,7 @@ from torch_geometric.data import Data
 from torch_geometric.data.separate import separate
 from collections import OrderedDict
 from pathlib import Path
-from typing import List, Optional, Callable, Dict, Any
+from typing import List, Optional, Callable, Dict, Any, Iterable
 from tqdm import tqdm
 
 from data_loading.atom_position_vocab import (
@@ -41,6 +41,7 @@ from data_loading.atom_position_vocab import (
     is_virtual_position_code,
 )
 from data_loading.bond_contract import validate_graph_edges
+from data_loading.corpus_exclusions import validate_excluded_ids
 from data_loading.pt_schema import (
     PT_SCHEMA_NAME,
     EdgeFreeRuntimeContract,
@@ -123,6 +124,8 @@ class LazyUniversalDataset(Dataset):
         edge_free_runtime: Optional[EdgeFreeRuntimeContract] = None,
         chunk_split_tags: Optional[List[Optional[str]]] = None,
         oversized_graph_policy_by_domain: Optional[Dict[str, str]] = None,
+        excluded_ids_by_domain: Optional[Dict[str, Iterable[str]]] = None,
+        exclusion_inventory_chunk_files: Optional[Dict[str, List[str]]] = None,
     ):
         """
         Initialize LazyUniversalDataset
@@ -140,6 +143,15 @@ class LazyUniversalDataset(Dataset):
             oversized_graph_policy_by_domain: ``error`` (default) or ``skip`` per
                 metadata dataset type for graphs above ``max_graph_atoms``. Skipped
                 graphs stay indexed but are listed in ``excluded_indices``.
+            excluded_ids_by_domain: Optional ``{domain: mol_ids}`` (domain = metadata
+                ``dataset_type``: ``protein``, ``rna`` or ``coconut``). Every loaded graph of that
+                domain whose chunk-metadata ``mol_id`` is listed joins ``excluded_indices`` and is
+                recorded in ``id_excluded_records`` (separate from the oversized ``excluded_records``).
+                Needs ``load_metadata=True``. See ``_apply_id_exclusions`` for the exact contract.
+            exclusion_inventory_chunk_files: Optional ``{domain: chunk .pt files}`` of chunks that
+                exist for the domain but are NOT loaded here (other splits, chunks outside
+                ``chunk_range``). Only their metadata is read, to tell an id that lives in an
+                unloaded chunk from an id that exists nowhere.
         """
         # Filter out PyG metadata files (pre_transform.pt, pre_filter.pt)
         self.chunk_pt_files = [
@@ -172,6 +184,26 @@ class LazyUniversalDataset(Dataset):
         # Global sample indices excluded by a ``skip`` size policy, with their records.
         self.excluded_indices: set = set()
         self.excluded_records: list = []
+        # Graphs excluded by id (corpus exclusion manifest); kept apart from the oversized records.
+        self.id_excluded_records: list = []
+        self.corpus_exclusion_report: Optional[dict] = None
+        self.corpus_exclusion_provenance: Optional[dict] = None  # set by core.train_pretrain with the manifest sha256
+        self.excluded_ids_by_domain = None
+        if excluded_ids_by_domain is not None:
+            if not isinstance(excluded_ids_by_domain, dict) or not excluded_ids_by_domain:
+                raise ValueError("excluded_ids_by_domain must be a non-empty {domain: mol_ids} mapping")
+            self.excluded_ids_by_domain = {
+                domain: validate_excluded_ids(domain, ids, "excluded_ids_by_domain")
+                for domain, ids in excluded_ids_by_domain.items()
+            }
+            if not load_metadata:
+                raise ValueError("excluded_ids_by_domain needs load_metadata=True (ids live in the chunk metadata)")
+        elif exclusion_inventory_chunk_files is not None:
+            raise ValueError("exclusion_inventory_chunk_files was given without excluded_ids_by_domain")
+        self.exclusion_inventory_chunk_files = {
+            domain: [str(Path(f).resolve()) for f in files]
+            for domain, files in (exclusion_inventory_chunk_files or {}).items()
+        }
         
         # LRU cache for loaded chunks
         self._cache = OrderedDict()
@@ -197,6 +229,8 @@ class LazyUniversalDataset(Dataset):
         if self.load_metadata:
             self._load_metadata()
             self._validate_graph_size_limits()
+            if self.excluded_ids_by_domain is not None:
+                self._apply_id_exclusions()
         
         if self.verbose:
             print(f"✅ LazyUniversalDataset initialized:")
@@ -531,6 +565,30 @@ class LazyUniversalDataset(Dataset):
         self._cache.clear()
         self._template_metadata_cache.clear()
     
+    def _read_chunk_metadata(self, pt_file: str) -> dict:
+        """Read the metadata JSON next to ``pt_file`` (or in a search path); missing or unreadable raises."""
+        pt_path = Path(pt_file)
+        metadata_path = pt_path.parent / f"{pt_path.stem}_metadata.json"
+
+        # If not found in same directory, check alternative search paths
+        if not metadata_path.exists():
+            for search_path in self.metadata_search_paths:
+                alt_path = Path(search_path) / f"{pt_path.stem}_metadata.json"
+                if alt_path.exists():
+                    metadata_path = alt_path
+                    break
+            else:
+                raise FileNotFoundError(
+                    f"Chunk metadata missing for {pt_file} (expected {metadata_path}); "
+                    "run data_loading/create_chunk_metadata.py --chunk-dir <chunk directory>"
+                )
+
+        try:
+            with open(metadata_path, 'r') as f:
+                return json.load(f)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"Cannot read chunk metadata {metadata_path}: {e}") from e
+
     def _load_metadata(self):
         """
         Load metadata from JSON files for all chunks.
@@ -545,28 +603,7 @@ class LazyUniversalDataset(Dataset):
             print("🔄 Loading chunk metadata...")
         
         for chunk_idx, pt_file in enumerate(self.chunk_pt_files):
-            pt_path = Path(pt_file)
-            metadata_path = pt_path.parent / f"{pt_path.stem}_metadata.json"
-            
-            # If not found in same directory, check alternative search paths
-            if not metadata_path.exists():
-                for search_path in self.metadata_search_paths:
-                    alt_path = Path(search_path) / f"{pt_path.stem}_metadata.json"
-                    if alt_path.exists():
-                        metadata_path = alt_path
-                        break
-                else:
-                    raise FileNotFoundError(
-                        f"Chunk metadata missing for {pt_file} (expected {metadata_path}); "
-                        "run data_loading/create_chunk_metadata.py --chunk-dir <chunk directory>"
-                    )
-            
-            try:
-                with open(metadata_path, 'r') as f:
-                    metadata = json.load(f)
-            except (OSError, ValueError) as e:
-                raise ValueError(f"Cannot read chunk metadata {metadata_path}: {e}") from e
-            self.chunk_metadata.append(metadata)
+            self.chunk_metadata.append(self._read_chunk_metadata(pt_file))
         
         self.metadata_loaded = True
         self._load_metadata_schemas()
@@ -686,6 +723,118 @@ class LazyUniversalDataset(Dataset):
                 f"(first: {self.excluded_records[:3]})"
             )
     
+    def _apply_id_exclusions(self):
+        """Add graphs named by ``excluded_ids_by_domain`` to ``excluded_indices``.
+
+        Contract, per domain in the exclusion mapping:
+
+        * Every LOADED chunk whose metadata ``dataset_type`` is the domain is scanned; a sample
+          without a string ``mol_id`` raises (the domain cannot be matched by id). A sample whose
+          ``mol_id`` is listed joins ``excluded_indices`` (global index ``chunk start + idx``)
+          and ``id_excluded_records`` (never the oversized ``excluded_records``). A graph that is
+          also oversized is still counted once in ``excluded_indices``; the report counts it under
+          ``already_excluded_as_oversized``.
+        * A listed id found in no loaded chunk is classified with ``exclusion_inventory_chunk_files``
+          (chunks of the domain that are not loaded: other splits, chunks outside ``chunk_range``):
+          found in one of them -> counted in ``ids_outside_loaded_range`` and reported, not an
+          error; found nowhere (or no inventory for the domain was given) -> ValueError naming the
+          first ids, because such an id was expected in the corpus and is missing.
+        * A domain with no loaded chunk at all is reported under ``domain_loaded: false`` with all
+          its ids in ``ids_domain_not_loaded`` (a run may load a subset of domains).
+        * An id matched by more than one graph excludes all of them and is counted in
+          ``ids_matched_more_than_once``.
+        * Default (``excluded_ids_by_domain`` is None): this method is not called.
+        """
+        if not self.metadata_loaded:
+            raise ValueError("excluded_ids_by_domain requires complete chunk metadata")
+        match_counts = {domain: {} for domain in self.excluded_ids_by_domain}
+        loaded = {domain: False for domain in self.excluded_ids_by_domain}
+        report = {
+            domain: {
+                'requested_ids': len(ids), 'domain_loaded': False, 'excluded_graphs': 0,
+                'excluded_by_split': {}, 'ids_matched_more_than_once': 0,
+                'already_excluded_as_oversized': 0, 'ids_outside_loaded_range': 0,
+                'ids_domain_not_loaded': 0,
+            }
+            for domain, ids in self.excluded_ids_by_domain.items()
+        }
+        for chunk_idx, metadata in enumerate(self.chunk_metadata):
+            domain = str(metadata.get('dataset_type', 'unknown'))
+            ids = self.excluded_ids_by_domain.get(domain)
+            if ids is None:
+                continue
+            loaded[domain] = True
+            start_idx = self.file_ranges[chunk_idx][0]
+            split = self.chunk_split_tags[chunk_idx]
+            for sample in metadata['samples']:
+                mol_id = sample.get('mol_id')
+                if not isinstance(mol_id, str):
+                    raise ValueError(
+                        f"cannot exclude {domain} graphs by id: chunk {self.chunk_pt_files[chunk_idx]} has a "
+                        f"sample without a string mol_id (idx={sample.get('idx')}, mol_id={mol_id!r})"
+                    )
+                if mol_id not in ids:
+                    continue
+                index = start_idx + int(sample['idx'])
+                match_counts[domain][mol_id] = match_counts[domain].get(mol_id, 0) + 1
+                if index in self.excluded_indices:
+                    report[domain]['already_excluded_as_oversized'] += 1
+                self.excluded_indices.add(index)
+                self.id_excluded_records.append({
+                    'mol_id': mol_id, 'domain': domain,
+                    'chunk': self.chunk_pt_files[chunk_idx], 'split': split,
+                })
+                key = split if split is not None else 'random_pool'
+                by_split = report[domain]['excluded_by_split']
+                by_split[key] = by_split.get(key, 0) + 1
+                report[domain]['excluded_graphs'] += 1
+
+        for domain, ids in self.excluded_ids_by_domain.items():
+            entry = report[domain]
+            entry['domain_loaded'] = loaded[domain]
+            if not loaded[domain]:
+                entry['ids_domain_not_loaded'] = len(ids)
+                continue
+            entry['ids_matched_more_than_once'] = sum(1 for n in match_counts[domain].values() if n > 1)
+            unmatched = ids - set(match_counts[domain])
+            if not unmatched:
+                continue
+            outside = self._ids_in_unloaded_chunks(domain, unmatched)
+            missing = unmatched - outside
+            if missing:
+                raise ValueError(
+                    f"corpus exclusion lists {len(missing)} {domain} id(s) found in no loaded chunk and "
+                    f"in none of the {len(self.exclusion_inventory_chunk_files.get(domain, []))} unloaded "
+                    f"{domain} chunks given for the inventory; first: {sorted(missing)[:10]}"
+                )
+            entry['ids_outside_loaded_range'] = len(outside)
+
+        self.corpus_exclusion_report = report
+        print(f"Corpus exclusion by id: {report}")
+
+    def _ids_in_unloaded_chunks(self, domain: str, wanted: frozenset) -> set:
+        """Ids of ``wanted`` that appear in the metadata of the unloaded ``domain`` chunks."""
+        found = set()
+        for pt_file in self.exclusion_inventory_chunk_files.get(domain, []):
+            metadata = self._read_chunk_metadata(pt_file)
+            if str(metadata.get('dataset_type', 'unknown')) != domain:
+                raise ValueError(
+                    f"exclusion inventory chunk {pt_file} has dataset_type "
+                    f"{metadata.get('dataset_type')!r}, expected {domain!r}"
+                )
+            for sample in metadata['samples']:
+                mol_id = sample.get('mol_id')
+                if not isinstance(mol_id, str):
+                    raise ValueError(
+                        f"exclusion inventory chunk {pt_file} has a sample without a string mol_id "
+                        f"(idx={sample.get('idx')}, mol_id={mol_id!r})"
+                    )
+                if mol_id in wanted:
+                    found.add(mol_id)
+            if found == wanted:
+                break
+        return found
+
     def get_sample_metadata(self, idx: int) -> Optional[Dict[str, Any]]:
         """
         Get metadata for a sample without loading the chunk.

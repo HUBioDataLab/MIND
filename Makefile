@@ -45,6 +45,31 @@ MAX_ATOMS ?=
 # Extra core.train_pretrain flags, e.g. TRAIN_ARGS="--lr 0.00025 --checkpoint-epochs 25 75"
 TRAIN_ARGS ?=
 PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
+# CORPUS=clean skips the graphs listed in the exclusion manifest CORPUS_MANIFEST (a machine-specific path: local.mk or
+# the command line; no default) in train, check-epoch-plan, eval-pretrain and eval-counterfactual. CORPUS=current changes nothing.
+CORPUS ?= current
+CORPUS_MANIFEST ?=
+CORPUS_TARGETS := train check-epoch-plan eval-pretrain eval-counterfactual
+CORPUS_UNSUPPORTED := scale-run scale-pilot bench-steps
+CORPUS_ARGS :=
+empty :=
+space := $(empty) $(empty)
+ifneq ($(filter $(CORPUS_TARGETS) $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)),)
+  ifeq ($(CORPUS),clean)
+    ifeq ($(strip $(CORPUS_MANIFEST)),)
+      $(error CORPUS=clean needs CORPUS_MANIFEST=<manifest json>)
+    endif
+    ifeq ($(shell test -f "$(CORPUS_MANIFEST)" && echo yes),)
+      $(error CORPUS_MANIFEST is not a file: $(CORPUS_MANIFEST))
+    endif
+    ifneq ($(filter $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)),)
+      $(error CORPUS=clean is not supported by $(filter $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)))
+    endif
+    CORPUS_ARGS := $(space)--corpus-exclusions "$(CORPUS_MANIFEST)"
+  else ifneq ($(CORPUS),current)
+    $(error CORPUS must be current or clean, not "$(CORPUS)")
+  endif
+endif
 
 ifneq ($(strip $(EPOCHS)),)
   TRAIN_EPOCH_ARGS := --max-epochs $(EPOCHS)
@@ -157,7 +182,7 @@ check-epoch-plan:
 	@mkdir -p $(LOG_MONTH_DIR); \
 	plan_log=$(LOG_MONTH_DIR)/check_epoch_plan_$(CONFIG_TAG)_$(_LOG_DATETIME).log; \
 	$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 19 python -m core.check_epoch_plan \
-		--config-yaml-path $(CONFIG_FILE) --epochs $(PLAN_EPOCHS) $(TRAIN_SEED_ARGS) > $$plan_log 2>&1; \
+		--config-yaml-path $(CONFIG_FILE) --epochs $(PLAN_EPOCHS) $(TRAIN_SEED_ARGS)$(CORPUS_ARGS) > $$plan_log 2>&1; \
 	rc=$$?; \
 	grep -E '^PLAN_SUMMARY: ' $$plan_log; \
 	if [ $$rc -ne 0 ]; then tail -n 20 $$plan_log >&2; fi; \
@@ -214,7 +239,7 @@ train:
 		$(TRAIN_SEED_ARGS) \
 		$(TRAIN_CKPT_ARGS) \
 		$(TRAIN_MAX_ATOMS_ARGS) \
-		$(TRAIN_ARGS) \
+		$(TRAIN_ARGS)$(CORPUS_ARGS) \
 		--output-dir $(OUTPUT_DIR) \
 		> $(LOG_FILE) 2>&1 &
 	@echo "PID: $$!"
@@ -404,7 +429,7 @@ eval-pretrain:
 		$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
 		$(if $(strip $(DOMAINS)),--domains $(DOMAINS),) $(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) \
 		$(if $(strip $(COUNTERFACTUAL)),--counterfactual $(COUNTERFACTUAL),) \
-		$(if $(strip $(CF_SIGMA)),--counterfactual-sigma $(CF_SIGMA),) $(EVAL_HIDING_ARGS) \
+		$(if $(strip $(CF_SIGMA)),--counterfactual-sigma $(CF_SIGMA),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS) \
 		> $(LOG_MONTH_DIR)/eval_pretrain_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Log: $(LOG_MONTH_DIR)/eval_pretrain_$(SPLIT)_$(_LOG_DATETIME).log"
 
@@ -424,7 +449,7 @@ eval-counterfactual:
 			--seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 \
 			--domains $(or $(DOMAINS),unimol) --counterfactual $$mode \
 			$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
-			$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS); \
+			$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS); \
 		done' > $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Modes: $(CF_MODES)   Log: $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log"
 
@@ -795,6 +820,7 @@ help:
 	@echo "    make check-epoch-plan CONFIG=pretraining_config_protein_only  Epoch plan fits epoch_num_batches?"
 	@echo "    make seen-counts OUT=<new dir> [CONFIG=<config>] [SEED=42] [EPOCHS=100]  Planned visits per dataset and example (CPU, detached)"
 	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"
+	@echo "    make train CONFIG=m CORPUS=clean CORPUS_MANIFEST=<json>  Skip the manifest's graphs (also check-epoch-plan, eval-pretrain)"
 	@echo "    make test-unit                       Run the complete unit-test suite"
 	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"
 	@echo "    make eval-pretrain CKPT=<ckpt> SPLIT=test GPU=<id> OUT=<new dir>  Offline checkpoint eval (GPU)"

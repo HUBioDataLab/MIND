@@ -326,6 +326,49 @@ above), and it covers the global plan only (the plan is the same for any number 
 Only `ImprovedDynamicBatchSampler` configs are supported; other samplers, `max_samples`
 and configs without dynamic atom batching are refused.
 
+## Corpus exclusion (`CORPUS=clean`)
+
+`CORPUS=current` (the default) trains and evaluates on the chunks as configured. With
+`CORPUS=clean` the graphs listed in an exclusion manifest are skipped at load time in all
+splits (train, validation, test); the samplers and the evaluation loader never see them.
+Chunk files and their metadata are not changed, so the same chunks serve both settings.
+UniMol is not affected: its chunk metadata has no per-graph id, and a manifest that names
+it is refused.
+
+```bash
+make train CONFIG=m CORPUS=clean CORPUS_MANIFEST=<manifest json> ...
+make check-epoch-plan CONFIG=m CORPUS=clean CORPUS_MANIFEST=<manifest json>
+make eval-pretrain CKPT=<ckpt> SPLIT=test OUT=<new dir> CORPUS=clean CORPUS_MANIFEST=<manifest json> ...
+```
+
+`CORPUS_MANIFEST` has no default: set it in `local.mk` or on the command line. `CORPUS=clean`
+without a manifest, with a manifest path that is not a file, or any `CORPUS` value other
+than `current` or `clean` stops `make` before anything starts. `CORPUS=clean` adds
+`--corpus-exclusions <manifest>` (config key `multi_domain.corpus_exclusions`) to `train`,
+`check-epoch-plan`, `eval-pretrain` and `eval-counterfactual`; with `CORPUS=current` the
+commands are unchanged. `scale-run`, `scale-pilot` and `bench-steps` refuse `CORPUS=clean`
+because they do not pass the flag on. `verify-data` checks chunk files, which are never
+changed, and does not apply the manifest.
+
+Manifest (JSON, schema `mind_corpus_exclusions_v1`):
+
+```json
+{"schema": "mind_corpus_exclusions_v1",
+ "domains": {"protein": {"mol_ids": ["<id>"]}, "rna": {"mol_ids": ["<id>"]}, "coconut": {"mol_ids": ["<id>"]}},
+ "counts": {}, "sources": {}}
+```
+
+A `mol_id` is the exact string in the chunk metadata (`samples[].mol_id`) of that domain;
+`counts` and `sources` are informational. An id found in no chunk of its domain stops the
+run; an id that sits only in a chunk outside the loaded selection (another split or
+outside `chunk_range`) is counted and reported. The manifest path, its SHA-256 and the
+per-domain counts are logged and recorded with the run. The manifest is produced by a
+separate tool; this loader only reads it.
+
+What the manifest covers is whatever its producer listed, by exact id. This switch does not
+add structural similarity filtering, removal of homologs below the identity threshold used to
+build the list, or any check of UniMol against MoleculeNet overlap.
+
 ## Integrity checks
 
 Before using a new chunk, check metadata, graph tensor lengths, edge bounds,
