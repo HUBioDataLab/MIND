@@ -1,4 +1,4 @@
-"""Counterfactual corruption of masked UniMol atoms for offline evaluation.
+"""Counterfactual corruption of masked UniMol and COCONUT atoms for offline evaluation.
 
 The UniMol MLM target (element of a masked atom) is solvable from the atom's own
 position, its distances and its ESA neighbourhood, none of which the mask hides.
@@ -26,6 +26,17 @@ UniMol graph; every other atom, every protein/RNA graph and the clean
 ``masked_edges_remove``  edges at masked atoms are deleted for the encoder and ESA: the
                          atom keeps only its mask token and the molecule-global S layers.
 
+The three ``coconut_*`` modes act on the masked atoms of COCONUT graphs, which carry an explicit
+bond list, and are implemented in ``core/coconut_counterfactual.py`` (their channel-by-channel
+definition is in that module's docstring):
+
+``coconut_geometry_hidden``   position, radius edges and every distance of a masked atom are hidden;
+                              its explicit bonds stay (binary topology, no distance).
+``coconut_topology_hidden``   additionally its explicit bonds are dropped: the atom keeps only its mask
+                              token and the molecule-global S layers.
+``coconut_context_shuffle``   control: geometry, edges and bonds stay clean, but the elements of the
+                              visible atoms are permuted within their graph.
+
 All draws come from per-graph generators seeded by the graph's ``eval_mask_seed``
 and the mode, so a graph gets the same corruption regardless of its batch, its
 neighbours in the batch, the checkpoint or the global RNG.
@@ -51,14 +62,25 @@ COUNTERFACTUAL_MODES = (
     "esa_edges_remove",
     "esa_edges_shuffle",
     "masked_edges_remove",
+    "coconut_geometry_hidden",
+    "coconut_topology_hidden",
+    "coconut_context_shuffle",
 )
+UNIMOL_DOMAINS = ("unimol",)
+COCONUT_DOMAINS = ("coconut",)
+COCONUT_MODES = ("coconut_geometry_hidden", "coconut_topology_hidden", "coconut_context_shuffle")
 # Revision of a mode whose definition changed. It is written to the provenance so that
 # results of different definitions never share a protocol hash. Unlisted modes record none.
 # masked_dist_shuffle 2: every masked atom keeps its distance multiset, also next to another
 # masked atom (revision 1 kept it only for the lower-indexed atom of a masked-masked pair).
 MODE_REVISIONS = {"masked_dist_shuffle": 2}
-SUPPORTED_DOMAINS = ("unimol",)
+SUPPORTED_DOMAINS = UNIMOL_DOMAINS  # target domains of the UniMol modes (kept for existing callers)
 DEFAULT_NOISE_SIGMA = 1.0
+
+
+def mode_domains(mode: str) -> Tuple[str, ...]:
+    """The only target domains a mode is defined for."""
+    return COCONUT_DOMAINS if mode in COCONUT_MODES else UNIMOL_DOMAINS
 
 
 def validate_mode(mode) -> str:
@@ -80,7 +102,7 @@ class CounterfactualSettings:
 
 
 def build_counterfactual_settings(
-    mode, sigma: Optional[float] = None, domains: Sequence[str] = SUPPORTED_DOMAINS
+    mode, sigma: Optional[float] = None, domains: Optional[Sequence[str]] = None
 ) -> Optional[CounterfactualSettings]:
     """Return settings for ``mode`` or ``None`` for ``"none"`` (the untouched legacy path)."""
     validate_mode(mode)
@@ -96,10 +118,12 @@ def build_counterfactual_settings(
         sigma = float(sigma)
     elif sigma is not None:
         raise ValueError(f"counterfactual sigma is only valid with mode 'masked_pos_noise', not {mode!r}")
-    canonical = tuple(canonical_domain(name) for name in domains)
-    if not canonical or any(name not in SUPPORTED_DOMAINS for name in canonical):
+    allowed = mode_domains(mode)
+    canonical = allowed if domains is None else tuple(canonical_domain(name) for name in domains)
+    if not canonical or any(name not in allowed for name in canonical):
         raise ValueError(
-            f"counterfactual domains must be a non-empty subset of {SUPPORTED_DOMAINS}, got {tuple(domains)!r}"
+            f"counterfactual mode {mode!r} is defined for domains {allowed}; domains must be a non-empty "
+            f"subset of them, got {tuple(domains)!r}"
         )
     return CounterfactualSettings(mode=mode, sigma=sigma, domains=canonical)
 
@@ -327,6 +351,11 @@ def apply_counterfactual(
     """
     if not isinstance(settings, CounterfactualSettings):
         raise TypeError("apply_counterfactual needs CounterfactualSettings (mode 'none' has no settings)")
+    if settings.mode in COCONUT_MODES:
+        raise ValueError(
+            f"mode {settings.mode!r} acts on COCONUT graphs with explicit bonds; "
+            "use core.coconut_counterfactual.apply_coconut_counterfactual"
+        )
     _validate(settings, pos, edge_index, attention_edge_index, batch_mapping, mlm_mask,
               list(graph_domains), list(eval_mask_seeds))
     seeds = [int(s) for s in eval_mask_seeds]

@@ -118,6 +118,46 @@ training process unless logs show finite losses, advancing epochs, and consumed
 loader plans. A sampler line reporting `mode=full_pass` describes the plan; it
 does not establish that Lightning consumed the whole plan.
 
+## Counterfactual evaluation of masked COCONUT atoms
+
+COCONUT masks an atom by setting its element token to 0; the atom's position, the radius
+edges around it, the distances derived from them and its explicit bonds stay visible. A
+masked-element accuracy near 1 therefore does not show that the element is inferred from the
+molecule: it can be read from bond lengths or from valence. UniMol masked-geometry hiding
+(`unimol_masked_geometry_hiding`) does not cover COCONUT. `make eval-counterfactual-coconut`
+measures how much a frozen checkpoint depends on each channel, at evaluation time only (no
+training change, nothing is added to any config):
+
+| Condition | Mode | What the encoder and ESA receive for the masked atoms |
+|---|---|---|
+| (a) normal input | `none` | unchanged |
+| (b) geometry hidden | `coconut_geometry_hidden` | position 0 (visible atoms centred on their own centroid), no radius edge, so no distance, RBF or neighbour-count feature; the explicit bonds stay (bond degree, bonded neighbours), and replace the radius edges in ESA |
+| (b2) geometry and bonds hidden | `coconut_topology_hidden` | as (b), and the bonds of the masked atoms are dropped: only the mask token and the molecule-global S layers remain |
+| (c) context control | `coconut_context_shuffle` | geometry, edges and bonds stay clean; the elements of the visible atoms are permuted within their graph (a masked token stays 0) |
+
+```bash
+make eval-counterfactual-coconut CKPT=<checkpoint> SPLIT=test SEED=0 GPU=<one id> \
+     OUT_ROOT=<new directory> EVAL_CONFIG=pretraining_config_multidomain_1m_coconut
+make eval-counterfactual-coconut ... PLAN=1     # CPU check of every mode, no GPU job
+```
+
+The sweep runs the four modes one after another on one GPU, detached. Each mode writes
+`<OUT_ROOT>/<mode>/metrics.json`; its `counterfactual.coconut` block holds top-1/top-3
+accuracy, cross-entropy, per-element recall and support, and `majority_baseline_top1`, the
+accuracy of always answering the most frequent element (carbon). `EVAL_CONFIG` selects the
+data split and masking protocol; use it for a checkpoint whose stored config names chunks that
+no longer exist and to give two checkpoints identical masks. Graphs with explicit bonds are
+required: a multi-atom COCONUT graph without a bond list stops the run with its `mol_id`.
+
+Reading: (b) close to (a) means the masked atom's own geometry is not what the element is read
+from; (b) collapsing means the checkpoint depends on that channel; (b2) separates valence from
+the rest; (c) high together with (b) low is the signature of a geometry shortcut. A frozen
+checkpoint never saw these inputs, so a drop also contains a distribution shift: a value far
+below the element-frequency baseline is out-of-distribution, not a measured floor, and only a
+model trained with the channel hidden shows what is learnable without it. The modes
+corrupt encoder inputs only; the distance-loss values logged in the same run are computed on
+corrupted inputs and are not comparable with the clean evaluation.
+
 ## Data and resource prerequisites
 
 An enabled domain whose chunk directory has no chunks stops the run with an error

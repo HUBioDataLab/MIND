@@ -5,7 +5,7 @@
         --output-dir /path/to/new_dir [--config-yaml-path core/<config>.yaml] \
         [--domains protein,rna] [--max-batches N] [--device cuda:0] \
         [--counterfactual MODE [--counterfactual-sigma ANGSTROM]]
-        [--unimol-geometry-hiding checkpoint|on|off [--unimol-bond-threshold ANGSTROM]]
+        [--unimol-geometry-hiding checkpoint|on|off [--unimol-bond-threshold ANGSTROM]] [--plan]
 
 The checkpoint is only read (``torch.load`` with ``map_location='cpu'``); its
 sha256, size and mtime are recorded and re-checked at the end. Outputs go to
@@ -42,6 +42,12 @@ corrupts, at evaluation time only, what the encoder/ESA see of the masked UniMol
 (position, distances, ESA edges) while the targets, the mask and the distance-loss frame
 stay clean. protein/RNA/COCONUT graphs are untouched. The default ``none`` leaves the
 evaluation unchanged; ``metrics.json`` gets a ``counterfactual`` block either way.
+The ``coconut_*`` modes (core/coconut_counterfactual.py) do the same for the masked atoms of
+COCONUT graphs, which carry explicit bonds.
+
+``--plan`` validates the whole command (checkpoint, output path, domains, mode, split data) and prints
+the evaluation plan without a forward pass, a GPU or any output; it exits 0 only if the real run
+would start.
 
 UniMol masked-geometry hiding (``unimol_masked_geometry_hiding``) is a model setting, so it
 comes from the checkpoint by default (a checkpoint without the key: disabled). ``--unimol-geometry-hiding
@@ -82,6 +88,7 @@ from torch.utils.data import Dataset
 from torch_geometric.loader import DataLoader as GeometricDataLoader
 
 from core.counterfactual_eval import (
+    COCONUT_MODES,
     COUNTERFACTUAL_MODES,
     DEFAULT_NOISE_SIGMA,
     MODE_REVISIONS,
@@ -579,31 +586,43 @@ def write_tables(out: Path, metrics: dict, run_cb: EvalRunCallback) -> None:
     write_csv(out / "mask_manifest.csv", run_cb.mask_rows)
 
 
+def _mlm_block(domain_results: dict, domain_losses: dict) -> dict:
+    summary = domain_results["summary"]
+    return {
+        "n_masked": summary["n_masked"],
+        "top1_acc_real": summary["top1_acc_real"],
+        "top3_acc_real": summary["top3_acc_real"],
+        "ce_real": summary["ce_real"],
+        "ece_real": summary["ece_real"],
+        "element_recall": {row["element"]: row["recall"] for row in domain_results["elements"] if row["support"] > 0},
+        "element_support": {row["element"]: row["support"] for row in domain_results["elements"] if row["support"] > 0},
+        "losses": {k: v for k, v in domain_losses.items() if k != "n_batches"},
+    }
+
+
 def counterfactual_summary(args, settings, domains, metrics_domain_mlm: dict, losses: dict) -> dict:
     """The ``counterfactual`` block of metrics.json (also written for mode ``none``)."""
+    target = "COCONUT" if args.counterfactual in COCONUT_MODES else "UniMol"
     block = {
         "mode": args.counterfactual,
         "sigma": None if settings is None else settings.sigma,
         "domains": [] if settings is None else list(settings.domains),
         "applied": {} if settings is None else dict(sorted(settings.stats.items())),
-        "note": "inputs of masked UniMol atoms are corrupted for the encoder/ESA only; targets, mask and "
+        "note": f"inputs of masked {target} atoms are corrupted for the encoder/ESA only; targets, mask and "
                 "distance-loss targets are clean, so the distance losses below see corrupted inputs",
     }
     if args.counterfactual in MODE_REVISIONS:
         block["mode_revision"] = MODE_REVISIONS[args.counterfactual]
     unimol = (metrics_domain_mlm or {}).get("unimol")
     if unimol is not None:
-        summary = unimol["summary"]
-        block["unimol"] = {
-            "n_masked": summary["n_masked"],
-            "top1_acc_real": summary["top1_acc_real"],
-            "top3_acc_real": summary["top3_acc_real"],
-            "ce_real": summary["ce_real"],
-            "ece_real": summary["ece_real"],
-            "element_recall": {row["element"]: row["recall"] for row in unimol["elements"] if row["support"] > 0},
-            "element_support": {row["element"]: row["support"] for row in unimol["elements"] if row["support"] > 0},
-            "losses": {k: v for k, v in losses.get("unimol", {}).items() if k != "n_batches"},
-        }
+        block["unimol"] = _mlm_block(unimol, losses.get("unimol", {}))
+    coconut = (metrics_domain_mlm or {}).get("coconut")
+    if coconut is not None:
+        block["coconut"] = _mlm_block(coconut, losses.get("coconut", {}))
+        support = block["coconut"]["element_support"]
+        # accuracy of always answering the most frequent element: the floor a collapsed model falls to
+        block["coconut"]["majority_baseline_top1"] = (
+            max(support.values()) / sum(support.values()) if support else None)
     return block
 
 
@@ -644,7 +663,7 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", required=True, help="new directory (must not exist)")
     parser.add_argument("--device", default="cuda", help="cuda, cuda:<i> or cpu (cpu only for tests)")
     parser.add_argument("--counterfactual", type=_counterfactual_mode, default="none", metavar="MODE",
-                        help="evaluation-only corruption of masked UniMol atoms: "
+                        help="evaluation-only corruption of masked UniMol atoms or (coconut_* modes) masked COCONUT atoms: "
                              + ", ".join(COUNTERFACTUAL_MODES) + " (default none = unchanged evaluation)")
     parser.add_argument("--counterfactual-sigma", type=float, default=None,
                         help=f"Angstrom, only for masked_pos_noise (default {DEFAULT_NOISE_SIGMA} for that mode)")
@@ -654,6 +673,8 @@ def parse_args(argv=None):
     parser.add_argument("--unimol-bond-threshold", type=float, default=None,
                         help="Angstrom, only with --unimol-geometry-hiding on (no default)")
     parser.add_argument("--threads", type=int, default=8, help="CPU threads for torch; the machine is shared with training runs")
+    parser.add_argument("--plan", action="store_true",
+                        help="validate the command and print the evaluation plan; no forward pass, no GPU, nothing written")
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("--threads must be at least 1")
@@ -886,9 +907,61 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
     return metrics
 
 
+def plan_evaluation(args) -> dict:
+    """Everything the real run checks before its first forward pass, without a GPU, a model or any output."""
+    ckpt, out = _prepare_paths(args)
+    torch.set_num_threads(args.threads)
+    checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
+    model_config = checkpoint_config_dict(checkpoint)
+    yaml_config = load_config_yaml(args.config_yaml_path) if args.config_yaml_path else None
+    eval_dict, ignored = merge_eval_config(model_config, yaml_config)
+    if args.max_atoms_per_batch is not None:
+        eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
+    if args.num_workers is not None:
+        eval_dict["num_workers"] = int(args.num_workers)
+    eval_dict["use_wandb"] = False
+    eval_config = create_pretraining_config(**eval_dict)
+    if ignored:
+        print(f"ℹ️  YAML keys that differ from the checkpoint and are NOT applied: {sorted(ignored)}")
+    masking_changes = {k: (model_config.get(k), eval_dict.get(k)) for k in MASKING_KEYS
+                       if model_config.get(k) != eval_dict.get(k)}
+    if masking_changes:
+        print(f"ℹ️  Masking protocol differs from the checkpoint's training config: {masking_changes}")
+    _, hiding_record = resolve_geometry_hiding(model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
+    print(describe_geometry_hiding(hiding_record))
+    if "mlm" not in eval_config.pretraining_tasks:
+        raise ValueError("checkpoint was not trained with the MLM task; nothing to evaluate")
+    domains = resolve_domains(eval_config, args.domains)
+    counterfactual = build_counterfactual_settings(args.counterfactual, args.counterfactual_sigma)
+    if counterfactual is not None:
+        missing = [d for d in counterfactual.domains if d not in domains]
+        if missing:
+            raise ValueError(
+                f"--counterfactual {args.counterfactual} corrupts {list(counterfactual.domains)} graphs but "
+                f"the evaluated domains are {domains}; it would change nothing"
+            )
+    max_atoms = int(eval_dict.get("max_atoms_per_batch") or 0)
+    dataset, indices, source = load_split_dataset(eval_config, args.split, domains)
+    entries = sample_entries(dataset, indices, domains)
+    empty = [d for d in domains if not entries.get(d)]
+    if empty:
+        raise ValueError(f"split '{args.split}' has no sample for domains {empty}")
+    plan, plan_stats, _ = plan_batches(entries, max_atoms, args.max_batches)
+    print(f"PLAN checkpoint={ckpt} epoch={checkpoint.get('epoch')} output={out}")
+    print(f"PLAN split={args.split} seed={args.seed} domains={domains} counterfactual={args.counterfactual} "
+          f"device={args.device} max_atoms_per_batch={max_atoms} data_source={source}")
+    for domain, stats in plan_stats.items():
+        print(f"PLAN {domain}: " + ", ".join(f"{key}={value}" for key, value in stats.items()))
+    print(f"PLAN batches={len(plan)} (no forward pass was run, nothing was written)")
+    return {"plan": plan_stats, "domains": domains}
+
+
 def main(argv=None):
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     args = parse_args(argv)
+    if args.plan:
+        plan_evaluation(args)
+        return
     metrics = evaluate(args)
     print(f"✅ Evaluation written to {Path(args.output_dir).resolve()} "
           f"(mask digests: {metrics['mask_digest']})")

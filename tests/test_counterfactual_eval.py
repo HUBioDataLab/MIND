@@ -32,6 +32,7 @@ ALL_MODES = (
     "esa_edges_shuffle",
     "masked_edges_remove",
 )
+COCONUT_MODE_NAMES = ("coconut_geometry_hidden", "coconut_topology_hidden", "coconut_context_shuffle")
 
 
 def cfe():
@@ -94,7 +95,7 @@ def _unimol_node_mask(inputs):
 
 
 def test_mode_catalog_matches_the_documented_modes():
-    assert tuple(cfe().COUNTERFACTUAL_MODES) == ("none", *ALL_MODES)
+    assert tuple(cfe().COUNTERFACTUAL_MODES) == ("none", *ALL_MODES, *COCONUT_MODE_NAMES)
 
 
 @pytest.mark.parametrize("name", ["bogus", "", "Masked_Pos_Noise", "masked-pos-noise", "anchor_remove"])
@@ -122,10 +123,11 @@ def test_sigma_contract():
     assert cfe().build_counterfactual_settings("masked_pos_noise", 0.5).sigma == 0.5
 
 
-def test_only_unimol_is_a_supported_target_domain():
+def test_only_unimol_is_a_supported_target_domain_of_the_unimol_modes():
     for domains in (("protein",), ("rna",), ("coconut",), ("unimol", "protein"), ()):
         with pytest.raises(ValueError, match="domain"):
             cfe().build_counterfactual_settings("esa_edges_remove", None, domains=domains)
+    assert cfe().build_counterfactual_settings("esa_edges_remove", None).domains == ("unimol",)
 
 
 # ---------------------------------------------------------------------------

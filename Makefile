@@ -162,7 +162,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 WORKERS ?= 32
 SPLIT_GROUP ?= id
 
-.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data seen-counts eval-pretrain eval-counterfactual pilot-summary scale-eta \
+.PHONY: train bench-steps test-unit env-check stop status logs help build-edge-free rna-prepare build-coconut build-unimol compare-unimol check-epoch-plan verify-data seen-counts eval-pretrain eval-counterfactual eval-counterfactual-coconut pilot-summary scale-eta \
 	scale-run scale-status scale-stop scale-pilot scale-pilot-pick
 
 PLAN_EPOCHS ?= 5
@@ -452,6 +452,33 @@ eval-counterfactual:
 			$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS); \
 		done' > $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Modes: $(CF_MODES)   Log: $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log"
+
+# COCONUT counterfactual sweep on one frozen checkpoint (GPU workload, user-started; core/coconut_counterfactual.py).
+# Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/ (must not exist),
+# the log ends with MODE_EXIT_CODE lines and EXIT_CODE. none is the normal input; the other modes hide one
+# channel of the masked atoms (geometry, then geometry and bonds) or shuffle the visible elements (control).
+#   make eval-counterfactual-coconut CKPT=<ckpt> SPLIT=test SEED=0 GPU=<id> OUT_ROOT=<new dir> \
+#        [EVAL_CONFIG=pretraining_config_multidomain_1m_coconut] [CF_MODES_COCONUT="none ..."] [MAX_BATCHES=N] [PLAN=1]
+# PLAN=1 checks every mode on the CPU in the terminal (checkpoint, output path, domains, split batch plan) and starts no GPU job.
+# A checkpoint whose stored config names COCONUT chunks that no longer exist needs EVAL_CONFIG (data selection only).
+CF_MODES_COCONUT ?= none coconut_geometry_hidden coconut_topology_hidden coconut_context_shuffle
+# $(1) = CUDA_VISIBLE_DEVICES value, $(2) = extra evaluate_pretrain flags.
+CF_COCONUT_LOOP = rc=0; for mode in $(CF_MODES_COCONUT); do echo "=== counterfactual $$mode"; \
+	$(DS_ENV) CUDA_VISIBLE_DEVICES="$(1)" python -u -m core.evaluate_pretrain --threads $(DS_THREADS) --ckpt "$(CKPT)" \
+		--split $(SPLIT) --seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 --domains coconut \
+		--counterfactual $$mode $(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
+		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(2); \
+	c=$$?; echo "MODE_EXIT_CODE $$mode=$$c"; [ $$c -eq 0 ] || rc=1; done; [ $$rc -eq 0 ]
+eval-counterfactual-coconut:
+	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT_ROOT)" || { echo "ERROR: set CKPT, SPLIT and OUT_ROOT"; exit 1; }
+	@test -f "$(CKPT)" || { echo "ERROR: CKPT is not a file: $(CKPT)"; exit 1; }
+ifeq ($(filter 1,$(PLAN)),)
+	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
+	@mkdir -p $(LOG_MONTH_DIR)
+	$(call DS_DETACH,$(LOG_MONTH_DIR)/eval_counterfactual_coconut_$(SPLIT)_$(_LOG_DATETIME).log,$(CONDA_RUN) $(call CF_COCONUT_LOOP,$(RESOLVED_GPU),))
+else
+	$(CONDA_RUN) $(call CF_COCONUT_LOOP,,--plan)
+endif
 
 # ===================================================================
 # Downstream evaluation (downstream/README.md)
@@ -825,6 +852,7 @@ help:
 	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"
 	@echo "    make eval-pretrain CKPT=<ckpt> SPLIT=test GPU=<id> OUT=<new dir>  Offline checkpoint eval (GPU)"
 	@echo "    make eval-counterfactual CKPT=<ckpt> SPLIT=test GPU=<id> OUT_ROOT=<new dir>  UniMol counterfactual sweep (GPU)"
+	@echo "    make eval-counterfactual-coconut CKPT=<ckpt> SPLIT=test GPU=<id> OUT_ROOT=<new dir> [PLAN=1]  COCONUT counterfactual sweep (GPU)"
 	@echo ""
 	@echo "  Downstream (see downstream/README.md):"
 	@echo "    make ds-prepare [TASKS=all|molnet|ec,..] [EXCLUDE=\"reaction mn_pcba\"] [WORKERS=N] [PLAN=1]"

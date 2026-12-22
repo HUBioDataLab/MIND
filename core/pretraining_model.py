@@ -22,7 +22,8 @@ from core.pretraining_config import PretrainingConfig, create_pretraining_config
 from core.block_masking import legacy_oxt_eligible_node_mask, select_whole_blocks
 from core.masked_coordinate_corruption import apply_masked_slot_template_
 from core.masked_slot_mapping import flatten_pos_codes
-from core.counterfactual_eval import apply_counterfactual
+from core.coconut_counterfactual import apply_coconut_counterfactual
+from core.counterfactual_eval import COCONUT_MODES, apply_counterfactual
 from core.unimol_geometry_hiding import hide_masked_unimol_geometry
 from core.metrics.domain_mlm_metrics import canonical_domain
 from core.molecular_encoder import (
@@ -401,7 +402,7 @@ class PretrainingESAModel(pl.LightningModule):
         # number of encoder-visible node states sampled per batch for the
         # embedding-health metrics (0 = off). Never used by training_step.
         self.eval_embedding_sample_nodes = 0
-        # Evaluation-only counterfactual corruption of masked UniMol atoms
+        # Evaluation-only counterfactual corruption of masked UniMol or COCONUT atoms
         # (core/counterfactual_eval.CounterfactualSettings); set by
         # core/evaluate_pretrain.py only, None in every other run.
         self.counterfactual_eval = None
@@ -590,6 +591,11 @@ class PretrainingESAModel(pl.LightningModule):
         graph_domains = [canonical_domain(value) for value in graph_types]
         if active is not None:
             mlm_mask = mlm_mask[active]
+        if settings.mode in COCONUT_MODES:
+            return self._apply_coconut_counterfactual_eval(
+                batch, pos, edge_index, attention_edge_index, batch_mapping, encoder_batch, active,
+                graph_domains, mlm_mask, seeds,
+            )
         if active is None:
             has_explicit_bonds = resolve_bond_sources(batch, batch_mapping, len(graph_domains))[1]
         else:
@@ -629,6 +635,46 @@ class PretrainingESAModel(pl.LightningModule):
             masked = encoder_batch.unimol_hidden_nodes
             bonds = encoder_batch.bond_edge_index
             encoder_batch.bond_edge_index = bonds[:, ~(masked[bonds[0]] | masked[bonds[1]])]
+        return result.pos, result.attention_edge_index, encoder_batch
+
+    def _apply_coconut_counterfactual_eval(
+        self, batch, pos, edge_index, attention_edge_index, batch_mapping, encoder_batch, active,
+        graph_domains, mlm_mask, seeds,
+    ):
+        """Evaluation-only ``coconut_*`` modes: the masked COCONUT atoms of graphs with explicit bonds.
+
+        Returns (encoder pos, ESA edges, encoder batch) like the UniMol modes. The encoder batch carries the
+        new edge and bond lists and, in the context control, ``counterfactual_z`` (the element tokens the
+        encoder must read instead of ``batch.z``). See core/coconut_counterfactual.py.
+        """
+        z = batch.z if active is None else batch.z[active]
+        # encoder_batch holds the bond source the encoder reads (compact view, or the batch itself)
+        bond_edge_index, has_explicit_bonds = resolve_bond_sources(encoder_batch, batch_mapping, len(graph_domains))
+        mol_ids = getattr(batch, "mol_id", None)
+        if not isinstance(mol_ids, (list, tuple)) or len(mol_ids) != len(graph_domains):
+            mol_ids = None
+        result = apply_coconut_counterfactual(
+            self.counterfactual_eval,
+            z=z,
+            pos=pos,
+            edge_index=edge_index,
+            attention_edge_index=attention_edge_index,
+            bond_edge_index=bond_edge_index,
+            has_explicit_bonds=has_explicit_bonds,
+            batch_mapping=batch_mapping,
+            mlm_mask=mlm_mask.bool(),
+            graph_domains=graph_domains,
+            eval_mask_seeds=seeds.detach().long().cpu().tolist(),
+            mol_ids=mol_ids,
+        )
+        if isinstance(encoder_batch, SimpleNamespace):
+            encoder_batch = SimpleNamespace(**vars(encoder_batch))
+        else:
+            encoder_batch = copy.copy(encoder_batch)
+        encoder_batch.edge_index = result.edge_index
+        encoder_batch.bond_edge_index = result.bond_edge_index
+        encoder_batch.has_explicit_bonds = has_explicit_bonds
+        encoder_batch.counterfactual_z = result.z
         return result.pos, result.attention_edge_index, encoder_batch
 
     def _apply_unimol_geometry_hiding(
@@ -798,6 +844,8 @@ class PretrainingESAModel(pl.LightningModule):
                 batch, pos, encoder_batch.edge_index, attention_edge_index, batch_mapping, encoder_batch,
                 active_nodes,
             )
+            # element tokens of the COCONUT context control (absent in every other mode)
+            x = getattr(encoder_batch, "counterfactual_z", x)
 
         # Encode nodes
         node_embeddings = self.encoder(x, pos, encoder_batch)
