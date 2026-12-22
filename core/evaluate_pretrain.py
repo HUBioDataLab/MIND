@@ -381,7 +381,8 @@ def load_split_dataset(config, split: str, domains: Sequence[str]):
                 limits[meta_name] = int(settings["max_graph_atoms"])
             if settings.get("oversized_graphs") is not None:
                 policies[meta_name] = settings["oversized_graphs"]
-        exclusion_manifest, exclusion_kwargs = corpus_exclusion_dataset_kwargs(config.multi_domain, files)
+        exclusion_manifest, exclusion_kwargs = corpus_exclusion_dataset_kwargs(
+            config.multi_domain, files, selected_dataset_keys=set(selected))
         dataset = LazyUniversalDataset(
             chunk_pt_files=files,
             transform=create_pretraining_data_transforms(config),
@@ -754,7 +755,8 @@ def parse_args(argv=None):
 
 
 def _prepare_paths(args) -> tuple:
-    enforce_manifest_pin(args.corpus_exclusions, args.corpus_exclusions_sha256)
+    if args.corpus_exclusions is not None:   # an explicit manifest is refused early; the effective one is checked once the config is resolved
+        enforce_manifest_pin(args.corpus_exclusions, args.corpus_exclusions_sha256)
     ckpt = Path(args.ckpt).expanduser().resolve()
     if not ckpt.is_file():
         raise FileNotFoundError(f"checkpoint does not exist or is not a file: {ckpt}")
@@ -786,6 +788,26 @@ def apply_corpus_exclusions_override(args, eval_dict: dict) -> None:
     eval_dict["multi_domain"] = {**eval_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
 
 
+def resolve_evaluation_config(args, checkpoint: dict) -> tuple:
+    """``(model config, evaluation config dict, ignored YAML differences)``; the real run and the plan share this.
+
+    The corpus-exclusion pin applies to the manifest the evaluation will actually use (the ``--corpus-exclusions``
+    override, else the evaluation YAML's or the checkpoint's ``multi_domain.corpus_exclusions``), and is checked
+    here, before any data is opened or any output is written.
+    """
+    model_config = checkpoint_config_dict(checkpoint)
+    yaml_config = load_config_yaml(args.config_yaml_path) if args.config_yaml_path else None
+    eval_dict, ignored = merge_eval_config(model_config, yaml_config)
+    if args.max_atoms_per_batch is not None:
+        eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
+    if args.num_workers is not None:
+        eval_dict["num_workers"] = int(args.num_workers)
+    apply_corpus_exclusions_override(args, eval_dict)
+    enforce_manifest_pin((eval_dict.get("multi_domain") or {}).get("corpus_exclusions"),
+                         args.corpus_exclusions_sha256)
+    return model_config, eval_dict, ignored
+
+
 def evaluate(args) -> dict:
     started = time.time()
     ckpt, out = _prepare_paths(args)
@@ -795,6 +817,8 @@ def evaluate(args) -> dict:
         enable_deterministic_algorithms()
     identity_before = file_identity(ckpt)
     ckpt_sha256 = sha256_file(ckpt)
+    checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
+    model_config, eval_dict, ignored = resolve_evaluation_config(args, checkpoint)
     out.mkdir(parents=True)
     log_handle = open(out / "eval_log.txt", "w")
     try:
@@ -802,7 +826,8 @@ def evaluate(args) -> dict:
             # The trainer has no logger on purpose (results go to files), so
             # Lightning's per-key "no logger configured" warning is expected.
             warnings.filterwarnings("ignore", message=r".*but have no logger configured.*")
-            metrics = _evaluate(args, ckpt, out, accelerator, devices, ckpt_sha256)
+            metrics = _evaluate(args, ckpt, out, accelerator, devices, ckpt_sha256, checkpoint, model_config,
+                                eval_dict, ignored)
     finally:
         log_handle.close()
     if file_identity(ckpt) != identity_before:
@@ -816,16 +841,8 @@ def evaluate(args) -> dict:
     return metrics
 
 
-def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: str) -> dict:
-    checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
-    model_config = checkpoint_config_dict(checkpoint)
-    yaml_config = load_config_yaml(args.config_yaml_path) if args.config_yaml_path else None
-    eval_dict, ignored = merge_eval_config(model_config, yaml_config)
-    if args.max_atoms_per_batch is not None:
-        eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
-    if args.num_workers is not None:
-        eval_dict["num_workers"] = int(args.num_workers)
-    apply_corpus_exclusions_override(args, eval_dict)
+def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: str, checkpoint: dict,
+              model_config: dict, eval_dict: dict, ignored: dict) -> dict:
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:
@@ -1017,14 +1034,7 @@ def plan_evaluation(args) -> dict:
     ckpt, out = _prepare_paths(args)
     torch.set_num_threads(args.threads)
     checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
-    model_config = checkpoint_config_dict(checkpoint)
-    yaml_config = load_config_yaml(args.config_yaml_path) if args.config_yaml_path else None
-    eval_dict, ignored = merge_eval_config(model_config, yaml_config)
-    if args.max_atoms_per_batch is not None:
-        eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
-    if args.num_workers is not None:
-        eval_dict["num_workers"] = int(args.num_workers)
-    apply_corpus_exclusions_override(args, eval_dict)
+    model_config, eval_dict, ignored = resolve_evaluation_config(args, checkpoint)
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:

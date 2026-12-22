@@ -143,3 +143,77 @@ def test_the_command_line_tools_enforce_the_pin_before_loading_any_data(tmp_path
     with pytest.raises(ValueError, match="pins"):
         evaluate_pretrain._prepare_paths(args)
     assert not (tmp_path / "out").exists()
+
+
+def _effective_manifest_setup(tmp_path, monkeypatch, source):
+    """A fake checkpoint and an audited manifest; the manifest is named by the checkpoint config or by the YAML."""
+    import torch
+    import yaml
+
+    monkeypatch.setattr("data_loading.build_corpus_exclusion_manifest.expected_reference_tasks", lambda: TASKS)
+    manifest = tmp_path / "m.json"
+    digest = _write(manifest)
+    inherited = {"enabled": True, "corpus_exclusions": str(manifest) if source == "checkpoint" else None}
+    ckpt = tmp_path / "ckpts" / "c.ckpt"
+    ckpt.parent.mkdir()
+    torch.save({"hyper_parameters": {"config": {"seed": 1, "multi_domain": inherited}}}, ckpt)
+    extra = []
+    if source == "yaml":
+        config = tmp_path / "eval.yaml"
+        config.write_text(yaml.safe_dump({"multi_domain": {"enabled": True, "corpus_exclusions": str(manifest)}}))
+        extra = ["--config-yaml-path", str(config)]
+    return ckpt, digest, extra
+
+
+def _eval_args(tmp_path, ckpt, extra, digest):
+    from core import evaluate_pretrain
+
+    return evaluate_pretrain.parse_args(["--ckpt", str(ckpt), "--split", "val", "--seed", "1", "--device", "cpu",
+                                         "--output-dir", str(tmp_path / "out"), *extra,
+                                         "--corpus-exclusions-sha256", digest])
+
+
+@pytest.mark.parametrize("source", ["checkpoint", "yaml"])
+def test_the_evaluator_pin_applies_to_the_manifest_the_checkpoint_or_yaml_names(tmp_path, monkeypatch, source):
+    import torch
+
+    from core import evaluate_pretrain
+
+    ckpt, digest, extra = _effective_manifest_setup(tmp_path, monkeypatch, source)
+    checkpoint = torch.load(ckpt, weights_only=False)
+    _, eval_dict, _ = evaluate_pretrain.resolve_evaluation_config(_eval_args(tmp_path, ckpt, extra, digest), checkpoint)
+    assert eval_dict["multi_domain"]["corpus_exclusions"] == str(tmp_path / "m.json")
+    sentinel = RuntimeError("reached the evaluation")
+
+    def stop(*args, **kwargs):
+        raise sentinel
+
+    monkeypatch.setattr(evaluate_pretrain, "_evaluate", stop)
+    with pytest.raises(RuntimeError, match="reached the evaluation"):        # the right digest is accepted by the real run
+        evaluate_pretrain.evaluate(_eval_args(tmp_path, ckpt, extra, digest))
+
+
+@pytest.mark.parametrize("source", ["checkpoint", "yaml"])
+def test_a_wrong_evaluator_pin_is_refused_before_any_data_or_output(tmp_path, monkeypatch, source):
+    from core import evaluate_pretrain
+
+    ckpt, digest, extra = _effective_manifest_setup(tmp_path, monkeypatch, source)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("data or model touched before the pin was checked")
+
+    for name in ("load_split_dataset", "_evaluate", "create_pretraining_config", "check_checkpoint_weights"):
+        monkeypatch.setattr(evaluate_pretrain, name, boom)
+    for run in (evaluate_pretrain.evaluate, evaluate_pretrain.plan_evaluation):
+        with pytest.raises(ValueError, match="pins " + "0" * 64):
+            run(_eval_args(tmp_path, ckpt, extra, "0" * 64))
+        assert not (tmp_path / "out").exists()
+
+
+def test_the_evaluator_pin_without_any_effective_manifest_is_still_refused(tmp_path, monkeypatch):
+    from core import evaluate_pretrain
+
+    ckpt, digest, extra = _effective_manifest_setup(tmp_path, monkeypatch, "yaml")
+    with pytest.raises(ValueError, match="needs a corpus exclusion manifest"):
+        evaluate_pretrain.evaluate(_eval_args(tmp_path, ckpt, [], digest))      # no YAML and none in the checkpoint
+    assert not (tmp_path / "out").exists()

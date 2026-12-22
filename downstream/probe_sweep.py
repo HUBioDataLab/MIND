@@ -21,7 +21,15 @@ root or a directory that already holds ``downstream/`` or ``models/``. Nothing h
 Selection uses the validation metric only (the probe's own: Fmax, accuracy, ROC-AUC higher, RMSE / MAE lower), per task and
 head, as the mean over the seeds; ``SELECTION.md`` reports the test metrics of the selected setting only. A group with a
 missing setting is reported as incomplete and nothing is selected in it. Jobs run ``--jobs`` at a time, a setting whose
-``metrics.json`` exist for every seed is skipped.
+``metrics.json`` exist for every seed and whose inputs are unchanged is skipped.
+
+A finished seed is reused only if it was produced from the inputs of the current plan: its ``config.json`` must record the
+resolved ``probe`` settings the setting resolves to now, and the SHA-256 of every embedding file (all splits) must equal the
+current file (recorded in ``sweep_inputs.json`` next to ``metrics.json``, written by the driver after the probe finished;
+older results fall back to the ``embedding_sha256`` of the embedding sidecars copied into ``config.json``). A result whose
+inputs differ is STALE: it counts as missing (the group is incomplete and nothing is selected), the report says why, and a run
+renames its seed directory to ``seed<k>.stale_<time>`` (never deleted) before the probe is started again. A legacy result that
+records nothing to compare is accepted with a WARNING and listed as unverified in the report.
 
 ``--plan`` prints the exact job list and writes nothing; ``--report-only`` rewrites ``SELECTION.md`` from the results on disk.
 """
@@ -40,7 +48,7 @@ from typing import Optional
 import numpy as np
 
 from downstream.common import registry, split_replicates
-from downstream.probe import PROBE_OVERRIDES, check_override_roots
+from downstream.probe import IN_DIM, PROBE_OVERRIDES, check_override_roots, resolve_probe_settings
 from downstream.run_all import Job, Runner, Unit, _stamp, _thread_env
 from downstream.tasks import TASKS, load_task
 from downstream.tasks.multiclass import split_roles
@@ -74,6 +82,8 @@ SELECTABLE = {
 # are counted with DEFAULT_SECONDS.
 SECONDS = {"ec": (50, 60), "go_mf": (70, 90), "fold": (25, 35), "lba": (10, 15), "mn_esol": (10, 10)}
 DEFAULT_SECONDS = (60, 60)
+INPUTS_FILE = "sweep_inputs.json"  # written next to metrics.json: the content identity of the embeddings a seed consumed
+IGNORED_PROBE_KEYS = ("seeds", "pooling")  # not settings of the head fit: the seeds are planned, the pooling is compared apart
 
 
 class SweepError(RuntimeError):
@@ -104,13 +114,76 @@ class Planned:
     pooling: str  # the pooling the results are filed under
     root: Path  # outputs root of this setting
     argv: list = field(default_factory=list)
+    expected_probe: dict = field(default_factory=dict)  # the task.yaml probe block with this setting's overrides applied
+    embedding_files: dict = field(default_factory=dict)  # split -> the embedding file the probe reads
 
     def metrics_path(self, model_id: str, seed: int) -> Path:
         return registry.results_dir(self.task, model_id, self.protocol, seed, pooling=self.pooling,
                                     root=self.root) / "metrics.json"
 
+    def embedding_identity(self) -> dict:
+        """``{split: sha256}`` of the embedding files as they are now."""
+        return {split: file_sha256(path) for split, path in sorted(self.embedding_files.items())}
+
+    def seed_state(self, model_id: str, seed: int) -> tuple:
+        """``(state, detail)``: ``missing`` (no metrics.json), ``ok`` (probe settings and embedding contents equal the
+        plan), ``stale`` (they differ; ``detail`` says what) or ``legacy`` (the result records nothing to compare; it is
+        accepted, see the module docstring)."""
+        metrics = self.metrics_path(model_id, seed)
+        if not metrics.is_file():
+            return "missing", ""
+        config_path = metrics.with_name("config.json")
+        if not config_path.is_file():
+            return "legacy", "no config.json: neither the probe settings nor the embeddings can be compared"
+        try:
+            config = json.loads(config_path.read_text())
+        except ValueError as exc:
+            raise SweepError(f"{config_path} is not valid JSON: {exc}") from exc
+        problems, unverified = [], []
+        if "probe" not in config:
+            unverified.append("config.json records no probe settings")
+        else:
+            problems += probe_differences(self.expected_probe, config["probe"])
+        recorded = recorded_embedding_shas(metrics.with_name(INPUTS_FILE), config)
+        if recorded is None:
+            unverified.append("no embedding content identity recorded")
+        else:
+            current = self.embedding_identity()
+            for split, sha in current.items():
+                if recorded.get(split) is None:
+                    problems.append(f"embedding {split}: no recorded content identity (now {sha[:12]})")
+                elif recorded[split] != sha:
+                    problems.append(f"embedding {split}: content changed (recorded sha256 {recorded[split][:12]}, "
+                                    f"now {sha[:12]})")
+        if problems:
+            return "stale", "; ".join(problems)
+        if unverified:
+            return "legacy", "; ".join(unverified)
+        return "ok", ""
+
     def missing_seeds(self, model_id: str) -> list:
-        return [seed for seed in self.seeds if not self.metrics_path(model_id, seed).is_file()]
+        """The seeds that need a probe run: no result yet, or a result of other inputs (stale)."""
+        return [seed for seed in self.seeds if self.seed_state(model_id, seed)[0] in ("missing", "stale")]
+
+    def stale_seeds(self, model_id: str) -> dict:
+        states = {seed: self.seed_state(model_id, seed) for seed in self.seeds}
+        return {seed: detail for seed, (state, detail) in states.items() if state == "stale"}
+
+    def legacy_seeds(self, model_id: str) -> dict:
+        states = {seed: self.seed_state(model_id, seed) for seed in self.seeds}
+        return {seed: detail for seed, (state, detail) in states.items() if state == "legacy"}
+
+    def retire(self, model_id: str, seeds: list, stamp: str) -> list:
+        """Rename the seed directories to ``seed<k>.stale_<stamp>`` (a result is never deleted); returns the new paths."""
+        moved = []
+        for seed in seeds:
+            old = self.metrics_path(model_id, seed).parent
+            new = old.with_name(f"{old.name}.stale_{stamp}")
+            while new.exists():
+                new = new.with_name(new.name + "_")
+            old.rename(new)
+            moved.append(new)
+        return moved
 
     def argv_for(self, seeds: list) -> list:
         """``argv`` with its ``--seeds`` list replaced by ``seeds``: a rerun trains only the seeds that have no
@@ -120,6 +193,47 @@ class Planned:
         while stop < len(self.argv) and not self.argv[stop].startswith("--"):
             stop += 1
         return self.argv[:start + 1] + [str(seed) for seed in seeds] + self.argv[stop:]
+
+
+_SHA_CACHE: dict = {}
+
+
+def file_sha256(path: Path) -> str:
+    """SHA-256 of a file; one hash per (path, size, mtime, inode) in this process, so a rewritten file is hashed again."""
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    if key not in _SHA_CACHE:
+        _SHA_CACHE[key] = registry.sha256_file(path)
+    return _SHA_CACHE[key]
+
+
+def probe_differences(expected: dict, recorded: dict) -> list:
+    """What differs between the probe settings the plan resolves to and those a result recorded (``mlp_hidden`` typed as
+    ``in_dim`` is recorded as the width, so any integer matches it; the embedding identity covers the width)."""
+    expected = json.loads(json.dumps(expected))
+    differences = []
+    for key in sorted((set(expected) | set(recorded)) - set(IGNORED_PROBE_KEYS)):
+        now, then = expected.get(key, "<absent>"), recorded.get(key, "<absent>")
+        if key == "mlp_hidden" and now == IN_DIM and isinstance(then, int) and not isinstance(then, bool):
+            continue
+        if now != then:
+            differences.append(f"probe {key}: recorded {then!r}, now {now!r}")
+    return differences
+
+
+def recorded_embedding_shas(inputs_path: Path, config: dict):
+    """``{split: sha256}`` a result recorded for its embedding files, or None. The driver's ``sweep_inputs.json`` wins; a
+    result without one falls back to the ``embedding_sha256`` of the sidecars the probe copied into ``config.json``."""
+    if inputs_path.is_file():
+        try:
+            return dict(json.loads(inputs_path.read_text())["embeddings"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SweepError(f"{inputs_path} is not a valid sweep input record: {exc!r}") from exc
+    sidecars = config.get("embeddings")
+    if not isinstance(sidecars, dict) or not sidecars:
+        return None
+    shas = {split: record.get("embedding_sha256") for split, record in sidecars.items() if isinstance(record, dict)}
+    return shas if shas and all(shas.values()) else None
 
 
 def parse_list(text: str) -> list:
@@ -208,6 +322,15 @@ def build_plan(args) -> list:
                 root = sweep_root / experiment / setting.id
                 job = Planned(name, context["kind"], setting, list(args.seeds), context["unit"],
                               f"{setting.head}_probe{context['suffix']}", pooling, root)
+                try:
+                    job.expected_probe, _ = resolve_probe_settings(
+                        context["config"]["probe"], head=setting.head, kind=context["kind"],
+                        overrides=dict(setting.overrides))
+                except ValueError as exc:
+                    raise SweepError(f"{name} / {setting.id}: {exc}") from exc
+                job.embedding_files = {split: registry.embeddings_path(name, args.model_id, context["prefix"] + split,
+                                                                       root=embeddings_root)
+                                       for split in context["splits"]}
                 job.argv = ([sys.executable, "-u", "-m", "downstream.probe", "--threads", str(args.threads),
                              "--task", name, "--model-id", args.model_id, "--head", setting.head,
                              "--seeds", *map(str, args.seeds)]
@@ -240,12 +363,20 @@ def plan_text(planned: list, args) -> str:
              f"Sweep root (all writes): {args.outputs_root.resolve()}", "Results ledger: not touched",
              f"Experiment: {args.experiment}; tasks {args.tasks}; seeds {args.seeds}; {args.jobs} job(s) at a time on the "
              f"CPU, {args.threads} thread(s) each", ""]
+    notes = []
     for job in planned:
         missing = job.missing_seeds(args.model_id)
         lines.append(f"   {'WILL RUN ' if missing else 'WILL SKIP'}  {job.setting.experiment:<7} {job.task:<8} "
                      f"{job.setting.id:<20}" + (f" seeds {' '.join(map(str, missing))}" if missing else " already complete"))
         if missing and args.verbose:
             lines.append("      " + " ".join(job.argv))
+        notes += [f"STALE (inputs differ from this plan; the result is renamed to seed{seed}.stale_<time> and the seed is "
+                  f"rerun): {job.setting.experiment} {job.task} {job.setting.id} seed {seed}: {detail}"
+                  for seed, detail in job.stale_seeds(args.model_id).items()]
+        notes += [f"WARNING unverified legacy result accepted: {job.setting.experiment} {job.task} {job.setting.id} "
+                  f"seed {seed}: {detail}" for seed, detail in job.legacy_seeds(args.model_id).items()]
+    if notes:
+        lines += ["", *notes]
     seconds = sum(estimate_seconds(job) for job in todo)
     lines += ["", f"{len(planned)} setting runs planned, {len(todo)} to run, {len(planned) - len(todo)} already complete.",
               f"ESTIMATE (not measured here): {seconds / 60:.0f} min of probe time in total, about "
@@ -260,6 +391,10 @@ def plan_text(planned: list, args) -> str:
 
 def read_seed(job: Planned, model_id: str, seed: int) -> dict:
     path = job.metrics_path(model_id, seed)
+    state, detail = job.seed_state(model_id, seed)
+    if state == "stale":
+        raise SweepError(f"{path}: the result was produced from other inputs than the current plan ({detail}); it is not "
+                         "used, the seed must be rerun")
     metrics = json.loads(path.read_text())
     config = json.loads(path.with_name("config.json").read_text())
     recorded = config.get("probe_overrides", {})
@@ -300,11 +435,13 @@ def selection(planned: list, model_id: str) -> list:
     for (experiment, task, head), jobs in groups.items():
         kind = jobs[0].kind
         _, higher, _ = SELECTABLE[kind]
-        rows, incomplete = [], []
+        rows, incomplete, stale, legacy = [], [], [], []
         for job in jobs:
+            stale += [f"{job.setting.id} seed {seed}: {detail}" for seed, detail in job.stale_seeds(model_id).items()]
             if job.missing_seeds(model_id):
                 incomplete.append(job.setting.id)
                 continue
+            legacy += [f"{job.setting.id} seed {seed}: {detail}" for seed, detail in job.legacy_seeds(model_id).items()]
             seeds = [read_seed(job, model_id, seed) for seed in job.seeds]
             values = [validation_value(kind, m) for m in seeds]
             rows.append({"setting": job.setting.id, "val_mean": float(np.mean(values)), "val_std": float(np.std(values)),
@@ -313,7 +450,7 @@ def selection(planned: list, model_id: str) -> list:
         if rows and not incomplete:
             chosen = (max if higher else min)(rows, key=lambda row: row["val_mean"])  # first of equal values
         entries.append({"experiment": experiment, "task": task, "head": head, "kind": kind, "higher_is_better": higher,
-                        "rows": rows, "incomplete": incomplete, "selected": chosen["setting"] if chosen else None,
+                        "rows": rows, "incomplete": incomplete, "stale": stale, "legacy": legacy, "selected": chosen["setting"] if chosen else None,
                         "test": test_values(kind, chosen["metrics"]) if chosen else None,
                         "val_metric": SELECTABLE[kind][0] or "primary_metric of the task"})
     return entries
@@ -332,6 +469,13 @@ def selection_markdown(entries: list, args) -> str:
                   "|---|---|---|---|"]
         lines += [f"| {row['setting']}{' (selected)' if row['setting'] == entry['selected'] else ''} | "
                   f"{row['val_mean']:.4f} | {row['val_std']:.4f} | {row['best_epochs']} |" for row in entry["rows"]]
+        if entry["stale"]:
+            lines += ["", "INPUTS DIFFER, these results were produced with other probe settings or embeddings than the "
+                      "current plan and are NOT used (rerun them; the old seed directories are kept as .stale_*):"]
+            lines += [f"- {item}" for item in entry["stale"]]
+        if entry["legacy"]:
+            lines += ["", "UNVERIFIED LEGACY results used (nothing recorded to compare with the current inputs):"]
+            lines += [f"- {item}" for item in entry["legacy"]]
         if entry["incomplete"]:
             lines += ["", f"INCOMPLETE, nothing selected: no result yet for {', '.join(entry['incomplete'])}."]
         elif entry["selected"]:
@@ -357,17 +501,39 @@ def write_report(planned: list, args) -> str:
 # Run
 # ---------------------------------------------------------------------------------------------------------
 
+def record_inputs(job: Planned, model_id: str, seeds: list, before) -> Optional[str]:
+    """Write ``sweep_inputs.json`` next to each metrics.json the probe wrote for ``seeds``. Embeddings that changed while
+    the probe ran make the result unattributable: those seeds are renamed aside (``.stale_``) and a problem is returned."""
+    written = [seed for seed in seeds if job.metrics_path(model_id, seed).is_file()]
+    if not written or before is None:
+        return None
+    after = job.embedding_identity()
+    if after != before:
+        moved = job.retire(model_id, written, _stamp())
+        return f"embedding files changed while the probe ran, results of seeds {written} kept as {[str(m) for m in moved]}"
+    for seed in written:
+        registry.write_text_atomic(job.metrics_path(model_id, seed).with_name(INPUTS_FILE), json.dumps(
+            {"format": 1, "model_id": model_id, "task": job.task, "setting": job.setting.id, "seed": seed,
+             "embeddings": after, "embedding_files": {s: str(p) for s, p in job.embedding_files.items()}}, indent=1))
+    return None
+
+
 def run(planned: list, args) -> int:
     todo = [job for job in planned if job.missing_seeds(args.model_id)]
     run_dir = args.log_root / f"ds_probe_sweep_{args.model_id}_{_stamp()}_{os.getpid()}"
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "plan.txt").write_text(plan_text(planned, args))
     print(f"Run directory: {run_dir.resolve()}", flush=True)
+    for job in todo:  # the probe refuses to overwrite a finished seed: a result of other inputs is moved aside, not deleted
+        for path in job.retire(args.model_id, list(job.stale_seeds(args.model_id)), _stamp()):
+            print(f"STALE result kept as {path}", flush=True)
     jobs = []
     launched = {}  # id(planned job) -> the seeds its probe was started for; the check afterwards asks for the same
+    inputs_before = {}  # id(planned job) -> the embedding contents when its probe was started
 
     def launch_argv(job):
         launched[id(job)] = job.missing_seeds(args.model_id)
+        inputs_before[id(job)] = job.embedding_identity()
         return job.argv_for(launched[id(job)])
 
     def check(job):
@@ -384,6 +550,10 @@ def run(planned: list, args) -> int:
     for index, (ok, reason, _) in runner.run(jobs, [f"cpu{i}" for i in range(args.jobs)]).items():
         if not ok:
             failures.append(f"{jobs[index].label} {todo[index].setting.id}: {reason}")
+    for job in todo:
+        problem = record_inputs(job, args.model_id, launched.get(id(job), []), inputs_before.get(id(job)))
+        if problem:
+            failures.append(f"probe_{job.setting.experiment}_{job.setting.id}: {problem}")
     text = write_report(planned, args)
     print("\n" + text + f"\n(report: {args.outputs_root.resolve() / 'SELECTION.md'})", flush=True)
     if failures:

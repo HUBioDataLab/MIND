@@ -10,25 +10,93 @@ import json
 import pytest
 
 from core import scaling
-from core.pretraining_config import canonical_config_for_hash, load_config_yaml, semantic_config_hash
+from core.pretraining_config import (HASH_DEFAULT_KEYS, PretrainingConfig, canonical_config_for_hash,
+                                     load_config_yaml, semantic_config_hash)
 from core.scaling import sha256_json
+from scale_30m_resolved_config_before_lr_stop_keys import RESOLVED_CONFIG
 
 OLD_STYLE_30M = "core/pretraining_config_scale_30m.yaml"
+FIXTURE_DATA_ROOT = "/fixture_data_root"
+# sha256_json of that fixture: the identity a scaling run recorded with the config of that time carries (the fixture
+# is the resolved ``core/pretraining_config_scale_30m.yaml`` of the code before the open-ended LR schedule, the stop
+# rule, the mask-ratio range, the COCONUT hiding and the corpus exclusion keys existed, resolved with
+# MIND_DATA_ROOT=/fixture_data_root).
+RECORDED_HASH = "05155586c1fc8c4fe2d81835449707675693dee47303530bee523401e0bc1f9a"
+
+# The keys that existed neither in the fixture nor in the code of that time, each with a value that is not the default.
+NON_DEFAULT_TOP_LEVEL = {
+    "lr_schedule_mode": "constant",
+    "lr_warmup_steps": 100,
+    "lr_stable_fraction": 0.8,
+    "lr_decay_epochs": 2,
+    "lr_decay_floor_fraction": 0.2,
+    "lr_switch_from_cosine": True,
+    "lr_switch_ramp_steps": 50,
+    "convergence_stopping": {"metrics": [{"name": "val_total_loss", "mode": "min", "min_delta": 0.01}],
+                             "window_epochs": 2},
+    "protein_block_mlm_ratio_range": [0.15, 0.5],
+}
 
 
 def _old_style(values: dict) -> dict:
-    """The config as it was written before the three default-off keys existed."""
+    """The config as the code recorded in the fixture wrote it: none of the keys added since."""
     old = copy.deepcopy(values)
-    old.pop("protein_block_mlm_ratio_range", None)
-    old.pop("coconut_masked_geometry_hiding", None)
+    for key in (*HASH_DEFAULT_KEYS, "coconut_masked_geometry_hiding"):
+        old.pop(key, None)
     old["multi_domain"].pop("corpus_exclusions", None)
     return old
 
 
 @pytest.fixture
 def values(monkeypatch, tmp_path):
-    monkeypatch.setenv("MIND_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("MIND_DATA_ROOT", FIXTURE_DATA_ROOT)
     return load_config_yaml(scaling.REPO_ROOT / OLD_STYLE_30M)
+
+
+@pytest.fixture
+def recorded_values():
+    return copy.deepcopy(RESOLVED_CONFIG)
+
+
+def test_the_fixture_is_the_config_the_recorded_hash_was_made_from(recorded_values):
+    assert sha256_json(recorded_values) == RECORDED_HASH
+    for key in (*HASH_DEFAULT_KEYS, "coconut_masked_geometry_hiding"):
+        assert key not in recorded_values
+    assert "corpus_exclusions" not in recorded_values["multi_domain"]
+
+
+def test_the_current_config_of_a_size_keeps_the_identity_of_the_recorded_run(values, recorded_values):
+    """The resolved YAML now spells every added key out; it must still hash like the run recorded without them."""
+    assert set(values) - set(recorded_values) >= set(HASH_DEFAULT_KEYS)
+    assert semantic_config_hash(values) == RECORDED_HASH
+    assert semantic_config_hash(recorded_values) == RECORDED_HASH
+
+
+def test_every_added_key_spelled_as_its_default_keeps_the_identity(recorded_values):
+    spelled = copy.deepcopy(recorded_values)
+    spelled.update(HASH_DEFAULT_KEYS)
+    spelled["coconut_masked_geometry_hiding"] = {"enabled": False, "bond_drop_max": 0.0}
+    spelled["multi_domain"]["corpus_exclusions"] = None
+    assert semantic_config_hash(spelled) == RECORDED_HASH
+
+
+def test_the_default_table_matches_the_dataclass_defaults():
+    defaults = PretrainingConfig.__dataclass_fields__
+    assert {key: defaults[key].default for key in HASH_DEFAULT_KEYS} == HASH_DEFAULT_KEYS
+
+
+@pytest.mark.parametrize("key", sorted(NON_DEFAULT_TOP_LEVEL))
+def test_each_added_key_at_a_non_default_value_changes_the_identity(recorded_values, key):
+    changed = copy.deepcopy(recorded_values)
+    changed[key] = NON_DEFAULT_TOP_LEVEL[key]
+    assert semantic_config_hash(changed) != RECORDED_HASH
+
+
+def test_a_key_changed_to_a_value_of_another_kind_than_its_default_changes_the_identity(recorded_values):
+    for key, value in (("lr_switch_from_cosine", 0), ("lr_switch_ramp_steps", False), ("lr_stable_fraction", "1.0")):
+        changed = copy.deepcopy(recorded_values)
+        changed[key] = value
+        assert semantic_config_hash(changed) != RECORDED_HASH, key
 
 
 def test_the_default_off_keys_do_not_change_the_hash(values):
@@ -79,15 +147,15 @@ def test_the_canonical_form_leaves_its_input_untouched(values):
     assert json.dumps(values, sort_keys=True, default=str) == before
 
 
-def test_inspect_config_hashes_like_the_config_without_the_new_keys(values, monkeypatch):
+def test_inspect_config_hashes_like_the_recorded_config(values, monkeypatch):
     info = scaling.inspect_config("30m")
-    assert info.resolved_sha256 == sha256_json(_old_style(values))
+    assert info.resolved_sha256 == RECORDED_HASH
 
 
-def test_a_run_recorded_with_the_old_hash_resumes_from_the_current_config(tmp_path, monkeypatch, values):
+def test_a_run_recorded_with_the_fixture_hash_resumes_from_the_current_config(tmp_path, monkeypatch, values):
     monkeypatch.setenv("MIND_RESULTS_ROOT", str(tmp_path / "results"))
     current = scaling.inspect_config("30m")
-    old_hash = sha256_json(_old_style(values))
+    old_hash = RECORDED_HASH
     params = scaling.make_params(size="30m", seed=42, lr=2.5e-4, epochs=2, eval_tasks="ec", heads="linear,mlp")
     files = scaling.RunFiles(tmp_path / "run")
     files.dir.mkdir()

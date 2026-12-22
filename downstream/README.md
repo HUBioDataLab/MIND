@@ -811,6 +811,12 @@ make ds-probe-sweep MODEL_ID=<snapshot> EMBEDDINGS_ROOT=<...> SWEEP_ROOT=<...> \
   task and head. `SELECTION.md` (and `selection.json`) show the test metrics of the selected setting only; a group with a
   missing setting is reported as incomplete and nothing is selected in it. The `metrics.json` of the other settings still
   hold their test numbers and must not be used to choose. A setting whose `metrics.json` exist for every seed is skipped,
-  so an interrupted sweep resumes.
+  so an interrupted sweep resumes, but only if the result was produced from the current inputs: its `config.json` must
+  record the resolved `probe` settings the setting resolves to now, and the SHA-256 of every embedding file must equal the
+  current file (`sweep_inputs.json` next to `metrics.json`, written by the driver after the probe finished; an older result
+  falls back to the `embedding_sha256` of the sidecars copied into `config.json`). A result of other inputs is stale: it
+  counts as missing, the group is incomplete and nothing is selected, `SELECTION.md` lists it under "INPUTS DIFFER", and the
+  next run renames its seed directory to `seed<k>.stale_<time>` before the probe runs again (nothing is deleted). A legacy
+  result that records nothing to compare is accepted with a WARNING and listed as unverified in the report.
 * Detached like `ds-run` (log `logs/<MonthYear>/ds_probe_sweep_*.log` ends with `EXIT_CODE=<n>`; `FOREGROUND=1` runs in
   the terminal). Random-init controls and the per-residue, ranking, pair and per-seed-split tasks are not supported.

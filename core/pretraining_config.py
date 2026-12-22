@@ -231,18 +231,43 @@ def normalize_coconut_masked_geometry_hiding_config(
     return normalized
 
 
-def canonical_config_for_hash(values: dict) -> dict:
-    """A copy of the resolved config dict with every key that only holds its default-off value removed.
+# Top-level keys that older recorded configs lack, each with its dataclass default. Written out at the default or
+# left out, such a key describes the same run, so it does not enter the hash.
+HASH_DEFAULT_KEYS = {
+    "lr_schedule_mode": "cosine",
+    "lr_warmup_steps": None,
+    "lr_stable_fraction": 1.0,
+    "lr_decay_epochs": None,
+    "lr_decay_floor_fraction": 0.1,
+    "lr_switch_from_cosine": False,
+    "lr_switch_ramp_steps": 0,
+    "convergence_stopping": None,
+    "protein_block_mlm_ratio_range": None,
+}
 
-    These keys were added after earlier runs were recorded: ``protein_block_mlm_ratio_range`` (null),
-    ``coconut_masked_geometry_hiding`` (disabled, no bond drop) and ``multi_domain.corpus_exclusions`` (null). A
-    config that spells the default out and one that leaves the key out describe the same run, so they must hash
-    alike; an enabled or non-null value stays in the dict. A malformed hiding mapping is kept as written (the
-    config validation rejects it).
+
+def _is_hash_default(value, default) -> bool:
+    """Equal to ``default`` and of the same kind (``0``/``False`` and ``1``/``1.0`` are not interchangeable)."""
+    if isinstance(default, bool) or isinstance(value, bool):
+        return type(value) is type(default) and value == default
+    if default is None:
+        return value is None
+    return type(value) in (type(default), int, float) and value == default
+
+
+def canonical_config_for_hash(values: dict) -> dict:
+    """A copy of the resolved config dict with every key that only holds its default value removed.
+
+    These keys were added after earlier runs were recorded: the nine in ``HASH_DEFAULT_KEYS`` (the open-ended LR
+    schedule fields, ``convergence_stopping``, ``protein_block_mlm_ratio_range``), ``coconut_masked_geometry_hiding``
+    (disabled, no bond drop) and ``multi_domain.corpus_exclusions`` (null). A config that spells the default out
+    and one that leaves the key out describe the same run, so they must hash alike; any other value stays in the
+    dict. A malformed hiding mapping is kept as written (the config validation rejects it).
     """
     canonical = dict(values)
-    if canonical.get("protein_block_mlm_ratio_range", ...) is None:
-        del canonical["protein_block_mlm_ratio_range"]
+    for key, default in HASH_DEFAULT_KEYS.items():
+        if key in canonical and _is_hash_default(canonical[key], default):
+            del canonical[key]
     if "coconut_masked_geometry_hiding" in canonical:
         hiding = canonical["coconut_masked_geometry_hiding"]
         try:

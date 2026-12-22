@@ -185,11 +185,55 @@ class ConvergenceStopping(Callback):
         if self._factor is not None and (self._factor.decay_start_step is not None) != (self.phase == "decaying"):
             raise RuntimeError(f"the scheduler's decay state (start {self._factor.decay_start_step}) and the stop-rule "
                                f"phase ({self.phase}) in the checkpoint disagree")
+        self._check_warmup_ends_before_decay(trainer)
+        self._check_switch_ramp_ends_with_decay(trainer)
         if line:
             print(line)
         if trainer.is_global_zero:
             (self.output_dir / STOP_RECORD_NAME).unlink(missing_ok=True)
         print(f"Convergence stopping: {self.describe()}")
+
+    def _earliest_decay_start(self, trainer) -> tuple:
+        """(epoch, step) at which the decay can begin first: the epoch ceiling or the earliest possible convergence."""
+        completed = int(trainer.current_epoch)
+        earliest = max(completed + 1, int(trainer.max_epochs) - self.config.lr_decay_epochs)      # the epoch ceiling
+        if self.metrics:
+            missing = max(0, self.settings["patience_windows"] - self.stale_windows - 1)
+            earliest = min(earliest, self._next_evaluation(completed) + missing * self.settings["window_epochs"])
+        return earliest, int(trainer.global_step) + (earliest - completed) * trainer.num_training_batches
+
+    def _check_warmup_ends_before_decay(self, trainer) -> None:
+        """Refuse a fit whose decay could begin inside the warmup: the warmup factor wins there, so the decay would end
+        (and stop the run) without annealing the LR."""
+        if self.mode != "stable_decay" or self.phase != "watching":
+            return
+        earliest, step = self._earliest_decay_start(trainer)
+        batches = trainer.num_training_batches
+        if step < self._factor.warmup_steps:
+            raise RuntimeError(
+                f"the LR decay can begin at step {step} (end of epoch {earliest}, {batches} batches per epoch), before "
+                f"the warmup of lr_warmup_steps={self._factor.warmup_steps} ends; the decay would end without reaching its "
+                "floor. Shorten lr_warmup_steps, or let the decay begin later (a higher epoch ceiling, fewer "
+                "lr_decay_epochs, a higher convergence_stopping.min_epochs)")
+
+    def _check_switch_ramp_ends_with_decay(self, trainer) -> None:
+        """Refuse a fit whose switch ramp could still be running when the decay ends: the ramp blends the LR towards
+        the schedule's target, so a stop at the end of a shorter decay would find the LR above its floor."""
+        factor = self._factor
+        if self.mode != "stable_decay" or self.phase != "watching" or factor.switch_step is None:
+            return
+        ramp_end = factor.switch_step + factor.switch_ramp_steps
+        earliest, start = self._earliest_decay_start(trainer)
+        batches = trainer.num_training_batches
+        decay_end = start + self.config.lr_decay_epochs * batches
+        if factor.switch_ramp_steps > 0 and ramp_end > decay_end:
+            raise RuntimeError(
+                f"the switch ramp (lr_switch_ramp_steps={factor.switch_ramp_steps}, from step {factor.switch_step} to "
+                f"step {ramp_end}) would still be running when the earliest possible decay ends at step {decay_end} "
+                f"(decay from the end of epoch {earliest}, lr_decay_epochs={self.config.lr_decay_epochs}, {batches} "
+                "batches per epoch); the run would stop with the LR above its floor. Shorten lr_switch_ramp_steps, or "
+                "let the decay begin later or run longer (a higher epoch ceiling, more lr_decay_epochs, a higher "
+                "convergence_stopping.min_epochs)")
 
     def describe(self) -> str:
         if self.settings is None:
@@ -259,7 +303,8 @@ class ConvergenceStopping(Callback):
     def _next_evaluation(self, completed: int) -> int:
         window, first = self.settings["window_epochs"], self.settings["min_epochs"]
         epoch = completed + 1
-        while epoch % window or epoch < first or epoch - self.epochs[0] + 1 < 2 * window:
+        start = self.epochs[0] if self.epochs else epoch
+        while epoch % window or epoch < first or epoch - start + 1 < 2 * window:
             epoch += 1
         return epoch
 

@@ -456,3 +456,174 @@ def test_the_report_command_writes_no_table_when_a_result_has_probe_overrides(tm
         report.main(["--task", "ec", "--outputs-root", str(root)])
     assert not (root / "downstream" / "ec" / "results.md").exists()
     assert not (root / "downstream" / "ec" / "results.json").exists()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Result reuse is tied to the probe settings and the embedding contents
+# ---------------------------------------------------------------------------------------------------------
+
+def _sweep_args(embeddings, outputs, *, seeds=(0,)):
+    return probe_sweep.argparse.Namespace(
+        model_id=MODEL, embeddings_root=embeddings, outputs_root=outputs, experiment="sweep", tasks="lba",
+        pooling_heads=["linear", "mlp"], sweep_heads=["mlp"], seeds=list(seeds), jobs=1, threads=1, verbose=False,
+        log_root=outputs.parent / "logs", status_every=1)
+
+
+def _base_job(roots, **kw):
+    embeddings, outputs = roots
+    args = _sweep_args(embeddings, outputs, **kw)
+    planned = probe_sweep.build_plan(args)
+    return next(j for j in planned if j.setting.id == "mlp.base"), planned, args
+
+
+def _write_result(job, seed=0, *, probe_block=None, sidecar_sha=None, inputs=None, config_extra=None):
+    """A finished seed as the probe writes it (config.json with the resolved ``probe`` block and the sidecar records)."""
+    out = job.metrics_path(MODEL, seed).parent
+    out.mkdir(parents=True)
+    block = {"rmse": 1.0, "pearson_r": 0.5, "spearman_rho": 0.4, "mae": 1.0}
+    (out / "metrics.json").write_text(json.dumps({
+        "task": job.task, "kind": job.kind, "model_id": MODEL, "protocol": job.protocol, "pooling": job.pooling,
+        "seed": seed, "best_epoch": 3, "val": block, "test": {"all": block}}))
+    config = {"probe": dict(job.expected_probe if probe_block is None else probe_block)}
+    if sidecar_sha is not None:
+        config["embeddings"] = {split: {"split": split, "embedding_sha256": sidecar_sha[split]} for split in sidecar_sha}
+    config.update(config_extra or {})
+    (out / "config.json").write_text(json.dumps(config))
+    if inputs is not None:
+        (out / probe_sweep.INPUTS_FILE).write_text(json.dumps({"embeddings": inputs}))
+    return out
+
+
+def _rewrite_embedding(job, split="train"):
+    path = job.embedding_files[split]
+    with np.load(path) as saved:
+        arrays = {key: saved[key].copy() for key in saved.files}
+    arrays["emb_concat_pocket_ligand"] += 100.0
+    np.savez(path, **arrays)
+    os.utime(path, ns=(1, 2_000_000_000 + path.stat().st_mtime_ns))      # distinct mtime: the hash cache is keyed on it
+
+
+def test_a_result_with_other_probe_settings_is_not_reused(roots):
+    job, planned, args = _base_job(roots)
+    assert job.expected_probe["lr"] == 0.001
+    _write_result(job, probe_block={**job.expected_probe, "lr": 0.0001}, inputs=job.embedding_identity())
+    assert job.missing_seeds(MODEL) == [0]
+    assert "lr: recorded 0.0001, now 0.001" in job.stale_seeds(MODEL)[0]
+    with pytest.raises(probe_sweep.SweepError, match="other inputs than the current plan .*probe lr"):
+        probe_sweep.read_seed(job, MODEL, 0)
+    assert "STALE" in probe_sweep.plan_text(planned, args) and "WILL RUN" in probe_sweep.plan_text(planned, args)
+    entry = next(e for e in probe_sweep.selection(planned, MODEL) if e["head"] == "mlp")
+    assert entry["selected"] is None and "mlp.base" in entry["incomplete"] and entry["stale"]
+
+
+def test_a_result_with_changed_embedding_content_is_not_reused_and_the_report_says_so(roots):
+    job, planned, args = _base_job(roots)
+    _write_result(job, inputs=job.embedding_identity())
+    assert job.missing_seeds(MODEL) == [] and probe_sweep.read_seed(job, MODEL, 0)["seed"] == 0
+    before = job.embedding_identity()
+    _rewrite_embedding(job)
+    assert job.embedding_identity()["train"] != before["train"]
+    assert job.missing_seeds(MODEL) == [0]                   # a result of other contents is not complete for this plan
+    assert "embedding train: content changed" in job.stale_seeds(MODEL)[0]
+    with pytest.raises(probe_sweep.SweepError, match="other inputs"):
+        probe_sweep.read_seed(job, MODEL, 0)
+    text = probe_sweep.write_report(planned, args)
+    assert "INPUTS DIFFER" in text and "mlp.base seed 0: embedding train: content changed" in text
+    assert "Selected: **mlp.base**" not in text
+    assert json.loads((args.outputs_root / "selection.json").read_text())[0]["selected"] is None
+
+
+def test_unchanged_inputs_are_reused_by_both_record_kinds(roots):
+    job, planned, args = _base_job(roots)
+    identity = job.embedding_identity()
+    _write_result(job, inputs=identity)                      # the driver's record
+    assert job.seed_state(MODEL, 0) == ("ok", "") and job.missing_seeds(MODEL) == []
+    out = job.metrics_path(MODEL, 0).parent
+    (out / probe_sweep.INPUTS_FILE).unlink()
+    config = json.loads((out / "config.json").read_text())
+    config["embeddings"] = {split: {"embedding_sha256": sha} for split, sha in identity.items()}  # the probe's sidecar copy
+    (out / "config.json").write_text(json.dumps(config))
+    assert job.seed_state(MODEL, 0) == ("ok", "") and "INPUTS DIFFER" not in probe_sweep.selection_markdown(
+        probe_sweep.selection(planned, MODEL), args)
+    _rewrite_embedding(job, "val")                           # the sidecar record is compared against the real bytes too
+    assert job.seed_state(MODEL, 0)[0] == "stale"
+
+
+def test_a_legacy_result_without_an_identity_is_accepted_with_a_warning_and_listed(roots):
+    job, planned, args = _base_job(roots)
+    out = _write_result(job)
+    config = json.loads((out / "config.json").read_text())
+    config.pop("probe")
+    (out / "config.json").write_text(json.dumps(config))     # nothing recorded to compare
+    state, detail = job.seed_state(MODEL, 0)
+    assert state == "legacy" and "no probe settings" in detail and "no embedding content identity" in detail
+    assert job.missing_seeds(MODEL) == [] and probe_sweep.read_seed(job, MODEL, 0)["seed"] == 0
+    assert "WARNING unverified legacy result accepted: sweep lba mlp.base seed 0" in probe_sweep.plan_text(planned, args)
+    entry = next(e for e in probe_sweep.selection(planned, MODEL) if e["head"] == "mlp")
+    assert entry["legacy"] and "UNVERIFIED LEGACY" in probe_sweep.selection_markdown([entry], args)
+    # a legacy result with a probe block is still checked on it
+    (out / "config.json").write_text(json.dumps({"probe": {**job.expected_probe, "epochs": 1}}))
+    assert job.seed_state(MODEL, 0)[0] == "stale"
+
+
+def test_the_run_moves_a_stale_seed_aside_records_the_inputs_of_new_results_and_keeps_old_files(roots, monkeypatch, capsys):
+    job, planned, args = _base_job(roots, seeds=(0, 1))
+    old = _write_result(job, 0, probe_block={**job.expected_probe, "lr": 0.0001}, inputs=job.embedding_identity())
+    kept = _write_result(job, 1, inputs=job.embedding_identity())
+    (old / "marker.txt").write_text("old")
+
+    class FakeRunner:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run(self, jobs, slots):
+            for planned_job in jobs:
+                planned_job.argv("cpu0")
+            assert not (old / "metrics.json").exists()       # moved aside before the probe starts
+            _write_result(job, 0)                            # the probe writes the seed again
+            return {i: (True, None, None) for i in range(len(jobs))}
+
+    monkeypatch.setattr(probe_sweep, "Runner", FakeRunner)
+    monkeypatch.setattr(probe_sweep, "write_report", lambda planned, args: "report")
+    todo_only_base = [j for j in planned if j is job]
+    assert probe_sweep.run(todo_only_base, args) == 0
+    stale = [p for p in old.parent.iterdir() if ".stale_" in p.name]
+    assert len(stale) == 1 and stale[0].name.startswith("seed0.stale_") and (stale[0] / "marker.txt").read_text() == "old"
+    assert (stale[0] / "metrics.json").is_file() and "STALE result kept as" in capsys.readouterr().out
+    assert json.loads((old / probe_sweep.INPUTS_FILE).read_text())["embeddings"] == job.embedding_identity()
+    assert kept.is_dir() and job.seed_state(MODEL, 0)[0] == "ok" and job.missing_seeds(MODEL) == []
+
+
+def test_embeddings_that_change_while_the_probe_runs_leave_no_attributable_result(roots, monkeypatch):
+    job, planned, args = _base_job(roots)
+
+    class FakeRunner:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run(self, jobs, slots):
+            jobs[0].argv("cpu0")
+            _write_result(job, 0)
+            _rewrite_embedding(job)
+            return {0: (True, None, None)}
+
+    monkeypatch.setattr(probe_sweep, "Runner", FakeRunner)
+    monkeypatch.setattr(probe_sweep, "write_report", lambda planned, args: "report")
+    assert probe_sweep.run([job], args) == 1
+    assert job.metrics_path(MODEL, 0).exists() is False
+    assert [p.name for p in job.metrics_path(MODEL, 0).parent.parent.iterdir() if ".stale_" in p.name]
+
+
+def test_a_real_probe_result_is_legacy_until_the_driver_records_the_inputs_and_then_follows_the_embeddings(roots):
+    embeddings, outputs = roots
+    args = _sweep_args(embeddings, outputs)
+    planned = probe_sweep.build_plan(args)
+    job = next(j for j in planned if j.setting.id == "mlp.peer")           # mlp_hidden in_dim is recorded as the width
+    assert probe.main(job.argv[4:]) == 0
+    assert job.seed_state(MODEL, 0)[0] == "legacy"                         # toy sidecars carry no embedding_sha256
+    assert probe_sweep.record_inputs(job, MODEL, [0], job.embedding_identity()) is None
+    assert job.seed_state(MODEL, 0) == ("ok", "") and probe_sweep.read_seed(job, MODEL, 0)["seed"] == 0
+    other = next(j for j in planned if j.setting.id == "mlp.lr0.003")
+    assert other.seed_state(MODEL, 0)[0] == "missing"
+    _rewrite_embedding(job, "test")
+    assert job.seed_state(MODEL, 0)[0] == "stale"

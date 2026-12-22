@@ -208,13 +208,19 @@ def _inventory_chunk_files(chunk_dir: str) -> list:
     return found
 
 
-def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_files: list):
+def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_files: list,
+                                    selected_dataset_keys=None):
     """Return ``(manifest, LazyUniversalDataset kwargs)`` for ``multi_domain.corpus_exclusions``.
 
     The default (key absent or null) returns ``(None, {})``: no keyword reaches the dataset and
     nothing changes. Otherwise the manifest is read and validated, and the inventory of chunks that
     exist for each manifest domain but are not loaded (other splits, chunks outside ``chunk_range``)
     is listed so the dataset can tell ids in unloaded chunks from ids that exist nowhere.
+
+    ``selected_dataset_keys`` (default None = every enabled dataset, as in training) limits the build-identity
+    check and the inventory to the ``multi_domain.datasets`` keys that are actually opened (offline evaluation of
+    some domains). Every selected domain keeps the full check; an unselected domain is not touched on disk and the
+    dataset reports it as ``domain_loaded: false``.
     """
     manifest = corpus_exclusions_from_config_value(multi_domain_config.get('corpus_exclusions'))
     if manifest is None:
@@ -226,6 +232,8 @@ def corpus_exclusion_dataset_kwargs(multi_domain_config: dict, loaded_chunk_file
     for dtype, dtype_config in multi_domain_config['datasets'].items():
         domain = METADATA_DOMAIN_NAMES.get(dtype, dtype)
         if not dtype_config.get('enabled', False) or domain not in manifest.mol_ids:
+            continue
+        if selected_dataset_keys is not None and dtype not in selected_dataset_keys:
             continue
         splits_config = dtype_config.get('splits')
         split_dirs = ({name: (splits_config.get(name) or {}).get('chunk_dir') for name in ('train', 'val', 'test')}

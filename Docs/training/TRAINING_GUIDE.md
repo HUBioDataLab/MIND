@@ -32,7 +32,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `LOG` | log name prefix; the file is `logs/<MonthYear>/<LOG>_<datetime>.log` (fast configs add `fast`) |
 | `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`) |
 | `SEED` | overrides the config seed (`--seed`) |
-| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that does not check the schedule, optimizer or position against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)); it refuses, before any data is opened or any record is written, a checkpoint whose corpus (presence and content digest of the exclusion manifest), `coconut_masked_geometry_hiding` or `protein_block_mlm_ratio_range` differs from the run's, and a checkpoint that names a manifest but recorded no digest |
+| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that does not check the schedule, optimizer or position against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)); it refuses, before any data is opened or any record is written, a checkpoint whose corpus (presence and content digest of the exclusion manifest), `coconut_masked_geometry_hiding` or `protein_block_mlm_ratio_range` differs from the run's, a checkpoint that names a manifest but recorded no digest, and a requested peak LR (`LR`, `--lr`, or the config's `lr`) that differs from the peak LR stored with the checkpoint's scheduler (which would otherwise be silently ignored; the message names both values) |
 | `RESUME` | `1` continues the newest intact epoch-boundary checkpoint of `OUTPUT_DIR` (`--resume-latest`); an error when there is none; not together with `CKPT` |
 | `ALLOW_EXISTING_OUTPUT` | `1` starts from scratch into an `OUTPUT_DIR` that already holds checkpoints; new checkpoints can mix with the old ones |
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
@@ -165,10 +165,10 @@ decision data offline. Setting `convergence_stopping` replaces the loss-only `Ea
 When the rule ends the run it saves `epoch-<N>.ckpt` for the epoch it stopped after (unless that milestone exists) and
 writes `convergence_stop.json` (reason, completed epochs, global step, last decision, decay window) into the output
 directory; a run that reaches `max_epochs` writes the same record with reason `max_epochs`. The rule's state (window
-history, patience counter, phase) is part of every checkpoint. A resume with another rule is refused at the checkpoint
-load, and `make scale-run` refuses it in the resume checks. A checkpoint written after the run stopped cannot be
-continued. The history starts empty when a checkpoint without it (an older run) is continued, so the first evaluation
-needs two new windows.
+history, patience counter, phase) is part of every checkpoint. A resume with another rule, or without the recorded
+rule, is refused before any data is opened, by `make train CKPT=...` and by `make scale-run` alike. A checkpoint
+written after the run stopped cannot be continued. The history starts empty when a checkpoint without it (an older
+run) is continued, so the first evaluation needs two new windows.
 
 **Open-ended LR schedules** (`lr_schedule_mode`, [`core/lr_schedule.py`](../../core/lr_schedule.py)). The default
 `cosine` needs the run length in advance. The other two need none and require `lr_schedule_interval: step`:
@@ -182,7 +182,9 @@ With `stable_decay` and a stop rule, convergence starts the decay, and the decay
 `stable_decay` and no stop rule only the ceiling starts the decay. The LR of the first update after the decay trigger
 was already set; the decay shows from the next update. The decay start is stored with the scheduler state in every
 checkpoint; the settings (`lr_stable_fraction`, `lr_decay_epochs`, ...) are not restored from it, and a resume with other
-settings than the checkpoint's is refused.
+settings than the checkpoint's, or with another `lr_schedule_interval`, is refused before any data is opened. The warmup
+must end before the decay can begin (at the ceiling or at the first possible convergence); otherwise the fit start refuses.
+A switch ramp (below) must also end before the earliest possible end of the decay, otherwise the run could stop with the LR still above its floor; the fit start refuses that too and names `lr_switch_ramp_steps`, `lr_decay_epochs`, the ceiling and `convergence_stopping.min_epochs` as the settings to change.
 
 **Continuing a cosine checkpoint in an open-ended mode.** A cosine run ends near 0.1x of the peak LR, so another mode
 changes the LR at the resume step (the first update after a resume still uses the stored LR; the new level applies

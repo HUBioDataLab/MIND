@@ -317,6 +317,171 @@ def test_the_stop_record_round_trip_and_validation(tmp_path):
             read_stop_record(tmp_path)
 
 
+def test_the_callback_refuses_the_state_of_another_rule():
+    state = _callback([LOSS], window_epochs=2).state_dict()
+    _callback([LOSS], window_epochs=2).load_state_dict(copy.deepcopy(state))
+    with pytest.raises(RuntimeError, match="stop-rule settings changed"):
+        _callback([LOSS], window_epochs=3).load_state_dict(state)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Warmup and decay must not overlap
+# ---------------------------------------------------------------------------------------------------------------
+
+def _start_fit(warmup, ceiling, decay_epochs=2, batches=5, completed=0, epochs_seen=(), ramp=0, **rule):
+    """``on_train_start`` of the real callback with a stand-in trainer at an epoch boundary.
+
+    ``ramp > 0`` with ``completed > 0`` is the first fit after a switch from a cosine checkpoint (the ramp starts at
+    the resume step).
+    """
+    switching = ramp > 0 and completed > 0
+    config = create_pretraining_config(
+        max_epochs=ceiling, lr_schedule_mode="stable_decay", lr_schedule_interval="step", lr_warmup_steps=warmup,
+        lr_decay_epochs=decay_epochs, lr_stable_fraction=0.8, lr_decay_floor_fraction=0.1,
+        lr_switch_from_cosine=switching, lr_switch_ramp_steps=ramp,
+        convergence_stopping={"metrics": [LOSS], **rule} if rule else None)
+    callback = cs.ConvergenceStopping(config.convergence_stopping, config, Path("unused"))
+    callback.epochs = list(epochs_seen)
+    factor = lrs.build_open_ended_factor(config)
+    factor.started = completed > 0 and not switching
+    trainer = _trainer_with(factor, completed * batches)
+    trainer.__dict__.update(num_training_batches=batches, current_epoch=completed, max_epochs=ceiling,
+                            is_global_zero=False, should_stop=False)
+    callback.on_train_start(trainer, None)
+    return callback, trainer
+
+
+def test_a_warmup_that_outlasts_the_decay_start_is_refused_at_fit_start():
+    with pytest.raises(RuntimeError, match="decay can begin at step 10 .*lr_warmup_steps=100"):
+        _start_fit(warmup=100, ceiling=4)
+    with pytest.raises(RuntimeError, match="can begin at step 10 "):
+        _start_fit(warmup=11, ceiling=4)
+    callback, trainer = _start_fit(warmup=10, ceiling=4)          # the warmup ends exactly where the decay begins
+    for epoch in range(4):
+        trainer.current_epoch, trainer.global_step = epoch, 5 * (epoch + 1)
+        callback.on_train_epoch_end(trainer, None)
+    assert trainer.should_stop and callback._factor.decay_start_step == 10
+    assert callback._factor(19) == pytest.approx(0.1)              # the run stops at the floor
+
+
+def test_the_first_possible_convergence_counts_as_a_decay_start():
+    rule = {"window_epochs": 2}                                    # first evaluation after epoch 4 = step 20
+    _start_fit(warmup=20, ceiling=1000, **rule)
+    with pytest.raises(RuntimeError, match="can begin at step 20 "):
+        _start_fit(warmup=21, ceiling=1000, **rule)
+    _start_fit(warmup=30, ceiling=1000, patience_windows=2, **rule)       # one more window is needed: epoch 6
+    with pytest.raises(RuntimeError, match="can begin at step 30 "):
+        _start_fit(warmup=31, ceiling=1000, patience_windows=2, **rule)
+    _start_fit(warmup=50, ceiling=1000, min_epochs=10, **rule)
+    with pytest.raises(RuntimeError, match="can begin at step 20 "):      # a resume keeps its recorded history
+        _start_fit(warmup=21, ceiling=1000, completed=3, epochs_seen=(1, 2, 3), **rule)
+
+
+def test_a_continuation_beyond_the_warmup_is_accepted():
+    _start_fit(warmup=100, ceiling=1000, completed=20, window_epochs=2)
+    _start_fit(warmup=100, ceiling=21, completed=20)               # even when the ceiling starts the decay at once
+
+
+def test_a_switch_ramp_longer_than_the_decay_after_it_is_refused_at_fit_start():
+    # resume at step 100 (epoch 20, 5 batches per epoch); the ceiling starts a 2-epoch decay (10 steps) at step 105
+    with pytest.raises(RuntimeError, match=r"lr_switch_ramp_steps=16, .*lr_decay_epochs"):
+        _start_fit(warmup=10, ceiling=21, completed=20, ramp=16)
+    _start_fit(warmup=10, ceiling=21, completed=20, ramp=15)       # the ramp ends exactly where the decay ends
+    _start_fit(warmup=10, ceiling=21, completed=20, ramp=1)
+    _start_fit(warmup=10, ceiling=21, completed=20)                # no ramp, no switch
+    with pytest.raises(RuntimeError, match=r"lr_switch_ramp_steps=40, "):    # the first stop-rule window ends earlier
+        _start_fit(warmup=10, ceiling=1000, completed=20, ramp=40, window_epochs=2, min_epochs=1)
+
+
+def test_the_shipped_open_ended_config_passes_the_ramp_check():
+    values = load_config_yaml(CORE / "pretraining_config_scale_30m_open_ended.yaml")
+    config = create_pretraining_config(**{**values, "max_epochs": 100000, "lr": 0.00025})
+    assert config.lr_switch_ramp_steps == 12800 and config.lr_decay_epochs == 25
+    callback = cs.ConvergenceStopping(config.convergence_stopping, config, Path("unused"))
+    factor = lrs.build_open_ended_factor(config)
+    trainer = _trainer_with(factor, 640000, 2.5e-5, 2.5e-4)
+    trainer.__dict__.update(num_training_batches=6400, current_epoch=100, max_epochs=100000, is_global_zero=False,
+                            should_stop=False)
+    callback.on_train_start(trainer, None)
+    assert factor.switch_step == 640000                           # the switch was taken and the ramp check passed
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The resume gate of the plain trainer entry: schedule and stop rule, without any callback
+# ---------------------------------------------------------------------------------------------------------------
+
+STEP = {"lr_schedule_interval": "step"}
+CONSTANT = {**STEP, "lr_schedule_mode": "constant", "lr_warmup_steps": 3}
+NEW_FIELDS = ("lr_schedule_mode", "lr_warmup_steps", "lr_stable_fraction", "lr_decay_epochs", "lr_decay_floor_fraction",
+              "lr_switch_from_cosine", "lr_switch_ramp_steps", "convergence_stopping")
+
+
+def _plain_gate(tmp_path, saved, requested, drop=(), nested=True):
+    config = {key: value for key, value in vars(create_pretraining_config(**saved)).items() if key not in drop}
+    path = tmp_path / "source.ckpt"
+    torch.save({"hyper_parameters": {"config": config} if nested else config}, path)
+    rc.check_resume_identity(path, create_pretraining_config(**requested))
+
+
+@pytest.mark.parametrize("schedule", [STEP, CONSTANT])
+def test_the_plain_gate_refuses_a_removed_or_changed_stop_rule(tmp_path, schedule):
+    rule = {"metrics": [LOSS], "window_epochs": 2}
+    saved = {**schedule, "convergence_stopping": rule}
+    _plain_gate(tmp_path, saved, saved)
+    _plain_gate(tmp_path, schedule, saved)                         # adding a rule starts an empty history
+    for other in (None, {**rule, "window_epochs": 3}):
+        with pytest.raises(rc.ResumeIdentityError, match="convergence_stopping .* was recorded in the checkpoint"):
+            _plain_gate(tmp_path, saved, {**schedule, "convergence_stopping": other})
+
+
+def _peak_gate(tmp_path, saved_peak, requested_peak, scheduler=True):
+    config = vars(create_pretraining_config(lr=saved_peak))
+    checkpoint = {"hyper_parameters": {"config": config}}
+    if scheduler:
+        checkpoint["lr_schedulers"] = [{"base_lrs": [saved_peak]}]
+    path = tmp_path / "peak.ckpt"
+    torch.save(checkpoint, path)
+    rc.check_resume_identity(path, create_pretraining_config(lr=requested_peak))
+
+
+def test_the_plain_gate_refuses_a_peak_lr_other_than_the_checkpoints(tmp_path):
+    _peak_gate(tmp_path, 0.00025, 0.00025)
+    _peak_gate(tmp_path, 0.00025, 0.00025 * (1 + 1e-12))           # float noise is not a change
+    _peak_gate(tmp_path, 0.00025, 0.0005, scheduler=False)         # no recorded peak: nothing to compare
+    with pytest.raises(rc.ResumeIdentityError, match=r"peak LR is 0.00025 .*requested peak LR is 0.0005"):
+        _peak_gate(tmp_path, 0.00025, 0.0005)
+    with pytest.raises(rc.ResumeIdentityError, match=r"peak LR is 0.00025 .*requested peak LR is 0.000251"):
+        _peak_gate(tmp_path, 0.00025, 0.000251)
+
+
+def test_the_plain_gate_refuses_a_changed_lr_schedule(tmp_path):
+    _plain_gate(tmp_path, CONSTANT, CONSTANT)
+    with pytest.raises(rc.ResumeIdentityError, match="'constant'; it cannot return to the cosine schedule"):
+        _plain_gate(tmp_path, CONSTANT, STEP)
+    with pytest.raises(rc.ResumeIdentityError, match="schedule settings changed .*lr_stable_fraction 1.0 -> 0.5"):
+        _plain_gate(tmp_path, CONSTANT, {**CONSTANT, "lr_stable_fraction": 0.5})
+    # the scheduler position of a per-epoch schedule counts epochs, also when the switch from cosine is accepted
+    for requested in (STEP, {**CONSTANT, "lr_switch_from_cosine": True}):
+        with pytest.raises(rc.ResumeIdentityError, match="lr_schedule_interval 'epoch'"):
+            _plain_gate(tmp_path, {}, requested)
+
+
+def test_the_plain_gate_accepts_only_an_explicit_switch_from_cosine(tmp_path):
+    with pytest.raises(rc.ResumeIdentityError, match="lr_switch_from_cosine: true"):
+        _plain_gate(tmp_path, STEP, CONSTANT)
+    switched = {**CONSTANT, "lr_switch_from_cosine": True, "lr_switch_ramp_steps": 6}
+    _plain_gate(tmp_path, STEP, switched)
+    _plain_gate(tmp_path, switched, switched)                      # and the switched run resumes itself
+
+
+def test_checkpoints_older_than_the_schedule_fields_resume_as_before(tmp_path):
+    for schedule in ({}, STEP):
+        _plain_gate(tmp_path, schedule, schedule, drop=NEW_FIELDS)
+    _plain_gate(tmp_path, {}, {}, drop=(*NEW_FIELDS, "lr_schedule_interval"))
+    _plain_gate(tmp_path, {}, {}, nested=False)                    # legacy layout without a nested config
+    _plain_gate(tmp_path, STEP, {**CONSTANT, "lr_switch_from_cosine": True}, drop=NEW_FIELDS)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Tiny real runs
 # ---------------------------------------------------------------------------------------------------------------
@@ -478,14 +643,19 @@ def test_resume_with_other_stop_rule_or_schedule_settings_is_refused(env):
     base = {"lr_schedule_interval": "step", "lr_schedule_mode": "constant", "lr_warmup_steps": 3}
     source = env.runs["rt_full"].out / "epoch-002.ckpt"
     other_rule = {**PLATEAU, "min_epochs": 100, "window_epochs": 3}
-    with pytest.raises(RuntimeError, match="stop-rule settings changed"):
+    with pytest.raises(rc.ResumeIdentityError, match="convergence_stopping .* was recorded"):
         env.fit("rf_rule", 4, ckpt=str(source), convergence_stopping=other_rule, **base)
-    with pytest.raises(RuntimeError, match="schedule settings changed"):
+    with pytest.raises(rc.ResumeIdentityError, match="schedule settings changed"):
         env.fit("rf_schedule", 4, ckpt=str(source), convergence_stopping={**PLATEAU, "min_epochs": 100},
                 **{**base, "lr_stable_fraction": 0.5})
     with pytest.raises(RuntimeError, match="stopped run is final"):
         env.fit("rf_stopped", 12, ckpt=str(env.runs["decay_stop"].out / "epoch-006.ckpt"),
                 convergence_stopping=PLATEAU, **STABLE)
+
+    with pytest.raises(rc.ResumeIdentityError, match="convergence_stopping .* null"):    # no callback in the request
+        env.fit("rf_no_rule", 4, ckpt=str(source), **base)
+    with pytest.raises(rc.ResumeIdentityError, match="cannot return to the cosine"):
+        env.fit("rf_cosine", 4, ckpt=str(source), lr_schedule_interval="step")
 
     def inspect(path, **values):
         run = env.runs["rt_full"]
@@ -499,6 +669,7 @@ def test_resume_with_other_stop_rule_or_schedule_settings_is_refused(env):
     same = {"convergence_stopping": {**PLATEAU, "min_epochs": 100}, **base}
     assert inspect(source, **same).hard == []
     assert any("convergence_stopping" in p for p in inspect(source, **{**same, "convergence_stopping": other_rule}).hard)
+    assert len(inspect(source, **{**same, "convergence_stopping": None}).hard) == 1      # one message, not two
     assert any("convergence_stopping" in p for p in inspect(source, **{**same, "convergence_stopping": None}).hard)
     assert any("schedule settings changed" in p for p in inspect(source, **{**same, "lr_warmup_steps": 9}).hard)
     assert any("cannot return to the cosine" in p for p in inspect(source, lr_schedule_mode="cosine",
@@ -523,7 +694,7 @@ def test_a_cosine_checkpoint_continues_in_an_open_ended_mode_only_by_explicit_ch
 
     refused = inspect(**constant)
     assert any("lr_switch_from_cosine: true" in p for p in refused.hard)
-    with pytest.raises(RuntimeError, match="lr_switch_from_cosine: true"):             # the low-level path as well
+    with pytest.raises(rc.ResumeIdentityError, match="lr_switch_from_cosine: true"):   # the plain trainer path as well
         env.fit("cos_refused", 4, ckpt=str(source), **constant)
     accepted = inspect(**constant, lr_switch_from_cosine=True)
     assert accepted.hard == [] and any("switches from cosine to constant" in n and "x" in n for n in accepted.notes)
@@ -536,6 +707,16 @@ def test_a_cosine_checkpoint_continues_in_an_open_ended_mode_only_by_explicit_ch
     assert ramp.lr[2 * BATCHES + 3] == pytest.approx(start + (target - start) * 3 / 6)
     assert ramp.lr[2 * BATCHES + 6] == pytest.approx(target) and ramp.lr[3 * BATCHES] == pytest.approx(target)
     assert stored > 0
+
+
+def test_a_real_fit_refuses_a_warmup_that_outlasts_the_decay_start_and_a_resume_beyond_it_is_accepted(env):
+    settings = {**STABLE, "lr_warmup_steps": 2 * BATCHES + 1}
+    with pytest.raises(RuntimeError, match=f"can begin at step {2 * BATCHES} "):
+        env.fit("overlap", 4, **settings)
+    source = env.fit("no_overlap", 5, **settings)                  # ceiling 5: the decay begins after epoch 3
+    resumed = env.fit("beyond_warmup", 5, ckpt=str(source.out / "resume-epoch-004.ckpt"), **settings)
+    assert sorted(resumed.lr) == list(range(4 * BATCHES, 5 * BATCHES))
+    assert all(resumed.lr[s] == source.lr[s] for s in resumed.lr)
 
 
 def test_switch_flag_on_a_fresh_run_is_refused(env):

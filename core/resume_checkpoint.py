@@ -359,16 +359,63 @@ def hard_config_problems(found, expected) -> list:
             if changed else [])
 
 
+def peak_lr_problems(base_lrs, requested_lr) -> list:
+    """Why the requested peak LR cannot continue the checkpoint's (empty: it can, or the checkpoint records none).
+
+    ``base_lrs``: the ``base_lrs`` of the checkpoint's scheduler state (None when absent). The scheduler restores its
+    own peak LR, so a different request would be ignored without a trace; both entries (plain resume and scaling
+    inspection) refuse it.
+    """
+    if not base_lrs:
+        return []
+    recorded = [float(value) for value in base_lrs]
+    if all(math.isclose(value, requested_lr, rel_tol=1e-9) for value in recorded):
+        return []
+    return [f"the checkpoint's peak LR is {recorded[0]:.10g} and is restored with its scheduler, the requested peak LR "
+            f"is {float(requested_lr):.10g}; give LR={recorded[0]:.10g} (--lr {recorded[0]:.10g})"]
+
+
+def schedule_and_stop_rule_problems(found, expected) -> list:
+    """Why the stop rule or the LR schedule of two normalised configs cannot continue each other (empty: they can).
+
+    Compared are configs, not callback state: a request without a stop rule installs no callback, so the callback's own
+    check never runs, and the scheduler state would load into another schedule function without an error. A switch from
+    the cosine schedule to an open-ended one must be explicit.
+    """
+    problems = []
+    if found.lr_schedule_interval != expected.lr_schedule_interval:
+        problems.append(f"lr_schedule_interval {found.lr_schedule_interval!r}, the selected config uses "
+                        f"{expected.lr_schedule_interval!r}: the stored scheduler position counts the recorded unit")
+    if found.convergence_stopping is not None and found.convergence_stopping != expected.convergence_stopping:
+        problems.append(f"convergence_stopping {_short(found.convergence_stopping)} was recorded in the checkpoint, "
+                        f"the selected config has {_short(expected.convergence_stopping)}: the window history "
+                        "stored in the checkpoint belongs to the recorded rule")
+    was, now = found.lr_schedule_mode, expected.lr_schedule_mode
+    if was != "cosine" and now == "cosine":
+        problems.append(f"the checkpoint uses lr_schedule_mode {was!r}; it cannot return to the cosine schedule")
+    elif was != "cosine":
+        changed = [f"{name} {_short(getattr(found, name))} -> {_short(getattr(expected, name))}"
+                   for name in SCHEDULE_SETTING_FIELDS if getattr(found, name) != getattr(expected, name)]
+        if changed:
+            problems.append("the LR schedule settings changed since the checkpoint (its decay/ramp state belongs to "
+                            "the recorded ones): " + "; ".join(changed))
+    elif now != "cosine" and not expected.lr_switch_from_cosine:
+        problems.append(f"the checkpoint was written with the cosine schedule, which ended near its floor; "
+                        f"lr_schedule_mode {now!r} changes the LR at the resume step. Set lr_switch_from_cosine: "
+                        "true (and optionally lr_switch_ramp_steps) to accept that change deliberately")
+    return problems
+
+
 class ResumeIdentityError(ValueError):
-    """The checkpoint of a plain resume belongs to another corpus or another model input or objective."""
+    """The checkpoint of a plain resume belongs to another corpus, model input, objective, LR schedule or stop rule."""
 
 
 def check_resume_identity(path, config) -> None:
-    """Refuse a resume whose corpus, hiding or mask-range setting differs from the checkpoint's (raises).
+    """Refuse a resume whose corpus, hiding, mask range, peak LR, LR schedule or stop rule differs (raises).
 
     This is the gate of the plain trainer resume (``--ckpt-path``), run before any data is opened or written; the
     scaling inspection applies the same checks. A checkpoint without a nested config (legacy layout) holds none of the
-    guarded settings, so its values count as off.
+    guarded settings, so its values count as off (the default schedule, no stop rule).
     """
     from core.pretraining_config import create_pretraining_config
 
@@ -384,8 +431,12 @@ def check_resume_identity(path, config) -> None:
     except Exception as exc:  # noqa: BLE001 - a saved config that no longer builds refuses the resume
         raise ResumeIdentityError(f"the config saved in {path} does not build with this code: "
                                   f"{type(exc).__name__}: {exc}") from exc
-    problems = hard_config_problems(found, config) + corpus_resume_problems(
-        checkpoint, getattr(config, "multi_domain", None))
+    schedulers = checkpoint.get("lr_schedulers")
+    base_lrs = schedulers[0].get("base_lrs") if isinstance(schedulers, list) and len(schedulers) == 1 else None
+    problems = (hard_config_problems(found, config)
+                + corpus_resume_problems(checkpoint, getattr(config, "multi_domain", None))
+                + peak_lr_problems(base_lrs, config.lr)
+                + schedule_and_stop_rule_problems(found, config))
     if problems:
         raise ResumeIdentityError(f"cannot resume from {path}: " + " | ".join(problems))
 
@@ -397,31 +448,13 @@ def _soft_comparable(name, value):
     return value
 
 
-def _check_schedule_and_stop_rule(source: ResumeSource, found, expected, schedulers) -> None:
-    """Refuse a change of the stop rule or of an open-ended LR schedule; a switch from cosine must be explicit."""
-    if found.convergence_stopping is not None and found.convergence_stopping != expected.convergence_stopping:
-        source.hard.append(f"convergence_stopping {_short(found.convergence_stopping)} was recorded in the checkpoint, "
-                           f"the selected config has {_short(expected.convergence_stopping)}: the window history "
-                           "stored in the checkpoint belongs to the recorded rule")
-    elif found.convergence_stopping is None and expected.convergence_stopping is not None:
+def _note_schedule_and_stop_rule_changes(source: ResumeSource, found, expected, schedulers) -> None:
+    """Notes on the accepted changes: a stop rule without history and an explicit switch from the cosine schedule."""
+    if found.convergence_stopping is None and expected.convergence_stopping is not None:
         source.notes.append("convergence_stopping starts without history (the checkpoint holds none): the first "
                             "evaluation needs two full windows of new epochs")
-    was, now = found.lr_schedule_mode, expected.lr_schedule_mode
-    if was == "cosine" and now == "cosine":
-        return
-    if was != "cosine" and now == "cosine":
-        source.hard.append(f"the checkpoint uses lr_schedule_mode {was!r}; it cannot return to the cosine schedule")
-    elif was != "cosine":
-        changed = [f"{name} {_short(getattr(found, name))} -> {_short(getattr(expected, name))}"
-                   for name in SCHEDULE_SETTING_FIELDS if getattr(found, name) != getattr(expected, name)]
-        if changed:
-            source.hard.append("the LR schedule settings changed since the checkpoint (its decay/ramp state belongs to "
-                               "the recorded ones): " + "; ".join(changed))
-    elif not expected.lr_switch_from_cosine:
-        source.hard.append(f"the checkpoint was written with the cosine schedule, which ended near its floor; "
-                           f"lr_schedule_mode {now!r} changes the LR at the resume step. Set lr_switch_from_cosine: "
-                           "true (and optionally lr_switch_ramp_steps) to accept that change deliberately")
-    else:
+    now = expected.lr_schedule_mode
+    if found.lr_schedule_mode == "cosine" and now != "cosine" and expected.lr_switch_from_cosine:
         from core.lr_schedule import build_open_ended_factor
 
         state = schedulers[0] if len(schedulers) == 1 else {}
@@ -508,20 +541,15 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
         if keys != wanted:
             source.hard.append(f"another optimizer wrote this checkpoint (parameter-group fields {sorted(keys)}, "
                                f"the production optimizer has {sorted(wanted)})")
-    if found.lr_schedule_interval != expected.lr_schedule_interval:
-        source.hard.append(f"lr_schedule_interval {found.lr_schedule_interval!r}, the selected config uses "
-                           f"{expected.lr_schedule_interval!r}")
     if len(schedulers) != 1 or "base_lrs" not in schedulers[0]:
         source.hard.append(f"{len(schedulers)} LR scheduler state(s); one LambdaLR state is supported")
     else:
-        base = [float(value) for value in schedulers[0]["base_lrs"]]
-        if any(not math.isclose(value, lr, rel_tol=1e-9) for value in base):
-            source.hard.append(f"the checkpoint's peak LR is {base[0]:.10g} and is restored with its scheduler; "
-                               f"give LR={base[0]:.10g}")
+        source.hard += peak_lr_problems(schedulers[0]["base_lrs"], lr)
         if found.lr_schedule_interval == "step" and schedulers[0].get("last_epoch") != source.global_step:
             source.hard.append(f"scheduler position {schedulers[0].get('last_epoch')} differs from global_step "
                                f"{source.global_step}")
-    _check_schedule_and_stop_rule(source, found, expected, schedulers)
+    source.hard += schedule_and_stop_rule_problems(found, expected)
+    _note_schedule_and_stop_rule_changes(source, found, expected, schedulers)
     sampling = ((found.multi_domain or {}).get("atom_sampling") or {}).get("epoch_num_batches")
     if sampling != batches_per_epoch:
         source.hard.append(f"the checkpoint's run planned {sampling} batches per epoch, the selected config "

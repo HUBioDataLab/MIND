@@ -682,6 +682,28 @@ def test_the_evaluation_loader_verifies_the_identity_too(corpus):
         load_split_dataset(_config(corpus, manifest), "val", ["protein"])
 
 
+def test_the_evaluation_of_one_domain_needs_the_identity_of_that_domain_only(corpus):
+    from core.evaluate_pretrain import load_split_dataset
+
+    manifest = _manifest(corpus, {"protein": {"pval0_1"}, "rna": {"rval0_0"}})
+    assert set(json.loads((corpus / "exclusions.json").read_text())["sources"]["chunk_metadata"]) == {"protein", "rna"}
+    for prefix in ("rtrain", "rval", "rtest"):                                  # the RNA data is not reachable here
+        (corpus / f"{prefix}_chunk_000").rename(corpus / f"away_{prefix}_chunk_000")
+    config = _config(corpus, manifest)
+    dataset, indices, _ = load_split_dataset(config, "val", ["protein"])
+    assert "pval0_1" not in set(_mol_ids(dataset, indices))
+    report = dataset.corpus_exclusion_provenance["per_domain"]
+    assert report["protein"]["domain_loaded"] is True and report["protein"]["excluded_graphs"] == 1
+    assert report["rna"]["domain_loaded"] is False and report["rna"]["ids_domain_not_loaded"] == 1
+    assert set(dataset.corpus_exclusion_provenance["verified_identity"]) == {"protein"}
+    path = corpus / "ptrain_chunk_000" / "processed" / "ptrain_0_metadata.json"
+    path.write_text(path.read_text() + "\n")                                    # the selected domain keeps its full check
+    with pytest.raises(ValueError, match="different build than the one being opened"):
+        load_split_dataset(config, "val", ["protein"])
+    with pytest.raises((ValueError, FileNotFoundError)):                         # a selected domain must be reachable
+        load_split_dataset(config, "val", ["rna"])
+
+
 def test_unimol_build_and_plan_hashes_must_match_the_opened_build(unimol_corpus):
     manifest = _manifest(unimol_corpus, {"unimol": {"u_train0_3"}})
     config = _unimol_split_config(unimol_corpus, manifest)

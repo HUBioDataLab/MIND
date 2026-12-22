@@ -87,6 +87,40 @@ class TrainResumeCliTest(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
             training.assert_not_called()
 
+    def test_main_rejects_a_peak_lr_other_than_the_checkpoints_before_any_data_is_opened(self):
+        import torch
+
+        from core.pretraining_config import create_pretraining_config, load_config_yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            values = load_config_yaml("core/pretraining_config_fast.yaml")
+            config = create_pretraining_config(**values)
+            checkpoint = root / "epoch.ckpt"
+            torch.save({"hyper_parameters": {"config": vars(config)},
+                        "lr_schedulers": [{"base_lrs": [config.lr]}]}, checkpoint)
+
+            def run(*extra):
+                argv = ["train_pretrain", "--config-yaml-path", "core/pretraining_config_fast.yaml",
+                        "--ckpt-path", str(checkpoint), "--output-dir", str(root / "output"), *extra]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                    train_pretrain, "train_universal_pretraining"
+                ) as training:
+                    training.return_value = (mock.sentinel.model, mock.sentinel.trainer)
+                    try:
+                        train_pretrain.main()
+                    except SystemExit as exit_:
+                        return exit_.code, training
+                    return None, training
+
+            code, training = run("--lr", str(config.lr * 2))
+            self.assertEqual(code, 2)
+            training.assert_not_called()
+            self.assertFalse((root / "output").exists())          # refused before the output directory was made
+            code, training = run("--lr", str(config.lr))           # the stored peak: accepted
+            self.assertIsNone(code)
+            training.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
