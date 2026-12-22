@@ -33,8 +33,14 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`) |
 | `SEED` | overrides the config seed (`--seed`) |
 | `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that does not check the schedule, optimizer or position against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)); it refuses, before any data is opened or any record is written, a checkpoint whose corpus (presence and content digest of the exclusion manifest), `coconut_masked_geometry_hiding` or `protein_block_mlm_ratio_range` differs from the run's, and a checkpoint that names a manifest but recorded no digest |
+| `RESUME` | `1` continues the newest intact epoch-boundary checkpoint of `OUTPUT_DIR` (`--resume-latest`); an error when there is none; not together with `CKPT` |
+| `ALLOW_EXISTING_OUTPUT` | `1` starts from scratch into an `OUTPUT_DIR` that already holds checkpoints; new checkpoints can mix with the old ones |
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
+
+A launch into an output directory is refused (nothing starts, nothing is written) while another training process uses it
+(a held lock file under `~/.local/state/mind/launch_locks`, or a live `core.train_pretrain` with that `--output-dir`) and
+when the directory already holds `*.ckpt` files, unless the launch continues that run (`RESUME=1`, or `CKPT` inside the directory).
 
 The Make target chooses and prints the GPU, log path, output directory, config,
 epoch override, and seed, then starts the run in the background. `make status`

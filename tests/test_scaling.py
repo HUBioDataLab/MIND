@@ -817,12 +817,28 @@ def _wait_for(predicate, timeout=60.0):
     return False
 
 
+def test_process_record_waits_for_the_command_line_of_a_fresh_child(monkeypatch):
+    real = scaling.read_proc
+    calls = []
+
+    def read_proc(pid, *args, **kwargs):
+        info = real(pid, *args, **kwargs)
+        calls.append(1)
+        return dataclasses.replace(info, argv=()) if len(calls) < 4 else info   # the first reads see an empty command line
+
+    monkeypatch.setattr(scaling, "read_proc", read_proc)
+    assert scaling.process_record(os.getpid())["argv"] == list(real(os.getpid()).argv) != []
+    assert len(calls) == 4
+
+
 def test_detached_driver_runs_every_stage(env, detached, capsys):
     argv, files = detached
     assert scaling.main(argv, commands=env.commands) == 0
     assert _wait_for(lambda: (scaling.read_json(files.state_json) or {}).get("state") in ("done", "failed"))
     state = scaling.read_json(files.state_json)
     assert state["state"] == "done", (state, sorted(env.layout.log_dir.iterdir()))
+    # "done" is written inside the driver's try block, ended_utc by its finally block a moment later (after the GPU release)
+    assert _wait_for(lambda: (scaling.read_json(files.driver_json) or {}).get("ended_utc"))
     driver = scaling.read_json(files.driver_json)
     assert driver["pid"] == driver["pgid"] == driver["sid"] and driver["ended_utc"]
     assert len(env.eval_calls()) == 1 and not list(env.layout.lock_dir.glob("*.json"))

@@ -222,6 +222,12 @@ def host_identity() -> dict:
 
 def process_record(pid: int) -> dict:
     info = read_proc(pid)
+    # Right after Popen returns, a live child can still show an EMPTY command line (the parent resumes at the exec point, a moment
+    # before the new program's argv is published in /proc); recording that would make the worker look like another process.
+    deadline = time.monotonic() + 5.0
+    while info is not None and not info.argv and info.state != "Z" and time.monotonic() < deadline:
+        time.sleep(0.01)
+        info = read_proc(pid)
     if info is None:
         raise ScalingError(f"process {pid} vanished before it could be recorded")
     return {**host_identity(), "pid": info.pid, "pgid": info.pgid, "sid": info.sid, "start_ticks": info.start_ticks,

@@ -8,6 +8,13 @@ from core import train_pretrain
 
 
 class TrainResumeCliTest(unittest.TestCase):
+    def setUp(self):
+        locks = tempfile.TemporaryDirectory()   # main() takes a run lock; keep it out of the real lock directory
+        self.addCleanup(locks.cleanup)
+        patch = mock.patch.dict("os.environ", {"MIND_LAUNCH_LOCK_DIR": locks.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_main_forwards_resolved_checkpoint_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

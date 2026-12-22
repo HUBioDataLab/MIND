@@ -34,6 +34,7 @@ from core.pretraining_model import PretrainingESAModel, PretrainingConfig, creat
 from core.pretraining_config import check_yaml_keys, load_config_yaml
 from core.batch_statistics_callback import BatchStatisticsCallback
 from core.milestone_checkpoint import MilestoneCheckpoint
+from core import launch_guard
 from core.resume_checkpoint import ResumeCheckpoint, ResumeIdentityError, check_resume_identity
 from core.metrics.rna_per_atom_metrics_callback import PerAtomMetricsCallback
 from core.metrics.protein_per_atom_metrics_callback import ProteinPerAtomMetricsCallback
@@ -1342,7 +1343,7 @@ def _positive_int_list(text: str) -> list:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Optimized ESA Universal Pretraining")
+    parser = argparse.ArgumentParser(description="Optimized ESA Universal Pretraining", allow_abbrev=False)   # the launch guard scans argv for --output-dir
     parser.add_argument("--config-yaml-path", type=str, required=True, help="Path to YAML config file")
     parser.add_argument("--max-samples", type=int, default=None, help="Maximum number of samples to use")
     parser.add_argument("--max-epochs", type=int, default=None, help="Maximum number of epochs")
@@ -1353,6 +1354,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--strategy", type=str, default=None, help="Multi-GPU strategy (e.g. 'ddp', 'ddp_spawn', 'auto')")
     parser.add_argument("--ckpt-path", type=str, default=None, help="Lightning checkpoint to resume with full optimizer/trainer state (low-level path: nothing is validated against the run; use core.scaling for the checks)")
     parser.add_argument("--output-dir", type=str, default="./outputs/universal_pretrain", help="Output directory")
+    parser.add_argument("--allow-existing-output", action="store_true",
+                        help="Start from scratch into an output directory that already holds checkpoints (ALLOW_EXISTING_OUTPUT=1; "
+                             "new checkpoints can mix with the old ones); without it only a --ckpt-path inside the directory "
+                             "or --resume-latest is accepted")
+    parser.add_argument("--resume-latest", action="store_true",
+                        help="Continue the newest intact epoch-boundary checkpoint of --output-dir (RESUME=1); fails when "
+                             "there is none. Replaces --ckpt-path (no config checks, like --ckpt-path)")
     parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
     parser.add_argument("--corpus-exclusions", type=str, default=None,
                         help="Override multi_domain.corpus_exclusions: a mind_corpus_exclusions_v1 JSON manifest of graph ids "
@@ -1443,6 +1451,16 @@ def main():
         if not candidate.is_file():
             parser.error(f"checkpoint does not exist or is not a file: {candidate}")
         ckpt_path = str(candidate)
+    if args.resume_latest:
+        if ckpt_path is not None or args.allow_existing_output:
+            parser.error("--resume-latest replaces --ckpt-path and --allow-existing-output; give only one of them")
+        picked = launch_guard.newest_resume_checkpoint(args.output_dir)
+        if picked is None:
+            raise SystemExit(f"LAUNCH GUARD REFUSED: --resume-latest (RESUME=1) but {launch_guard.canonical(args.output_dir)} "
+                             "holds no intact epoch-boundary checkpoint (a ready resume-epoch-NNN.ckpt or an epoch-NNN.ckpt); "
+                             "nothing was started")
+        ckpt_path = str(picked[1].resolve())
+        print(f"Resuming from the newest intact epoch-boundary checkpoint: {ckpt_path} (completed epochs {picked[0]})")
     print(f"📋 Parsed arguments: {args}")
 
     # Load config from YAML
@@ -1461,6 +1479,13 @@ def main():
             check_resume_identity(ckpt_path, config)  # before the output directory or any record is written
         except ResumeIdentityError as error:
             parser.error(str(error))
+
+    # Refuse a directory another run is writing or one that already holds checkpoints (spawned DDP ranks skip this).
+    if os.environ.get("LOCAL_RANK", "0") == "0":
+        try:
+            launch_guard.guard_worker_start(args.output_dir, ckpt_path, args.allow_existing_output)
+        except launch_guard.LaunchRefused as exc:
+            raise SystemExit(f"LAUNCH GUARD REFUSED: {exc}") from None
 
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)

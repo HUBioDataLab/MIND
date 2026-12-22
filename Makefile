@@ -6,6 +6,7 @@
 #   make train GPU=6 CONFIG=f                  # fast test
 #   make train GPU=6 CONFIG=m LOG=my_run       # custom log name
 #   make train GPU=auto CONFIG=f               # auto-pick least used GPU
+#   make train GPU=6 CONFIG=m OUTPUT_DIR=<dir> RESUME=1   # continue the newest intact checkpoint of <dir>
 #
 # CONFIG shortcuts:
 #   m  = pretraining_config_multidomain_1m_coconut.yaml   (four domains)
@@ -105,6 +106,16 @@ endif
 ifneq ($(strip $(MAX_ATOMS)),)
   TRAIN_MAX_ATOMS_ARGS := --max-atoms-per-batch $(MAX_ATOMS)
 endif
+# core/launch_guard.py: RESUME=1 continues the newest intact epoch-boundary checkpoint of OUTPUT_DIR (an error when there is none;
+# not together with CKPT); CKPT inside OUTPUT_DIR also continues that run. ALLOW_EXISTING_OUTPUT=1 starts from scratch into a
+# directory that holds checkpoints (new ones can mix with the old).
+ifeq ($(strip $(RESUME)),1)
+  TRAIN_RESUME_ARGS := --resume-latest
+endif
+TRAIN_RESUME_TEXT = $(if $(strip $(TRAIN_RESUME_ARGS)),newest intact checkpoint of OUTPUT_DIR,$(if $(strip $(CKPT)),$(CKPT),no))
+ifeq ($(strip $(ALLOW_EXISTING_OUTPUT)),1)
+  TRAIN_EXISTING_ARGS := --allow-existing-output
+endif
 
 # Map single-letter shortcuts to full config names
 ifeq ($(CONFIG),m)
@@ -137,8 +148,8 @@ else
   LOG_FILE := $(LOG_MONTH_DIR)/$(_LOG_BASE)_$(_LOG_DATETIME).log
 endif
 
-# The directory name carries the second-resolution timestamp; this launcher has no lock or disk check, so concurrent
-# launches need distinct LOG names (the scaling pipeline is the guarded path).
+# The directory name carries the second-resolution timestamp, so concurrent launches need distinct LOG names. An explicit
+# OUTPUT_DIR is guarded (core/launch_guard.py): a live writer or existing checkpoints refuse the launch (RESUME=1 continues, ALLOW_EXISTING_OUTPUT=1 overrides).
 # Single-domain configs (pretraining_config_<domain>_only) write under outputs/<domain>_only/.
 RUN_GROUP := $(if $(filter pretraining_config_%_only,$(CONFIG)),$(patsubst pretraining_config_%,%,$(CONFIG))/,)
 OUTPUT_DIR ?= outputs/$(RUN_GROUP)$(_LOG_BASE)_$(_LOG_DATETIME)
@@ -246,20 +257,25 @@ train:
 	@echo "  Config: $(CONFIG_FILE)"
 	@echo "  Epochs: $(if $(strip $(EPOCHS)),$(EPOCHS),config default)"
 	@echo "  Seed:   $(if $(strip $(SEED)),$(SEED),config default)"
-	@echo "  Resume: $(if $(strip $(CKPT)),$(CKPT),no)"
+	@echo "  Resume: $(TRAIN_RESUME_TEXT)"
 	@echo "  Atoms:  $(if $(strip $(MAX_ATOMS)),$(MAX_ATOMS),config default)"
 	@echo "  Log:    $(LOG_FILE)"
 	@echo "  Output: $(OUTPUT_DIR)"
 	@echo "====================="
 	@mkdir -p $(LOG_MONTH_DIR)
+	@case "$(strip $(RESUME))" in ""|0|no|1) ;; *) echo "ERROR: make train takes RESUME=1 only (got '$(RESUME)')"; exit 1;; esac
+	@test -z "$(TRAIN_RESUME_ARGS)" -o -z "$(strip $(CKPT)$(TRAIN_EXISTING_ARGS))" || { echo "ERROR: RESUME=1 replaces CKPT and ALLOW_EXISTING_OUTPUT; give only one"; exit 1; }
+	@$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -I core/launch_guard.py check --output-dir "$(OUTPUT_DIR)" \
+		$(if $(strip $(CKPT)),--ckpt-path "$(CKPT)",) $(if $(TRAIN_EXISTING_ARGS),--allow-existing,) $(if $(TRAIN_RESUME_ARGS),--resume,)
 	$(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -m core.train_pretrain \
 		--config-yaml-path $(CONFIG_FILE) \
+		$(TRAIN_EXISTING_ARGS) $(TRAIN_RESUME_ARGS) \
 		$(TRAIN_EPOCH_ARGS) \
 		$(TRAIN_SEED_ARGS) \
 		$(TRAIN_CKPT_ARGS) \
 		$(TRAIN_MAX_ATOMS_ARGS) \
 		$(TRAIN_ARGS)$(CORPUS_ARGS) \
-		--output-dir $(OUTPUT_DIR) \
+		--output-dir "$(OUTPUT_DIR)" \
 		> $(LOG_FILE) 2>&1 &
 	@echo "PID: $$!"
 	@echo "Follow: tail -f $(LOG_FILE)"
