@@ -1,0 +1,16 @@
+# ===================================================================
+# MIND - pretraining_config_scale_30m.yaml (W640-L6) with ONE change
+# ===================================================================
+# coconut_masked_geometry_hiding.enabled: true, bond_drop_max 0.0 (level 1): masked COCONUT atoms keep only
+# their explicit bonds in the encoder/ESA view (no position, no distances, no radius edges). Width, data,
+# sampling, masking, UniMol hiding, losses and the LR schedule come from the base file; the matched control is
+# pretraining_config_scale_30m with the same EPOCHS, SEED and --lr.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_30m_coconut_hidden EPOCHS=<n> SEED=<seed> LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_scale_30m.yaml
+wandb_run_name: "scale-30m-coconut-hidden"
+
+coconut_masked_geometry_hiding:
+  enabled: true
+  bond_drop_max: 0.0

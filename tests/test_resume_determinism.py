@@ -295,3 +295,26 @@ def test_prune_keeps_the_newest_intact_pairs_when_the_newest_file_is_damaged(tmp
     rc.ResumeCheckpoint(tmp_path, every_n_epochs=1, keep=1)._prune()
     assert (tmp_path / rc.resume_name(1)).is_file() and (tmp_path / rc.ready_name(1)).is_file()
     assert (tmp_path / rc.resume_name(2)).is_file()                  # the damaged file stays for inspection
+
+
+def test_inspection_refuses_a_change_of_the_coconut_geometry_hiding_in_either_direction(runs, tmp_path):
+    boundary = runs["tmp"] / f"kept_{rc.resume_name(1)}"
+    for hiding in ({"enabled": True, "bond_drop_max": 0.0}, {"enabled": True, "bond_drop_max": 0.5}):
+        values = {**runs["values"], "coconut_masked_geometry_hiding": hiding}
+        source = _inspect(runs, boundary, expected_values=values)
+        assert any("coconut_masked_geometry_hiding" in problem and "cannot be changed" in problem
+                   for problem in source.hard), source.hard
+        assert "coconut_masked_geometry_hiding" not in source.soft.get("config", "")  # not a soft difference
+    # a checkpoint that was trained with the feature cannot continue without it, or at another level
+    checkpoint = torch.load(boundary, map_location="cpu", weights_only=False)
+    trained = {"enabled": True, "bond_drop_max": 0.0}
+    checkpoint["hyper_parameters"]["config"] = {**checkpoint["hyper_parameters"]["config"],
+                                                "coconut_masked_geometry_hiding": trained}
+    path = tmp_path / "hiding.ckpt"
+    torch.save(checkpoint, path)
+    assert any("cannot be changed" in problem for problem in _inspect(runs, path).hard)
+    same = _inspect(runs, path, expected_values={**runs["values"], "coconut_masked_geometry_hiding": trained})
+    assert not any("coconut_masked_geometry_hiding" in problem for problem in same.hard)
+    # the same setting, written explicitly or left out, is no difference at all
+    explicit_off = {**runs["values"], "coconut_masked_geometry_hiding": {"enabled": False, "bond_drop_max": 0.0}}
+    assert _inspect(runs, boundary, expected_values=explicit_off).hard == []

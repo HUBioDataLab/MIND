@@ -180,6 +180,81 @@ def normalize_unimol_masked_geometry_hiding_config(
     return normalized
 
 
+COCONUT_GEOMETRY_HIDING_DEFAULTS = {
+    "enabled": False,
+    # Level 2 (training only): each COCONUT graph draws p ~ U(0, bond_drop_max) and every explicit bond of a
+    # masked atom is dropped with probability p. 0.0 = level 1, the pure geometry hiding.
+    "bond_drop_max": 0.0,
+}
+# Dataset keys of the multi_domain section that mean the COCONUT/metabolite domain.
+COCONUT_DATASET_KEYS = ("metabolite", "coconut")
+
+
+def validate_coconut_bond_drop_max(value, name: str = "bond_drop_max") -> float:
+    """Return ``value`` as a float in [0, 1) or raise; shared by the config and the runtime view."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number in [0, 1), got {value!r}")
+    value = float(value)
+    if not math.isfinite(value) or not 0.0 <= value < 1.0:
+        raise ValueError(f"{name} must satisfy 0 <= value < 1, got {value!r}")
+    return value
+
+
+def normalize_coconut_masked_geometry_hiding_config(
+    value: Optional[Dict[str, object]],
+) -> Dict[str, object]:
+    """Validate ``coconut_masked_geometry_hiding``; absent means disabled."""
+    if value is None:
+        return dict(COCONUT_GEOMETRY_HIDING_DEFAULTS)
+    if not isinstance(value, dict):
+        raise TypeError("coconut_masked_geometry_hiding must be a mapping")
+    unknown = set(value) - set(COCONUT_GEOMETRY_HIDING_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            "unknown coconut_masked_geometry_hiding keys: " + ", ".join(sorted(unknown))
+        )
+    normalized = dict(COCONUT_GEOMETRY_HIDING_DEFAULTS)
+    if "enabled" in value:
+        if type(value["enabled"]) is not bool:
+            raise TypeError("coconut_masked_geometry_hiding.enabled must be boolean")
+        normalized["enabled"] = value["enabled"]
+    if value.get("bond_drop_max") is not None:
+        normalized["bond_drop_max"] = validate_coconut_bond_drop_max(
+            value["bond_drop_max"], "coconut_masked_geometry_hiding.bond_drop_max"
+        )
+    elif "bond_drop_max" in value:
+        raise TypeError("coconut_masked_geometry_hiding.bond_drop_max must be a number in [0, 1), got None")
+    if not normalized["enabled"] and normalized["bond_drop_max"] > 0:
+        raise ValueError("coconut_masked_geometry_hiding.bond_drop_max > 0 requires enabled=true")
+    return normalized
+
+
+def require_geometry_hiding_prerequisites(config, key: str) -> None:
+    """The model-level conditions shared by the masked-geometry hiding of UniMol and COCONUT atoms."""
+    tasks = getattr(config, "pretraining_tasks", None) or ()
+    if "mlm" not in tasks:
+        raise ValueError(f"{key} hides masked atoms and requires the mlm task")
+    if "coordinate_denoising" in tasks:
+        raise ValueError(f"{key} is incompatible with coordinate_denoising")
+    if getattr(config, "apply_attention_on", "node") != "node":
+        raise ValueError(f"{key} currently requires node attention")
+    if not getattr(config, "use_3d_coordinates", True):
+        raise ValueError(f"{key} requires use_3d_coordinates=true (there is no geometry to hide)")
+    if getattr(config, "use_distance_bias", False):
+        raise ValueError(f"{key} is incompatible with pairwise distance attention bias")
+    if getattr(config, "use_equivariant_features", False):
+        raise ValueError(f"{key} is incompatible with the equivariant branch")
+
+
+def coconut_domain_enabled(config) -> bool:
+    """True when the ``multi_domain`` section enables the COCONUT (metabolite) dataset."""
+    multi_domain = getattr(config, "multi_domain", None) or {}
+    if not multi_domain.get("enabled", False):
+        return False
+    datasets = multi_domain.get("datasets") or {}
+    return any((datasets.get(key) or {}).get("enabled", False) for key in COCONUT_DATASET_KEYS)
+
+
 def normalize_masked_slot_template_config(
     value: Optional[Dict[str, bool]],
     *,
@@ -364,6 +439,10 @@ class PretrainingConfig:
     # default; see core/unimol_geometry_hiding.py.
     unimol_masked_geometry_hiding: Optional[Dict[str, object]] = None
 
+    # The same for masked COCONUT atoms (explicit bonds stay as binary topology; optional bond drop,
+    # level 2, in training). Off by default; see core/coconut_geometry_hiding.py.
+    coconut_masked_geometry_hiding: Optional[Dict[str, object]] = None
+
     # Coordinate denoising (predict added noise from node embeddings; SE(3)-invariant loss)
     coordinate_denoising_noise_std: float = 0.1
     coordinate_denoising_mask_ratio: float = 0.15  # fraction of nodes to compute loss on
@@ -509,26 +588,16 @@ def create_pretraining_config(**kwargs) -> PretrainingConfig:
         getattr(config, "unimol_masked_geometry_hiding", None)
     )
     if config.unimol_masked_geometry_hiding["enabled"]:
-        tasks = getattr(config, "pretraining_tasks", None) or ()
-        if "mlm" not in tasks:
-            raise ValueError("unimol_masked_geometry_hiding hides masked atoms and requires the mlm task")
-        if "coordinate_denoising" in tasks:
+        require_geometry_hiding_prerequisites(config, "unimol_masked_geometry_hiding")
+    config.coconut_masked_geometry_hiding = normalize_coconut_masked_geometry_hiding_config(
+        getattr(config, "coconut_masked_geometry_hiding", None)
+    )
+    if config.coconut_masked_geometry_hiding["enabled"]:
+        require_geometry_hiding_prerequisites(config, "coconut_masked_geometry_hiding")
+        if not coconut_domain_enabled(config):
             raise ValueError(
-                "unimol_masked_geometry_hiding is incompatible with coordinate_denoising"
-            )
-        if getattr(config, "apply_attention_on", "node") != "node":
-            raise ValueError("unimol_masked_geometry_hiding currently requires node attention")
-        if not getattr(config, "use_3d_coordinates", True):
-            raise ValueError(
-                "unimol_masked_geometry_hiding requires use_3d_coordinates=true (there is no geometry to hide)"
-            )
-        if getattr(config, "use_distance_bias", False):
-            raise ValueError(
-                "unimol_masked_geometry_hiding is incompatible with pairwise distance attention bias"
-            )
-        if getattr(config, "use_equivariant_features", False):
-            raise ValueError(
-                "unimol_masked_geometry_hiding is incompatible with the equivariant branch"
+                "coconut_masked_geometry_hiding hides masked COCONUT atoms and requires the COCONUT "
+                "(metabolite) dataset to be enabled in multi_domain.datasets"
             )
     virtual_atom_loss_weight = float(
         getattr(config, "virtual_atom_loss_weight", 1.0)

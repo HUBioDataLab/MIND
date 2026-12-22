@@ -413,13 +413,15 @@ compare-unimol:
 # EVAL_CONFIG see identical masks. OUT must be a new directory.
 #   make eval-pretrain CKPT=<ckpt> SPLIT=test SEED=0 GPU=<id> OUT=<new dir> \
 #        [EVAL_CONFIG=pretraining_config_multidomain_1m_coconut] [DOMAINS=protein,rna] [MAX_BATCHES=N]
-#        [COUNTERFACTUAL=<mode> [CF_SIGMA=<Angstrom>]] [HIDING=on BOND_THRESHOLD=2.1 | HIDING=off]
+#        [COUNTERFACTUAL=<mode> [CF_SIGMA=<Angstrom>]] [HIDING=on BOND_THRESHOLD=2.1 | HIDING=off] [COCONUT_HIDING=on|off]
 # HIDING overrides the checkpoint's UniMol masked-geometry hiding for the evaluation only (default: checkpoint).
+# COCONUT_HIDING does the same for the COCONUT masked-geometry hiding (on = level 1: geometry hidden, bonds kept).
 # COUNTERFACTUAL (core/counterfactual_eval.py) corrupts what the encoder/ESA see of the
 # masked UniMol atoms, evaluation only: masked_pos_noise (CF_SIGMA, default 1.0), masked_pos_random,
 # masked_dist_shuffle, esa_edges_remove, esa_edges_shuffle, masked_edges_remove. Unset/none = unchanged.
 EVAL_HIDING_ARGS = $(if $(strip $(HIDING)),--unimol-geometry-hiding $(HIDING),) \
-	$(if $(strip $(BOND_THRESHOLD)),--unimol-bond-threshold $(BOND_THRESHOLD),)
+	$(if $(strip $(BOND_THRESHOLD)),--unimol-bond-threshold $(BOND_THRESHOLD),) \
+	$(if $(strip $(COCONUT_HIDING)),--coconut-geometry-hiding $(COCONUT_HIDING),)
 eval-pretrain:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT)" || { echo "ERROR: set CKPT, SPLIT and OUT"; exit 1; }
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
@@ -458,7 +460,7 @@ eval-counterfactual:
 # the log ends with MODE_EXIT_CODE lines and EXIT_CODE. none is the normal input; the other modes hide one
 # channel of the masked atoms (geometry, then geometry and bonds) or shuffle the visible elements (control).
 #   make eval-counterfactual-coconut CKPT=<ckpt> SPLIT=test SEED=0 GPU=<id> OUT_ROOT=<new dir> \
-#        [EVAL_CONFIG=pretraining_config_multidomain_1m_coconut] [CF_MODES_COCONUT="none ..."] [MAX_BATCHES=N] [PLAN=1]
+#        [EVAL_CONFIG=pretraining_config_multidomain_1m_coconut] [CF_MODES_COCONUT="none ..."] [MAX_BATCHES=N] [COCONUT_HIDING=on|off] [PLAN=1]
 # PLAN=1 checks every mode on the CPU in the terminal (checkpoint, output path, domains, split batch plan) and starts no GPU job.
 # A checkpoint whose stored config names COCONUT chunks that no longer exist needs EVAL_CONFIG (data selection only).
 CF_MODES_COCONUT ?= none coconut_geometry_hidden coconut_topology_hidden coconut_context_shuffle
@@ -467,7 +469,7 @@ CF_COCONUT_LOOP = rc=0; for mode in $(CF_MODES_COCONUT); do echo "=== counterfac
 	$(DS_ENV) CUDA_VISIBLE_DEVICES="$(1)" python -u -m core.evaluate_pretrain --threads $(DS_THREADS) --ckpt "$(CKPT)" \
 		--split $(SPLIT) --seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 --domains coconut \
 		--counterfactual $$mode $(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
-		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(2); \
+		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS) $(2); \
 	c=$$?; echo "MODE_EXIT_CODE $$mode=$$c"; [ $$c -eq 0 ] || rc=1; done; [ $$rc -eq 0 ]
 eval-counterfactual-coconut:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT_ROOT)" || { echo "ERROR: set CKPT, SPLIT and OUT_ROOT"; exit 1; }

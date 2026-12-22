@@ -66,6 +66,7 @@ edge-free fixed-slot chunks; UniMol and COCONUT chunks store radius-graph edges.
 | `pretraining_config_multidomain_1m_coconut.yaml` (`CONFIG=m`) | **four domains**: protein (1M), RNA, UniMol, COCONUT | as above plus COCONUT chunks 0-494 train, 495 val, 496 test | budgeted virtual epochs (weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs |
 | `pretraining_config_fast_1m_coconut.yaml` | four domains | protein (1M) chunk 0 of each split, RNA train chunks 0-1 (val and test chunk 0), UniMol chunk 0, COCONUT chunks 0-1 (random split) | budgeted (2.4M atoms, 160 batches, weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 3 epochs |
 | `pretraining_config_multidomain_1m_unimol_hidden.yaml`, `pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml` | as `multidomain_1m` (three domains) and `multidomain_1m_coconut` (four domains) | children of those files (`base_config`); the only change is `unimol_masked_geometry_hiding.enabled: true` (masked UniMol atoms keep only bond topology) | as the parent: `num_workers: 0` and 8, 100 epochs |
+| `pretraining_config_multidomain_1m_coconut_both_hidden.yaml` | four domains | child of `..._coconut_unimol_hidden` (`base_config`); the only change is `coconut_masked_geometry_hiding.enabled: true` (masked COCONUT atoms keep only their explicit bonds) | as the parent |
 | `pretraining_config_protein_only.yaml`, `pretraining_config_rna_only.yaml`, `pretraining_config_unimol_only.yaml`, `pretraining_config_coconut_only.yaml` | one domain each; the other three are switched off | children of `multidomain_1m_coconut` (`base_config`): same splits, model (width 256) and masking | one domain with weight 1, 6,400 batches per epoch (100M atoms; 96M for `protein_only`), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs (the Make examples use `EPOCHS=500`). The LBA and QM9 pretraining YAMLs and the `qm9` and `dna` config blocks were removed; the QM9 and LBA adapters remain, but QM9 data is unavailable |
 
 The dataset paths in every YAML are placeholders for the authors' storage layout and must be edited
@@ -124,7 +125,8 @@ COCONUT masks an atom by setting its element token to 0; the atom's position, th
 edges around it, the distances derived from them and its explicit bonds stay visible. A
 masked-element accuracy near 1 therefore does not show that the element is inferred from the
 molecule: it can be read from bond lengths or from valence. UniMol masked-geometry hiding
-(`unimol_masked_geometry_hiding`) does not cover COCONUT. `make eval-counterfactual-coconut`
+(`unimol_masked_geometry_hiding`) does not cover COCONUT; the opt-in training-time counterpart is
+`coconut_masked_geometry_hiding` (next section). `make eval-counterfactual-coconut`
 measures how much a frozen checkpoint depends on each channel, at evaluation time only (no
 training change, nothing is added to any config):
 
@@ -157,6 +159,32 @@ below the element-frequency baseline is out-of-distribution, not a measured floo
 model trained with the channel hidden shows what is learnable without it. The modes
 corrupt encoder inputs only; the distance-loss values logged in the same run are computed on
 corrupted inputs and are not comparable with the clean evaluation.
+
+## Training with the COCONUT masked geometry hidden
+
+`coconut_masked_geometry_hiding: {enabled, bond_drop_max}` (default off) trains with the view that
+`coconut_geometry_hidden` builds at evaluation time: a masked COCONUT atom has position 0 (the visible
+atoms are centred on their own centroid), no radius edge in the encoder or ESA edge lists, and keeps its
+explicit bonds as binary ESA attention edges and as bond degree for the encoder. One function,
+`core/coconut_geometry_hiding.py`, serves the training view and the counterfactual tool. Targets, the mask
+and the clean `batch.pos` of the distance losses are untouched, and no parameter is added (old checkpoints
+load). It requires the MLM task, node attention, invariant 3D features and an enabled COCONUT dataset.
+
+* Level 1 (`bond_drop_max: 0.0`): the geometry hiding above.
+* Level 2 (`bond_drop_max: p_max > 0`): in training each COCONUT graph also draws `p ~ U(0, p_max)` and
+  drops every explicit bond of a masked atom with probability `p` (a dropped bond leaves both the ESA edges
+  and the bond list, so the neighbour's bond degree falls too). The draws come from a seeded generator
+  derived from the run's global RNG, so a resumed run continues them. Evaluation never drops bonds: a
+  level-2 checkpoint is evaluated at level 1.
+
+A loss or top-1 measured under hiding is not comparable with that of a model that sees the masked
+geometry: the hidden task is harder by construction. Compare a hiding run with its matched control only
+through an evaluation under one common condition (`--coconut-geometry-hiding on|off` of
+`core/evaluate_pretrain.py`, `COCONUT_HIDING=on|off` in `make eval-pretrain`; the default `checkpoint`
+uses the trained setting). Changing the key between a saved checkpoint and the requested config refuses a
+resume. Configs: `pretraining_config_multidomain_1m_coconut_both_hidden` (four domains, both hidings on),
+`pretraining_config_scale_30m_coconut_hidden` (level 1) and
+`pretraining_config_scale_30m_coconut_hidden_bonddrop` (level 2, `bond_drop_max: 0.5`).
 
 ## Data and resource prerequisites
 

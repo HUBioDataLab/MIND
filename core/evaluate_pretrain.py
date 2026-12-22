@@ -5,7 +5,8 @@
         --output-dir /path/to/new_dir [--config-yaml-path core/<config>.yaml] \
         [--domains protein,rna] [--max-batches N] [--device cuda:0] \
         [--counterfactual MODE [--counterfactual-sigma ANGSTROM]]
-        [--unimol-geometry-hiding checkpoint|on|off [--unimol-bond-threshold ANGSTROM]] [--plan]
+        [--unimol-geometry-hiding checkpoint|on|off [--unimol-bond-threshold ANGSTROM]]
+        [--coconut-geometry-hiding checkpoint|on|off] [--plan]
 
 The checkpoint is only read (``torch.load`` with ``map_location='cpu'``); its
 sha256, size and mtime are recorded and re-checked at the end. Outputs go to
@@ -54,6 +55,14 @@ comes from the checkpoint by default (a checkpoint without the key: disabled). `
 on --unimol-bond-threshold A`` / ``off`` override it for this evaluation only, so that checkpoints trained
 with and without hiding can be measured under one test condition. The effective setting is recorded in
 ``provenance.unimol_masked_geometry_hiding``; a YAML value is never applied (it is listed as not applied).
+
+COCONUT masked-geometry hiding (``coconut_masked_geometry_hiding``, core/coconut_geometry_hiding.py) works the
+same way: ``--coconut-geometry-hiding checkpoint|on|off`` (default ``checkpoint``; a checkpoint without the key:
+disabled). ``on`` evaluates at level 1 (geometry hidden, all explicit bonds kept); a level-2 checkpoint is also
+evaluated at level 1, because the bond drop is a training-time draw and evaluation never draws. The setting is
+recorded in ``provenance.coconut_masked_geometry_hiding`` only when the checkpoint has it enabled or the override
+was given, so evaluations of checkpoints without the feature keep the provenance and the ledger hash they had.
+A loss measured under hiding is not comparable to the loss of a model that sees the masked geometry.
 
 A real forward needs a GPU (flash_varlen). The CPU path exists for tests,
 which replace the flash kernel with an SDPA stand-in.
@@ -104,6 +113,7 @@ from core.metrics.virtual_slot_diagnostics_callback import VirtualSlotDiagnostic
 from core.pretraining_config import (
     create_pretraining_config,
     load_config_yaml,
+    normalize_coconut_masked_geometry_hiding_config,
     normalize_unimol_masked_geometry_hiding_config,
     validate_unimol_bond_threshold,
 )
@@ -127,6 +137,7 @@ MASKING_KEYS = (
 CONFIG_DOMAIN_KEYS = {"pdb": "protein", "metabolite": "coconut"}
 ABSENT_FROM_CHECKPOINT = "<absent from checkpoint>"
 HIDING_KEY = "unimol_masked_geometry_hiding"
+COCONUT_HIDING_KEY = "coconut_masked_geometry_hiding"
 HIDING_MODES = ("checkpoint", "on", "off")
 EMBEDDING_NODES_PER_BATCH = 256
 EMBEDDING_MAX_NODES_PER_DOMAIN = 4096
@@ -260,6 +271,41 @@ def resolve_geometry_hiding(model_config: dict, mode: str, threshold: Optional[f
     config = dict(model_config)
     config[HIDING_KEY] = dict(effective)
     return config, {"source": mode, "checkpoint": stored, "effective": effective}
+
+
+def resolve_coconut_geometry_hiding(model_config: dict, mode: str) -> tuple:
+    """Return (model config for this evaluation, provenance record or ``None``) of the COCONUT geometry hiding.
+
+    ``checkpoint`` keeps the checkpoint's setting (absent = disabled); ``on``/``off`` override it for the
+    evaluation only. The effective setting is the evaluation condition: enabled means level 1 (the bond drop
+    of level 2 is a training-time draw and never happens in evaluation), so ``effective`` carries
+    ``bond_drop_max`` 0.0 and the checkpoint's own value stays in ``checkpoint``. The record is ``None``
+    (nothing is written) when the checkpoint has the feature off and no override was given.
+    """
+    if mode not in HIDING_MODES:
+        raise ValueError(f"coconut geometry hiding mode must be one of {HIDING_MODES}, got {mode!r}")
+    stored = normalize_coconut_masked_geometry_hiding_config(model_config.get(COCONUT_HIDING_KEY))
+    enabled = stored["enabled"] if mode == "checkpoint" else mode == "on"
+    effective = normalize_coconut_masked_geometry_hiding_config({"enabled": enabled, "bond_drop_max": 0.0})
+    config = dict(model_config)
+    if enabled or COCONUT_HIDING_KEY in model_config:
+        config[COCONUT_HIDING_KEY] = dict(effective)
+    record = None
+    if stored["enabled"] or mode != "checkpoint":
+        record = {"source": mode, "checkpoint": stored, "effective": effective}
+    return config, record
+
+
+def describe_coconut_geometry_hiding(record: Optional[dict]) -> str:
+    if record is None:
+        return "COCONUT masked-geometry hiding: DISABLED; source=checkpoint (checkpoint: DISABLED)"
+
+    def text(value):
+        return "ENABLED (level 1 in evaluation, bond_drop_max=0.0)" if value["enabled"] else "DISABLED"
+    stored = record["checkpoint"]
+    stored_text = (f"ENABLED (bond_drop_max={stored['bond_drop_max']})" if stored["enabled"] else "DISABLED")
+    return (f"COCONUT masked-geometry hiding: {text(record['effective'])}; source={record['source']} "
+            f"(checkpoint: {stored_text})")
 
 
 def describe_geometry_hiding(record: dict) -> str:
@@ -672,6 +718,9 @@ def parse_args(argv=None):
                              "setting; absent = off), on (needs --unimol-bond-threshold) or off")
     parser.add_argument("--unimol-bond-threshold", type=float, default=None,
                         help="Angstrom, only with --unimol-geometry-hiding on (no default)")
+    parser.add_argument("--coconut-geometry-hiding", choices=HIDING_MODES, default="checkpoint",
+                        help="COCONUT masked-geometry hiding for this evaluation: checkpoint (default, the trained "
+                             "setting; absent = off), on (level 1: geometry hidden, bonds kept) or off")
     parser.add_argument("--threads", type=int, default=8, help="CPU threads for torch; the machine is shared with training runs")
     parser.add_argument("--plan", action="store_true",
                         help="validate the command and print the evaluation plan; no forward pass, no GPU, nothing written")
@@ -776,6 +825,9 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
     model_eval_config, hiding_record = resolve_geometry_hiding(
         model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
     print(describe_geometry_hiding(hiding_record))
+    model_eval_config, coconut_hiding_record = resolve_coconut_geometry_hiding(
+        model_eval_config, args.coconut_geometry_hiding)
+    print(describe_coconut_geometry_hiding(coconut_hiding_record))
     model = PretrainingESAModel(config=model_eval_config)
     model.on_load_checkpoint(checkpoint)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -876,6 +928,7 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
             "counterfactual": {k: counterfactual_block[k] for k in ("mode", "sigma", "domains", "mode_revision")
                                if k in counterfactual_block},
             HIDING_KEY: hiding_record,
+            **({COCONUT_HIDING_KEY: coconut_hiding_record} if coconut_hiding_record is not None else {}),
             "masking_protocol": {k: eval_dict.get(k) for k in MASKING_KEYS},
             "masking_differs_from_checkpoint": masking_changes,
             "max_atoms_per_batch": max_atoms,
@@ -929,6 +982,9 @@ def plan_evaluation(args) -> dict:
         print(f"ℹ️  Masking protocol differs from the checkpoint's training config: {masking_changes}")
     _, hiding_record = resolve_geometry_hiding(model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
     print(describe_geometry_hiding(hiding_record))
+    coconut_config, coconut_hiding_record = resolve_coconut_geometry_hiding(model_config, args.coconut_geometry_hiding)
+    create_pretraining_config(**coconut_config)  # the prerequisites of an enabled feature (COCONUT domain, MLM ...)
+    print(describe_coconut_geometry_hiding(coconut_hiding_record))
     if "mlm" not in eval_config.pretraining_tasks:
         raise ValueError("checkpoint was not trained with the MLM task; nothing to evaluate")
     domains = resolve_domains(eval_config, args.domains)

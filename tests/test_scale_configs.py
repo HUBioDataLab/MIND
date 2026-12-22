@@ -61,3 +61,39 @@ def test_scale_config_parameter_counts(size):
         "downstream_encoder": encoder, "pretraining_heads": heads, "graph_readout": 0, "total": total,
     }
     assert not hasattr(model.esa_backbone, "decoder")
+
+
+COCONUT_HIDDEN = CORE / "pretraining_config_scale_30m_coconut_hidden.yaml"
+COCONUT_HIDDEN_DROP = CORE / "pretraining_config_scale_30m_coconut_hidden_bonddrop.yaml"
+
+
+def test_scale_30m_coconut_hidden_overlay_differs_from_its_base_only_in_the_flag_and_run_name():
+    base, values = _load("30m"), load_config_yaml(COCONUT_HIDDEN)
+    check_yaml_keys(values, COCONUT_HIDDEN)
+    differing = {key for key in base.keys() | values.keys() if base.get(key) != values.get(key)}
+    assert differing == {"wandb_run_name", "coconut_masked_geometry_hiding"}
+    assert values["wandb_run_name"] != base["wandb_run_name"]
+    assert base["coconut_masked_geometry_hiding"] == {"enabled": False, "bond_drop_max": 0.0}
+    assert values["coconut_masked_geometry_hiding"] == {"enabled": True, "bond_drop_max": 0.0}
+    # width, schedule, data, sampling and every other setting are those of the control
+    assert values["lr"] == base["lr"] and values["lr_schedule_interval"] == "step"
+    assert create_pretraining_config(**values).unimol_masked_geometry_hiding["enabled"] is True
+
+
+def test_scale_30m_bond_drop_overlay_differs_from_the_level_one_overlay_only_in_the_drop():
+    level1, level2 = load_config_yaml(COCONUT_HIDDEN), load_config_yaml(COCONUT_HIDDEN_DROP)
+    check_yaml_keys(level2, COCONUT_HIDDEN_DROP)
+    differing = {key for key in level1.keys() | level2.keys() if level1.get(key) != level2.get(key)}
+    assert differing == {"wandb_run_name", "coconut_masked_geometry_hiding"}
+    assert level2["coconut_masked_geometry_hiding"] == {"enabled": True, "bond_drop_max": 0.5}
+    assert create_pretraining_config(**level2).coconut_masked_geometry_hiding["bond_drop_max"] == 0.5
+
+
+@pytest.mark.parametrize("path", [COCONUT_HIDDEN, COCONUT_HIDDEN_DROP])
+def test_the_hiding_overlays_add_no_parameter(path):
+    *_, encoder, heads, total = SIZES["30m"]
+    with torch.device("meta"):
+        model = PretrainingESAModel(create_pretraining_config(**load_config_yaml(path)))
+    assert model.parameter_counts() == {
+        "downstream_encoder": encoder, "pretraining_heads": heads, "graph_readout": 0, "total": total,
+    }

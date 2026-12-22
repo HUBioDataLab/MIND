@@ -23,6 +23,7 @@ from core.block_masking import legacy_oxt_eligible_node_mask, select_whole_block
 from core.masked_coordinate_corruption import apply_masked_slot_template_
 from core.masked_slot_mapping import flatten_pos_codes
 from core.coconut_counterfactual import apply_coconut_counterfactual
+from core.coconut_geometry_hiding import hide_masked_coconut_geometry
 from core.counterfactual_eval import COCONUT_MODES, apply_counterfactual
 from core.unimol_geometry_hiding import hide_masked_unimol_geometry
 from core.metrics.domain_mlm_metrics import canonical_domain
@@ -731,6 +732,74 @@ class PretrainingESAModel(pl.LightningModule):
         batch.unimol_geometry_hiding_stats = view.stats
         return view.pos, view.attention_edge_index, encoder_batch
 
+    def _coconut_hiding_generator(self):
+        """CPU generator of the level-2 bond drops (core/coconut_geometry_hiding.py); ``None`` without drops.
+
+        Drops happen in training mode only, and only when ``bond_drop_max > 0``. The generator is seeded with
+        one 62-bit draw from the global CPU RNG (seeded by the run seed and restored by the resume
+        checkpoints), so a run is reproducible and a resumed run continues the same draws; evaluation
+        never draws, and nothing else is consumed from the global RNG when the feature is off.
+        """
+        bond_drop_max = self.config.coconut_masked_geometry_hiding.get("bond_drop_max", 0.0)
+        if not self.training or bond_drop_max <= 0:
+            return 0.0, None
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(torch.randint(0, 2 ** 62, (1,), dtype=torch.long).item()))
+        return bond_drop_max, generator
+
+    def _apply_coconut_geometry_hiding(
+        self, batch, pos, edge_index, attention_edge_index, batch_mapping, encoder_batch, active
+    ):
+        """Hide the geometry of masked COCONUT atoms from the encoder and ESA (core/coconut_geometry_hiding.py).
+
+        Returns (encoder pos, ESA edges, encoder batch) like ``_apply_unimol_geometry_hiding``; ``edge_index`` is
+        the encoder edge set at this point (after the UniMol view). ``batch.pos`` (frame of the distance losses),
+        ``batch.z`` and the mask stay clean. Called only when the feature is enabled.
+        """
+        mlm_mask = getattr(batch, "mlm_mask", None)
+        if mlm_mask is None:
+            if self.training:
+                raise ValueError(
+                    "coconut_masked_geometry_hiding needs batch.mlm_mask (MLM masking must run before forward in training)"
+                )
+            # evaluation / embedding without any mask: nothing is masked, nothing to hide
+            return pos, attention_edge_index, encoder_batch
+        graph_types = self._graph_dtype_list(batch)
+        if graph_types is None:
+            raise ValueError("coconut_masked_geometry_hiding needs batch.dataset_type")
+        graph_domains = [canonical_domain(value) for value in graph_types]
+        if active is not None:
+            mlm_mask = mlm_mask[active]
+        # encoder_batch holds the bond source the encoder reads (compact view, UniMol view, or the batch itself)
+        bond_edge_index, has_explicit_bonds = resolve_bond_sources(encoder_batch, batch_mapping, len(graph_domains))
+        mol_ids = getattr(batch, "mol_id", None)
+        if not isinstance(mol_ids, (list, tuple)) or len(mol_ids) != len(graph_domains):
+            mol_ids = None
+        bond_drop_max, generator = self._coconut_hiding_generator()
+        view = hide_masked_coconut_geometry(
+            pos=pos,
+            edge_index=edge_index,
+            attention_edge_index=attention_edge_index,
+            bond_edge_index=bond_edge_index,
+            has_explicit_bonds=has_explicit_bonds,
+            batch_mapping=batch_mapping,
+            mlm_mask=mlm_mask.bool(),
+            graph_domains=graph_domains,
+            mol_ids=mol_ids,
+            bond_drop_max=bond_drop_max,
+            generator=generator,
+        )
+        # Never write into the shared batch: the encoder gets a shallow copy with the hidden view.
+        if isinstance(encoder_batch, SimpleNamespace):
+            encoder_batch = SimpleNamespace(**vars(encoder_batch))
+        else:
+            encoder_batch = copy.copy(encoder_batch)
+        encoder_batch.edge_index = view.edge_index
+        encoder_batch.bond_edge_index = view.bond_edge_index
+        encoder_batch.has_explicit_bonds = has_explicit_bonds
+        batch.coconut_geometry_hiding_stats = view.stats
+        return view.pos, view.attention_edge_index, encoder_batch
+
     def forward(self, batch, slot_readout_mode: str = "correct"):
         """
         Forward pass for pretraining.
@@ -836,6 +905,12 @@ class PretrainingESAModel(pl.LightningModule):
         if (getattr(self.config, "unimol_masked_geometry_hiding", None) or {}).get("enabled", False):
             pos, attention_edge_index, encoder_batch = self._apply_unimol_geometry_hiding(
                 batch, pos, edge_index, attention_edge_index, batch_mapping, encoder_batch, active_nodes,
+            )
+        if (getattr(self.config, "coconut_masked_geometry_hiding", None) or {}).get("enabled", False):
+            # encoder_batch.edge_index is the encoder's edge set (edge_index itself unless hidden above)
+            pos, attention_edge_index, encoder_batch = self._apply_coconut_geometry_hiding(
+                batch, pos, encoder_batch.edge_index, attention_edge_index, batch_mapping, encoder_batch,
+                active_nodes,
             )
 
         if getattr(self, "counterfactual_eval", None) is not None:

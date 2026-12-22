@@ -39,6 +39,9 @@ OPERATIONAL_FIELDS = frozenset({
 ARCHITECTURE_FIELDS = ("graph_dim", "hidden_dims", "num_heads", "mlp_hidden_size", "layer_types", "num_mlp_layers",
                        "mlp_type", "norm_type", "use_mlps", "pre_or_post", "apply_attention_on",
                        "use_equivariant_features")
+# Config fields that change what the model sees as input; a change between the saved and the requested config would
+# continue the same weights on another task, so it refuses the resume (the generic config difference is soft).
+HARD_CONFIG_FIELDS = ("coconut_masked_geometry_hiding",)
 SOFT_CHECKS = ("seed", "schedule_length", "config")
 REQUIRED_KEYS = ("state_dict", "optimizer_states", "lr_schedulers", "loops", "hyper_parameters", "epoch",
                  "global_step")
@@ -323,6 +326,10 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
             for name in ARCHITECTURE_FIELDS if getattr(found, name, None) != getattr(expected, name, None)]
     if arch:
         source.hard.append("architecture differs: " + "; ".join(arch))
+    changed = [f"{name} {_short(getattr(found, name, None))} (selected config {_short(getattr(expected, name, None))})"
+               for name in HARD_CONFIG_FIELDS if getattr(found, name, None) != getattr(expected, name, None)]
+    if changed:
+        source.hard.append("the model input differs and cannot be changed in the middle of a run: " + "; ".join(changed))
     shapes, counts, parameters = _model_layout(expected)
     saved = {key: tuple(value.shape) for key, value in checkpoint["state_dict"].items()}
     if saved != shapes:
@@ -393,7 +400,7 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
             f"({before:.6g}) and the new schedule ({after:.6g} at this step) applies from the second update")
     differing = sorted(name for name, value in vars(expected).items()
                        if name not in OPERATIONAL_FIELDS and name not in ARCHITECTURE_FIELDS
-                       and getattr(found, name, None) != value)
+                       and name not in HARD_CONFIG_FIELDS and getattr(found, name, None) != value)
     if differing:
         source.soft["config"] = "the saved config differs from the selected one in: " + "; ".join(
             f"{name} {_short(getattr(found, name, None))} -> {_short(getattr(expected, name))}"

@@ -1,0 +1,15 @@
+# ===================================================================
+# MIND - pretraining_config_scale_30m_coconut_hidden.yaml with ONE change
+# ===================================================================
+# coconut_masked_geometry_hiding.bond_drop_max: 0.5 (level 2): on top of the level-1 geometry hiding, each
+# COCONUT graph draws p ~ U(0, 0.5) in training and drops every explicit bond of a masked atom with probability
+# p (a dropped bond leaves the ESA attention edges and the bond list, so the bond degree of its neighbour falls
+# too). Evaluation never drops bonds (level 1). Everything else comes from the base file.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_30m_coconut_hidden_bonddrop EPOCHS=<n> SEED=<seed> LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_scale_30m_coconut_hidden.yaml
+wandb_run_name: "scale-30m-coconut-hidden-bonddrop"
+
+coconut_masked_geometry_hiding:
+  bond_drop_max: 0.5

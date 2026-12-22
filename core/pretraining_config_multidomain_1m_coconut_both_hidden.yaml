@@ -1,0 +1,16 @@
+# ===================================================================
+# MIND - pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml with ONE change
+# ===================================================================
+# coconut_masked_geometry_hiding.enabled: true, bond_drop_max 0.0 (level 1). Masked COCONUT atoms then keep only
+# their explicit bonds in the encoder/ESA view (no position, no distances, no radius edges), like the masked
+# UniMol atoms of the base file. Everything else, including the data and sampling, comes from the base file.
+# Four domains (protein, RNA, UniMol, COCONUT); not part of the default configs.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_multidomain_1m_coconut_both_hidden EPOCHS=<n> SEED=42 LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml
+wandb_run_name: "multidomain-1m-coconut-both-hidden-v1"
+
+coconut_masked_geometry_hiding:
+  enabled: true
+  bond_drop_max: 0.0

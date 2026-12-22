@@ -1011,6 +1011,16 @@ def describe_unimol_geometry_hiding(config: PretrainingConfig) -> str:
     )
 
 
+def describe_coconut_geometry_hiding(config: PretrainingConfig) -> str:
+    """One startup line for ``coconut_masked_geometry_hiding``; the model treats a missing key as disabled."""
+    hiding = getattr(config, "coconut_masked_geometry_hiding", None) or {}
+    if not hiding.get("enabled", False):
+        return "COCONUT masked-geometry hiding: DISABLED"
+    bond_drop_max = hiding.get("bond_drop_max", 0.0)
+    level = "level 2, random bond drop in training only" if bond_drop_max > 0 else "level 1, geometry hidden, bonds kept"
+    return f"COCONUT masked-geometry hiding: ENABLED ({level}; bond_drop_max={bond_drop_max})"
+
+
 def train_universal_pretraining(
     config: PretrainingConfig,
     dataset_name: str,
@@ -1051,6 +1061,7 @@ def train_universal_pretraining(
             print(f"✅ RNA Block-MLM ENABLED — nucleotide-level mask "
                   f"(ratio={block_ratio}); non-enabled domains stay atom-level.")
     print(describe_unimol_geometry_hiding(config))
+    print(describe_coconut_geometry_hiding(config))
     print("=" * 60)
 
     # Set random seed

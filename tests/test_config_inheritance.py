@@ -98,6 +98,39 @@ def test_unimol_hidden_child_differs_from_its_base_only_in_the_hiding_flag_and_r
     assert create_pretraining_config(**child).unimol_masked_geometry_hiding["enabled"] is True
 
 
+def test_coconut_both_hidden_child_differs_from_its_base_only_in_the_coconut_flag_and_run_name():
+    base = load_config_yaml(REPO_ROOT / "core" / "pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml")
+    child = load_config_yaml(REPO_ROOT / "core" / "pretraining_config_multidomain_1m_coconut_both_hidden.yaml")
+
+    differing = {key for key in base.keys() | child.keys() if base.get(key) != child.get(key)}
+    assert differing == {"wandb_run_name", "coconut_masked_geometry_hiding"}
+    assert child["wandb_run_name"] != base["wandb_run_name"]
+    assert base["coconut_masked_geometry_hiding"] == {"enabled": False, "bond_drop_max": 0.0}
+    assert child["coconut_masked_geometry_hiding"] == {"enabled": True, "bond_drop_max": 0.0}
+    config = create_pretraining_config(**child)
+    assert config.coconut_masked_geometry_hiding["enabled"] is True
+    assert config.unimol_masked_geometry_hiding["enabled"] is True  # both domains hidden
+
+
+def test_shipped_configs_carry_the_key_off_and_the_overlays_switch_it_on():
+    import yaml
+    off = {"enabled": False, "bond_drop_max": 0.0}
+    level1, level2 = {"enabled": True, "bond_drop_max": 0.0}, {"enabled": True, "bond_drop_max": 0.5}
+    core = REPO_ROOT / "core"
+    assert yaml.safe_load((core / "pretraining_config_multidomain_1m_coconut.yaml").read_text())[
+        "coconut_masked_geometry_hiding"] == off
+    for name in ("pretraining_config_unimol_only.yaml", "pretraining_config_protein_only.yaml",
+                 "pretraining_config_scale_30m.yaml", "pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml"):
+        values = load_config_yaml(core / name)
+        assert create_pretraining_config(**values).coconut_masked_geometry_hiding == off, name
+    for name, expected in (("pretraining_config_multidomain_1m_coconut_both_hidden.yaml", level1),
+                           ("pretraining_config_scale_30m_coconut_hidden.yaml", level1),
+                           ("pretraining_config_scale_30m_coconut_hidden_bonddrop.yaml", level2)):
+        config = create_pretraining_config(**load_config_yaml(core / name))
+        assert config.coconut_masked_geometry_hiding == expected, name
+        assert config.unimol_masked_geometry_hiding["enabled"] is True, name
+
+
 def test_every_shipped_yaml_passes_the_unknown_key_check():
     from core.pretraining_config import check_yaml_keys
     for path in sorted((REPO_ROOT / "core").glob("pretraining_config_*.yaml")):

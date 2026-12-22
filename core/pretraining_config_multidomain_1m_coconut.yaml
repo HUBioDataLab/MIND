@@ -241,3 +241,11 @@ unimol_masked_geometry_hiding:
   enabled: false
   bond_threshold_angstrom: 2.1
 
+# COCONUT masked-geometry hiding: a masked COCONUT atom keeps only its explicit bonds in the encoder/ESA view
+# (no position, no distances, no radius edges; its bond degree stays visible). OFF in this file; the
+# *_coconut_both_hidden and scale_30m_coconut_hidden overlays switch it on. bond_drop_max is the level-2
+# bond drop of the masked atoms' bonds in training (0.0 = level 1, the pure geometry hiding);
+# see core/coconut_geometry_hiding.py.
+coconut_masked_geometry_hiding:
+  enabled: false
+  bond_drop_max: 0.0

@@ -79,11 +79,16 @@ from typing import Optional, Sequence
 
 import torch
 
+from core.coconut_geometry_hiding import (
+    check_explicit_bond_source,
+    hide_masked_coconut_geometry,
+    hide_masked_positions,
+    incident_mask,
+)
 from core.counterfactual_eval import (
     COCONUT_MODES,
     CounterfactualSettings,
     _generator,
-    _incident_mask,
     _validate,
 )
 from core.metrics.domain_mlm_metrics import canonical_domain
@@ -101,63 +106,32 @@ class CoconutCounterfactualInputs:
     bond_edge_index: torch.Tensor
 
 
-def _symmetric_unique(edges: torch.Tensor, num_nodes: int) -> torch.Tensor:
-    """Both directions of the undirected pairs of ``edges``, one column each, self loops dropped."""
-    lo = torch.minimum(edges[0], edges[1])
-    hi = torch.maximum(edges[0], edges[1])
-    keys = torch.unique((lo * num_nodes + hi)[lo != hi])
-    lo, hi = keys // num_nodes, keys % num_nodes
-    return torch.stack((torch.cat((lo, hi)), torch.cat((hi, lo))))
-
-
-def _check_bond_source(mode, has_explicit_bonds, batch_mapping, masked, mol_ids) -> int:
-    """Refuse a multi-atom graph with masked atoms and no explicit bonds; return the single-atom count."""
-    num_graphs = has_explicit_bonds.numel()
-    sizes = torch.bincount(batch_mapping, minlength=num_graphs)
-    single_atom = 0
-    for graph in torch.unique(batch_mapping[masked]).tolist():
-        if bool(has_explicit_bonds[graph]):
-            continue
-        if int(sizes[graph]) > 1:
-            raise ValueError(
-                f"counterfactual mode {mode!r} needs an explicit bond list: COCONUT graph without one has "
-                f"{int(sizes[graph])} atoms; mol_id={mol_ids[graph] if mol_ids is not None else '?'} graph={graph}"
-            )
-        single_atom += 1
-    return single_atom
-
-
-def _hide(settings, z, pos, edge_index, attention_edge_index, bond_edge_index, batch_mapping, target_node, masked):
+def _hide(settings, z, pos, edge_index, attention_edge_index, bond_edge_index, has_explicit_bonds, batch_mapping,
+          mlm_mask, domains, target_node, masked, mol_ids):
+    """The ``coconut_geometry_hidden`` view is the training-time function of core/coconut_geometry_hiding.py."""
     mode = settings.mode
     stats = settings.stats
-    num_nodes = pos.size(0)
-    num_graphs = int(batch_mapping.max()) + 1
-    visible = target_node & ~masked
-    count = torch.zeros(num_graphs, device=pos.device, dtype=pos.dtype).index_add_(
-        0, batch_mapping[visible], torch.ones(int(visible.sum()), device=pos.device, dtype=pos.dtype))
-    total = torch.zeros(num_graphs, 3, device=pos.device, dtype=pos.dtype).index_add_(
-        0, batch_mapping[visible], pos[visible])
-    centre = total / count.clamp(min=1).unsqueeze(1)
-    new_pos = pos.clone()
-    new_pos[target_node] = pos[target_node] - centre[batch_mapping[target_node]]
-    new_pos[masked] = 0.0
-
-    new_edges = edge_index[:, ~_incident_mask(edge_index, masked)]
-    kept_attention = attention_edge_index[:, ~_incident_mask(attention_edge_index, masked)]
-    at_masked = _incident_mask(bond_edge_index, masked)
     if mode == "coconut_geometry_hidden":
-        added = _symmetric_unique(bond_edge_index[:, at_masked], num_nodes)
-        new_attention = torch.cat((kept_attention, added), dim=1)
-        new_bonds = bond_edge_index
-        stats["attention_bond_edges_added"] += int(added.size(1))
-    else:
-        new_attention = kept_attention
-        new_bonds = bond_edge_index[:, ~at_masked]
-        stats["bond_edges_removed"] += int(at_masked.sum())
+        view = hide_masked_coconut_geometry(
+            pos=pos, edge_index=edge_index, attention_edge_index=attention_edge_index,
+            bond_edge_index=bond_edge_index, has_explicit_bonds=has_explicit_bonds, batch_mapping=batch_mapping,
+            mlm_mask=mlm_mask, graph_domains=domains, mol_ids=mol_ids,
+            context=f"counterfactual mode {mode!r}")
+        stats["single_atom_graphs"] += view.stats["single_atom_graphs"]
+        for name in ("atoms_hidden", "encoder_edges_removed", "attention_edges_removed", "attention_bond_edges_added"):
+            stats[name] += view.stats[name]
+        return z, view.pos, view.edge_index, view.attention_edge_index, view.bond_edge_index
+    stats["single_atom_graphs"] += check_explicit_bond_source(
+        f"counterfactual mode {mode!r}", has_explicit_bonds, batch_mapping, masked, mol_ids)
+    new_pos = hide_masked_positions(pos, batch_mapping, target_node, masked)
+    new_edges = edge_index[:, ~incident_mask(edge_index, masked)]
+    kept_attention = attention_edge_index[:, ~incident_mask(attention_edge_index, masked)]
+    at_masked = incident_mask(bond_edge_index, masked)
+    stats["bond_edges_removed"] += int(at_masked.sum())
     stats["atoms_hidden"] += int(masked.sum())
     stats["encoder_edges_removed"] += int(edge_index.size(1) - new_edges.size(1))
     stats["attention_edges_removed"] += int(attention_edge_index.size(1) - kept_attention.size(1))
-    return z, new_pos, new_edges, new_attention, new_bonds
+    return z, new_pos, new_edges, kept_attention, bond_edge_index[:, ~at_masked]
 
 
 def _shuffle_context(settings, z, batch_mapping, target_node, masked, seeds):
@@ -225,6 +199,6 @@ def apply_coconut_counterfactual(
     if settings.mode == "coconut_context_shuffle":
         new_z = _shuffle_context(settings, z, batch_mapping, target_node, masked, seeds)
         return CoconutCounterfactualInputs(new_z, pos, edge_index, attention_edge_index, bond_edge_index)
-    stats["single_atom_graphs"] += _check_bond_source(settings.mode, has_explicit_bonds, batch_mapping, masked, mol_ids)
     return CoconutCounterfactualInputs(*_hide(
-        settings, z, pos, edge_index, attention_edge_index, bond_edge_index, batch_mapping, target_node, masked))
+        settings, z, pos, edge_index, attention_edge_index, bond_edge_index, has_explicit_bonds, batch_mapping,
+        mlm_mask, domains, target_node, masked, mol_ids))

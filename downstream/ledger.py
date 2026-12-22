@@ -834,6 +834,12 @@ def flatten_eval(eval_dir: Path, catalog: dict, outputs_root: Optional[Path]) ->
         if not isinstance(hiding, dict) or not isinstance(hiding.get("effective"), dict):
             raise ValueError(f"{where}: provenance.unimol_masked_geometry_hiding has no 'effective' mapping")
         settings["unimol_masked_geometry_hiding"] = hiding["effective"]
+    coconut_hiding = prov.get("coconut_masked_geometry_hiding")
+    if coconut_hiding is not None:  # written only for a hiding checkpoint or an override; other files keep their hash
+        if not isinstance(coconut_hiding, dict) or not isinstance(coconut_hiding.get("effective"), dict):
+            raise ValueError(f"{where}: provenance.coconut_masked_geometry_hiding has no 'effective' mapping")
+        if coconut_hiding["effective"].get("enabled"):  # a disabled condition equals one without the key
+            settings["coconut_masked_geometry_hiding"] = coconut_hiding["effective"]
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": card["name"] if card else f"ckpt_sha256:{sha[:12]}",
         "model_kind": "mind", "model_sha256": sha, "hf_revision": None, "hf_model": None,
