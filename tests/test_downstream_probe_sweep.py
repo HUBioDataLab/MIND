@@ -342,3 +342,117 @@ def test_ds_probe_sweep_make_target_dry_run_and_required_variables():
     assert "MIND_RESULTS_ROOT" not in text
     missing = run("ds-probe-sweep", "MODEL_ID=m", "SWEEP_ROOT=/s")
     assert missing.returncode != 0 and "EMBEDDINGS_ROOT" in missing.stdout + missing.stderr
+
+
+def _two_seed_plan(roots):
+    embeddings, outputs = roots
+    args = probe_sweep.argparse.Namespace(
+        model_id=MODEL, embeddings_root=embeddings, outputs_root=outputs, experiment="sweep", tasks="lba",
+        pooling_heads=["linear", "mlp"], sweep_heads=["mlp"], seeds=[0, 1], jobs=1, threads=1, verbose=False,
+        log_root=outputs.parent / "logs", status_every=1)
+    return probe_sweep.build_plan(args), args
+
+
+def _seeds_of(argv: list) -> list:
+    start = argv.index("--seeds") + 1
+    stop = next((i for i in range(start, len(argv)) if argv[i].startswith("--")), len(argv))
+    return [int(seed) for seed in argv[start:stop]]
+
+
+def test_a_rerun_trains_only_the_seeds_without_a_result(roots, monkeypatch):
+    planned, args = _two_seed_plan(roots)
+    partial = planned[0]
+    done = partial.metrics_path(MODEL, 0)
+    done.parent.mkdir(parents=True)
+    done.write_text("{}")                                      # seed 0 finished earlier, seed 1 did not
+    assert partial.missing_seeds(MODEL) == [1]
+    launched = {}
+
+    class FakeRunner:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run(self, jobs, slots):
+            results = {}
+            for index, job in enumerate(jobs):
+                launched[index] = job.argv("cpu0")
+                results[index] = (True, None, None)
+            launched["check"] = [job.check() for job in jobs]
+            return results
+
+    monkeypatch.setattr(probe_sweep, "Runner", FakeRunner)
+    monkeypatch.setattr(probe_sweep, "write_report", lambda planned, args: "report")
+    assert probe_sweep.run(planned, args) == 0
+    todo = [job for job in planned if job.missing_seeds(MODEL)]
+    assert todo[0] is partial and len(todo) == len(planned)
+    assert _seeds_of(launched[0]) == [1] and "--seeds 1 " in " ".join(launched[0]) + " "
+    assert all(_seeds_of(launched[i]) == [0, 1] for i in range(1, len(todo)))
+    # every option after the seeds survives, the launch only narrows the list
+    rest = lambda argv: argv[argv.index("--outputs-root"):]  # noqa: E731
+    assert rest(launched[0]) == rest(partial.argv) and launched[0][:launched[0].index("--seeds")] == partial.argv[:partial.argv.index("--seeds")]
+    # the check after the run asks for the seeds that were launched, here seed 1 only: seed 0 existed
+    assert launched["check"][0] == "metrics.json missing for seeds [1]"
+
+
+def test_the_job_check_asks_for_the_launched_seeds_only(roots, monkeypatch):
+    planned, args = _two_seed_plan(roots)
+    partial = planned[0]
+    done = partial.metrics_path(MODEL, 0)
+    done.parent.mkdir(parents=True)
+    done.write_text("{}")
+    seen = {}
+
+    class FakeRunner:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run(self, jobs, slots):
+            job = jobs[0]
+            job.argv("cpu0")
+            late = partial.metrics_path(MODEL, 1)
+            late.parent.mkdir(parents=True)
+            late.write_text("{}")                              # the probe wrote the seed it was started for
+            seen["after_write"] = job.check()
+            return {i: (True, None, None) for i in range(len(jobs))}
+
+    monkeypatch.setattr(probe_sweep, "Runner", FakeRunner)
+    monkeypatch.setattr(probe_sweep, "write_report", lambda planned, args: "report")
+    probe_sweep.run(planned, args)
+    assert seen["after_write"] is None
+
+
+def _write_default_result(outputs: Path) -> Path:
+    return write_probe(outputs, ec_metrics(MODEL, 0, 0.8))
+
+
+def test_the_standard_report_refuses_a_result_produced_with_probe_overrides(tmp_path):
+    from downstream import report
+
+    out = _write_default_result(tmp_path / "root")
+    assert report.collect("ec", tmp_path / "root")                       # the default protocol is reported
+    config_path = out / "config.json"
+    config = json.loads(config_path.read_text())
+    config["probe_overrides"] = {"lr": 0.003}
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(report.ProbeOverrideResult, match="overrides of the task.yaml probe settings") as info:
+        report.collect("ec", tmp_path / "root")
+    assert str(config_path) in str(info.value)
+    # one overridden file among default ones refuses the whole collection
+    other = write_probe(tmp_path / "root", {**ec_metrics(MODEL, 1, 0.7)})
+    assert other != out
+    with pytest.raises(report.ProbeOverrideResult):
+        report.collect("ec", tmp_path / "root")
+
+
+def test_the_report_command_writes_no_table_when_a_result_has_probe_overrides(tmp_path):
+    from downstream import report
+
+    root = tmp_path / "root"
+    out = _write_default_result(root)
+    config = json.loads((out / "config.json").read_text())
+    config["probe_overrides"] = {"lr": 0.003}
+    (out / "config.json").write_text(json.dumps(config))
+    with pytest.raises(SystemExit, match="no report written: .*overrides"):
+        report.main(["--task", "ec", "--outputs-root", str(root)])
+    assert not (root / "downstream" / "ec" / "results.md").exists()
+    assert not (root / "downstream" / "ec" / "results.json").exists()

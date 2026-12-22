@@ -32,7 +32,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `LOG` | log name prefix; the file is `logs/<MonthYear>/<LOG>_<datetime>.log` (fast configs add `fast`) |
 | `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`) |
 | `SEED` | overrides the config seed (`--seed`) |
-| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that validates nothing against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)) |
+| `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that does not check the schedule, optimizer or position against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)); it refuses, before any data is opened or any record is written, a checkpoint whose corpus (presence and content digest of the exclusion manifest), `coconut_masked_geometry_hiding` or `protein_block_mlm_ratio_range` differs from the run's, and a checkpoint that names a manifest but recorded no digest |
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
 
@@ -144,7 +144,7 @@ make eval-counterfactual-coconut ... PLAN=1     # CPU check of every mode, no GP
 ```
 
 The sweep runs the four modes one after another on one GPU, detached. Each mode writes
-`<OUT_ROOT>/<mode>/metrics.json`; its `counterfactual.coconut` block holds top-1/top-3
+`<OUT_ROOT>/<mode>/metrics.json` (`OUT_ROOT` must not exist: a real run creates it before the first mode, a `PLAN=1` run only checks it); its `counterfactual.coconut` block holds top-1/top-3
 accuracy, cross-entropy, per-element recall and support, and `majority_baseline_top1`, the
 accuracy of always answering the most frequent element (carbon). `EVAL_CONFIG` selects the
 data split and masking protocol; use it for a checkpoint whose stored config names chunks that

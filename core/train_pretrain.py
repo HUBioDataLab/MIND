@@ -34,7 +34,7 @@ from core.pretraining_model import PretrainingESAModel, PretrainingConfig, creat
 from core.pretraining_config import check_yaml_keys, load_config_yaml
 from core.batch_statistics_callback import BatchStatisticsCallback
 from core.milestone_checkpoint import MilestoneCheckpoint
-from core.resume_checkpoint import ResumeCheckpoint
+from core.resume_checkpoint import ResumeCheckpoint, ResumeIdentityError, check_resume_identity
 from core.metrics.rna_per_atom_metrics_callback import PerAtomMetricsCallback
 from core.metrics.protein_per_atom_metrics_callback import ProteinPerAtomMetricsCallback
 from core.metrics.virtual_slot_diagnostics_callback import (
@@ -1038,6 +1038,9 @@ def train_universal_pretraining(
     writes ``resume-epoch-NNN.ckpt`` every k completed epochs and keeps the newest ``resume_keep``.
     """
 
+    if ckpt_path is not None:
+        check_resume_identity(ckpt_path, config)  # before any data is opened or any record is written
+
     print("🚀 Starting Universal Representation Pretraining")
     print("=" * 60)
     print(f"Dataset: {dataset_name}")
@@ -1094,6 +1097,9 @@ def train_universal_pretraining(
     # Create model
     print("🔄 Creating model...")
     model = PretrainingESAModel(config)
+    # Every checkpoint of this run records the corpus it was trained on; a resume checks it.
+    model.corpus_identity = {"manifest_present": exclusion_provenance is not None,
+                             "manifest_sha256": (exclusion_provenance or {}).get("sha256")}
     print(f"Parameters: {model.parameter_counts()}")
 
     # Custom callback for chunk-aware sampler epoch updates
@@ -1437,6 +1443,11 @@ def main():
 
     # Create config object
     config = create_pretraining_config(**config_dict)
+    if ckpt_path is not None:
+        try:
+            check_resume_identity(ckpt_path, config)  # before the output directory or any record is written
+        except ResumeIdentityError as error:
+            parser.error(str(error))
 
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)

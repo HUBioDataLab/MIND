@@ -26,11 +26,14 @@ class TrainResumeCliTest(unittest.TestCase):
                 "--output-dir",
                 str(output_dir),
             ]
+            # The placeholder file is no checkpoint; the resume identity gate has its own tests.
             with mock.patch.object(sys, "argv", argv), mock.patch.object(
-                train_pretrain, "train_universal_pretraining"
-            ) as training:
+                train_pretrain, "check_resume_identity"
+            ) as gate, mock.patch.object(train_pretrain, "train_universal_pretraining") as training:
                 training.return_value = (mock.sentinel.model, mock.sentinel.trainer)
                 train_pretrain.main()
+            gate.assert_called_once()
+            self.assertEqual(gate.call_args.args[0], str(checkpoint.resolve()))
 
             self.assertEqual(
                 training.call_args.kwargs["ckpt_path"], str(checkpoint.resolve())

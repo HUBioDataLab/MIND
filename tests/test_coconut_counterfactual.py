@@ -706,6 +706,71 @@ def test_plan_validates_the_command_without_running_or_writing(model_setup, caps
                  "--output-dir", str(setup["tmp"] / "other"), "--plan"])
 
 
+def _plan_args(setup, ckpt, out_name):
+    return ev.parse_args(["--ckpt", str(ckpt), "--split", "val", "--seed", "5", "--device", "cpu",
+                          "--output-dir", str(setup["tmp"] / out_name), "--domains", "coconut", "--plan"])
+
+
+def _damaged(setup, name, damage):
+    checkpoint = torch.load(setup["a"], map_location="cpu", weights_only=False)
+    damage(checkpoint)
+    path = setup["tmp"] / "ckpts" / name
+    torch.save(checkpoint, path)
+    return path
+
+
+def _weight_key(checkpoint):
+    return next(key for key, value in checkpoint["state_dict"].items() if value.dim() == 2)
+
+
+def test_plan_accepts_a_checkpoint_whose_weights_match_the_model(model_setup, capsys):
+    ev.plan_evaluation(_plan_args(model_setup, model_setup["a"], "planned_ok"))
+    assert "PLAN weights:" in capsys.readouterr().out
+    assert not (model_setup["tmp"] / "planned_ok").exists()
+
+
+def test_plan_refuses_a_checkpoint_without_a_state_dict(model_setup):
+    path = _damaged(model_setup, "no_state.ckpt", lambda c: c.pop("state_dict"))
+    with pytest.raises(ValueError, match="no 'state_dict'"):
+        ev.plan_evaluation(_plan_args(model_setup, path, "planned_a"))
+    path = _damaged(model_setup, "list_state.ckpt", lambda c: c.__setitem__("state_dict", []))
+    with pytest.raises(ValueError, match="must be a mapping"):
+        ev.plan_evaluation(_plan_args(model_setup, path, "planned_b"))
+    assert not (model_setup["tmp"] / "planned_a").exists() and not (model_setup["tmp"] / "planned_b").exists()
+
+
+def test_plan_refuses_a_missing_renamed_or_wrongly_shaped_weight(model_setup):
+    def drop(checkpoint):
+        del checkpoint["state_dict"][_weight_key(checkpoint)]
+
+    def rename(checkpoint):
+        key = _weight_key(checkpoint)
+        checkpoint["state_dict"]["renamed." + key] = checkpoint["state_dict"].pop(key)
+
+    def reshape(checkpoint):
+        key = _weight_key(checkpoint)
+        checkpoint["state_dict"][key] = torch.zeros(checkpoint["state_dict"][key].shape[0] + 1, 3)
+
+    def not_a_tensor(checkpoint):
+        checkpoint["state_dict"][_weight_key(checkpoint)] = [1.0]
+
+    # the layout normalisation of the real evaluation (on_load_checkpoint) already refuses some key sets itself
+    for name, damage, pattern in (("drop", drop, "does not match the model architecture.*missing key"),
+                                  ("rename", rename, "does not match the model architecture.*unexpected key"),
+                                  ("reshape", reshape, "shape differs"),
+                                  ("scalar", not_a_tensor, "not tensors")):
+        path = _damaged(model_setup, f"{name}.ckpt", damage)
+        with pytest.raises((ValueError, RuntimeError), match=pattern):
+            ev.plan_evaluation(_plan_args(model_setup, path, f"planned_{name}"))
+        assert not (model_setup["tmp"] / f"planned_{name}").exists()
+    # the real evaluation stops on the same checkpoints
+    path = _damaged(model_setup, "drop_real.ckpt", drop)
+    real = ev.parse_args(["--ckpt", str(path), "--split", "val", "--seed", "5", "--device", "cpu",
+                          "--output-dir", str(model_setup["tmp"] / "real_out"), "--domains", "coconut"])
+    with pytest.raises(RuntimeError):
+        ev.evaluate(real)
+
+
 def test_cli_accepts_the_coconut_modes(capsys):
     base = ["--ckpt", "x.ckpt", "--split", "val", "--seed", "0", "--output-dir", "/nonexistent/out"]
     for mode in MODES:

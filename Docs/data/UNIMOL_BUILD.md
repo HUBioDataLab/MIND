@@ -78,13 +78,17 @@ are supported.
 
 **The splits are disjoint as SMILES strings, not as chemical identities.** The split key is the SMILES string, so
 two strings that describe the same molecule (stereoisomers, tautomers, charge or salt forms, another atom
-order) are different keys and can sit in different splits. A key-level scan of a complete build (RDKit InChIKeys
-of its 13.17 million distinct built SMILES) found 239,149 full InChIKeys and 706,389 connectivity blocks (the
-first 14 characters of the InChIKey) that occur in the train split and in the validation or test split. The
-same SMILES string never occurs in two splits. The UniMol part of an internal validation or test loss therefore
+order) are different keys and can sit in different splits. A key-level scan of a built corpus (RDKit InChIKeys
+of its distinct built SMILES) finds full InChIKeys and connectivity blocks (the first 14 characters of the
+InChIKey) that occur in the train split and in the validation or test split; the counts depend on the build
+and on which graphs were removed before the scan (for example by a corpus exclusion manifest), so they are not
+quoted here and must be re-measured for the build in use. The same SMILES string never occurs in two splits.
+The UniMol part of an internal validation or test loss therefore
 measures molecules whose SMILES string was not seen in training; it must not be read as a loss on chemically
 unseen molecules or as evidence of generalisation to unseen molecules. A split that is disjoint by InChIKey
-needs the group key changed to a canonical identity and a new build under a new prefix.
+needs the group key changed to a canonical identity and a new build under a new prefix. `CORPUS=clean` removes the
+graphs of an exclusion manifest (downstream validation and test molecules) from every split; it does not remove this
+overlap between the internal train and validation or test splits.
 
 ## Books and provenance
 

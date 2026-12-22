@@ -22,6 +22,7 @@ HONOURING = {
     "check-epoch-plan": ["CONFIG=m"],
     "eval-pretrain": ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "OUT=o"],
     "eval-counterfactual": ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "OUT_ROOT=o", "CF_MODES=none masked_pos_noise"],
+    "eval-counterfactual-coconut": ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "OUT_ROOT=o", "CF_MODES_COCONUT=none"],
 }
 
 
@@ -31,6 +32,13 @@ def _run(target, *args, extra_env=None):
     env.update(extra_env or {})
     return subprocess.run(["make", "--no-print-directory", "-n", "_LOG_DATETIME=T0", target, *args], cwd=REPO,
                           env=env, capture_output=True, text=True)
+
+
+def _make_for_real(target, *args):
+    env = {k: v for k, v in os.environ.items() if k not in SETTINGS}
+    env["XDG_CONFIG_HOME"] = "/nonexistent"
+    return subprocess.run(["make", "--no-print-directory", "_LOG_DATETIME=T0", target, *args], cwd=REPO, env=env,
+                          capture_output=True, text=True)
 
 
 def _plan(target, *args, extra_env=None):
@@ -122,7 +130,8 @@ def test_unknown_corpus_value_is_refused(value, manifest):
 @no_local_mk
 @pytest.mark.parametrize("target,args", [("scale-run", ["SIZE=30m", "SEED=1", "LR=0.1", "EPOCHS=1"]),
                                          ("scale-pilot", ["SIZE=30m", "SEED=1", "EPOCHS=1", "LRS=0.1", "GPUS=0"]),
-                                         ("bench-steps", ["GPU=0", "REPORT=r", "OUT=o"])])
+                                         ("bench-steps", ["GPU=0", "REPORT=r", "OUT=o"]),
+                                         ("seen-counts", ["OUT=o"])])
 def test_targets_that_cannot_honour_clean_refuse_it(target, args, manifest):
     assert "--corpus-exclusions" not in _plan(target, *args)
     result = _run(target, *args, "CORPUS=clean", f"CORPUS_MANIFEST={manifest}")
@@ -133,6 +142,78 @@ def test_targets_that_cannot_honour_clean_refuse_it(target, args, manifest):
 @no_local_mk
 def test_unrelated_targets_ignore_the_switch():
     assert _plan("ds-status", "CORPUS=whatever") == _plan("ds-status")
+
+
+DS_RUN = ["MODEL=snap", "GPU=0"]
+
+
+@no_local_mk
+@pytest.mark.parametrize("modes", [None, "none", "none masked_pos_noise esa_edges_shuffle"])
+@pytest.mark.parametrize("plan", [False, True])
+def test_ds_run_counterfactual_refuses_clean_before_anything_starts(modes, plan, manifest):
+    args = [*DS_RUN, "COUNTERFACTUAL=1", *([f"CF_MODES={modes}"] if modes else []), *(["PLAN=1"] if plan else [])]
+    for extra in (["CORPUS=clean", f"CORPUS_MANIFEST={manifest}"], ["CORPUS=clean"]):
+        result = _run("ds-run", *args, *extra)
+        assert result.returncode != 0
+        assert "CORPUS=clean is not supported by ds-run COUNTERFACTUAL=1" in result.stderr
+        assert result.stdout == ""
+
+
+@no_local_mk
+def test_ds_run_counterfactual_with_current_is_unchanged_and_plain_ds_run_ignores_clean(manifest):
+    cf = [*DS_RUN, "COUNTERFACTUAL=1", "CF_MODES=none masked_pos_noise"]
+    default = _plan("ds-run", *cf)
+    assert _plan("ds-run", *cf, "CORPUS=current") == default
+    assert "--counterfactual" in default
+    # Downstream-only ds-run reads no pretraining corpus: the switch stays ignored there.
+    assert _plan("ds-run", *DS_RUN, "CORPUS=clean", f"CORPUS_MANIFEST={manifest}") == _plan("ds-run", *DS_RUN)
+    assert _plan("ds-run", *DS_RUN, "COUNTERFACTUAL=0", "CORPUS=clean") == _plan("ds-run", *DS_RUN, "COUNTERFACTUAL=0")
+
+
+CF_TARGETS = {
+    "eval-counterfactual": ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "CF_MODES=none masked_pos_noise"],
+    "eval-counterfactual-coconut": ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "CF_MODES_COCONUT=none coconut_geometry_hidden"],
+}
+
+
+def _root_guard_lines(target, root, *extra):
+    """The recipe lines that reserve or check OUT_ROOT (``make -n`` prints them without running them)."""
+    lines = _plan(target, *CF_TARGETS[target], f"OUT_ROOT={root}", *extra).splitlines()
+    return [line for line in lines if "OUT_ROOT exists" in line]
+
+
+@no_local_mk
+@pytest.mark.parametrize("target", CF_TARGETS)
+def test_counterfactual_sweeps_reserve_a_new_out_root_atomically_and_refuse_an_existing_one(target, tmp_path):
+    root = tmp_path / "sweep"
+    guard, = _root_guard_lines(target, root)
+    assert guard.startswith("mkdir -p") and guard.count('{ mkdir "') == 1  # parents with -p, the root with one plain mkdir
+    first = subprocess.run(["bash", "-c", guard], capture_output=True, text=True)
+    assert first.returncode == 0 and root.is_dir() and list(root.iterdir()) == []
+    second = subprocess.run(["bash", "-c", guard], capture_output=True, text=True)
+    assert second.returncode == 1 and f"OUT_ROOT exists or cannot be created: {root}" in second.stdout
+    (root / "mark").write_text("another run")
+    third = subprocess.run(["bash", "-c", guard], capture_output=True, text=True)
+    assert third.returncode == 1 and (root / "mark").read_text() == "another run"
+
+
+@no_local_mk
+def test_the_coconut_plan_run_checks_the_root_with_the_same_guard_and_creates_nothing(tmp_path):
+    ckpt = tmp_path / "c.ckpt"
+    ckpt.write_bytes(b"x")
+    args = ["GPU=0", f"CKPT={ckpt}", "SPLIT=test", "CF_MODES_COCONUT=none", "PLAN=1"]
+    fresh = tmp_path / "fresh"
+    guard, = _root_guard_lines("eval-counterfactual-coconut", fresh, "PLAN=1", f"CKPT={ckpt}")
+    assert guard.startswith("test ! -e") and "mkdir" not in guard
+    assert not fresh.exists()  # make -n ran nothing
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    refused = _make_for_real("eval-counterfactual-coconut", *args, f"OUT_ROOT={existing}")
+    assert refused.returncode != 0 and f"OUT_ROOT exists: {existing}" in refused.stdout + refused.stderr
+    assert "=== counterfactual" not in refused.stdout          # stopped before the evaluator ran
+    created = _make_for_real("eval-counterfactual-coconut", *args, f"OUT_ROOT={fresh}")
+    assert "=== counterfactual none" in created.stdout           # the guard passed; the evaluator then rejects the fake checkpoint
+    assert not fresh.exists()                                    # a plan run never creates the root
 
 
 def test_help_lists_the_switch():
@@ -164,3 +245,14 @@ def test_check_epoch_plan_passes_the_manifest_into_the_multi_domain_config(capsy
         with mock.patch.object(sys, "argv", base + ["--corpus-exclusions", "/m.json"]):
             assert check_epoch_plan.main() == 0
         assert seen["value"] == "/m.json"
+
+
+@no_local_mk
+def test_the_coconut_counterfactual_sweep_applies_the_manifest_inside_its_mode_loop_and_in_its_plan_run(manifest):
+    modes = ["CF_MODES_COCONUT=none coconut_geometry_hidden"]
+    args = ["GPU=0", "CKPT=c.ckpt", "SPLIT=test", "OUT_ROOT=o", *modes]
+    flag = f'--corpus-exclusions "{manifest}"'
+    assert _plan("eval-counterfactual-coconut", *args, "CORPUS=clean", f"CORPUS_MANIFEST={manifest}").count(flag) == 1  # one shell loop over all modes
+    plan = _plan("eval-counterfactual-coconut", *args, "PLAN=1", "CORPUS=clean", f"CORPUS_MANIFEST={manifest}")
+    assert plan.count(flag) == 1 and "--plan" in plan and "coconut_geometry_hidden" in plan
+    assert "--corpus-exclusions" not in _plan("eval-counterfactual-coconut", *args, "PLAN=1")

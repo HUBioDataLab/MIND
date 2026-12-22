@@ -2151,6 +2151,61 @@ def test_wait_ready_still_returns_the_state_of_a_live_driver_beyond_the_pre_stag
         "state": phase, "driver_pid": os.getpid()}
 
 
+def _record_driver(request, **changes):
+    """driver.json of the live test process, as a driver would have recorded it, with some fields changed."""
+    record = {**scaling.process_record(os.getpid()), **changes}
+    scaling.write_json_atomic(request.files.driver_json, record)
+    return record
+
+
+def test_wait_ready_accepts_a_live_driver_whose_recorded_identity_matches(env):
+    request = _bound_run(env)
+    _record_driver(request)
+    scaling.write_json_atomic(request.files.state_json, {"state": "training", "driver_pid": os.getpid()})
+    assert scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01)["state"] == "training"
+
+
+@pytest.mark.parametrize("changes, wording", [
+    ({"start_ticks": scaling.process_record(os.getpid())["start_ticks"] - 1}, "started at tick"),
+    ({"argv": ["another", "command"]}, "argv"),
+])
+def test_wait_ready_fails_when_the_pid_is_not_the_recorded_driver(env, changes, wording):
+    request = _bound_run(env)
+    _record_driver(request, **changes)
+    scaling.write_json_atomic(request.files.state_json, {"state": "training", "driver_pid": os.getpid()})
+    state = scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01)
+    assert state["state"] == "failed" and "not the recorded driver" in state["reason"] and wording in state["reason"]
+    assert "'training'" in state["reason"]
+
+
+def test_wait_ready_fails_for_a_reused_pid_that_never_recorded_a_state(env):
+    request = _bound_run(env)
+    _record_driver(request, start_ticks=scaling.process_record(os.getpid())["start_ticks"] - 1)
+    state = scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01)
+    assert state["state"] == "failed" and "not the recorded driver" in state["reason"]
+
+
+def test_wait_ready_ignores_the_driver_record_of_another_pid_and_of_an_ended_driver(env):
+    request = _bound_run(env)
+    scaling.write_json_atomic(request.files.state_json, {"state": "training", "driver_pid": os.getpid()})
+    stale = scaling.process_record(os.getpid())
+    for record in ({**stale, "pid": stale["pid"] + 1, "start_ticks": 1}, {**stale, "start_ticks": 1, "ended_utc": "t"}):
+        scaling.write_json_atomic(request.files.driver_json, record)
+        assert scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01)["state"] == "training"
+
+
+def test_wait_ready_reports_no_host_view_as_unverified_and_not_as_failed(env, capsys):
+    request = _bound_run(env)
+    _record_driver(request, pid_namespace="pid:[1]")             # recorded where this host's process table is not seen
+    scaling.write_json_atomic(request.files.state_json, {"state": "training", "driver_pid": os.getpid()})
+    state = scaling.wait_ready(request.files, os.getpid(), timeout=5, poll=0.01)
+    assert state["state"] == "unverified" and "PID namespace" in state["reason"]
+    check = env.preflight(request)
+    assert scaling.launch(request, check, env.commands, spawn=lambda argv, log: os.getpid(), ready_timeout=1) == 0
+    out = capsys.readouterr().out
+    assert "UNVERIFIED" in out and "Running:" not in out and "FAILED" not in out
+
+
 @pytest.mark.parametrize("final", ["done", "failed"])
 def test_wait_ready_still_returns_the_terminal_state_of_a_dead_driver(env, final):
     request = _bound_run(env)

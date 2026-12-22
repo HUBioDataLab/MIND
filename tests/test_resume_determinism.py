@@ -318,3 +318,169 @@ def test_inspection_refuses_a_change_of_the_coconut_geometry_hiding_in_either_di
     # the same setting, written explicitly or left out, is no difference at all
     explicit_off = {**runs["values"], "coconut_masked_geometry_hiding": {"enabled": False, "bond_drop_max": 0.0}}
     assert _inspect(runs, boundary, expected_values=explicit_off).hard == []
+
+
+# -- corpus identity and objective guards of a resume ------------------------------------------------------------
+
+def _manifest_file(path, ids=("a",), note=None):
+    body = {"schema": "mind_corpus_exclusions_v1", "domains": {"protein": {"mol_ids": list(ids)}}}
+    if note is not None:
+        body["note"] = note
+    path.write_text(json.dumps(body))
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _with_manifest(values, path):
+    return {**values, "multi_domain": {**values["multi_domain"], "corpus_exclusions": None if path is None else str(path)}}
+
+
+def _edited_checkpoint(runs, tmp_path, name, *, identity="keep", config_updates=None, drop_identity=False):
+    checkpoint = torch.load(runs["tmp"] / f"kept_{rc.resume_name(1)}", map_location="cpu", weights_only=False)
+    if identity != "keep":
+        checkpoint[rc.CORPUS_IDENTITY_KEY] = identity
+    if drop_identity:
+        checkpoint.pop(rc.CORPUS_IDENTITY_KEY)
+    checkpoint["hyper_parameters"]["config"] = {**checkpoint["hyper_parameters"]["config"], **(config_updates or {})}
+    path = tmp_path / name
+    torch.save(checkpoint, path)
+    return path
+
+
+def _gate(runs, path, values):
+    return rc.check_resume_identity(path, create_pretraining_config(**values))
+
+
+def test_every_checkpoint_of_the_trainer_records_the_corpus_it_was_trained_on(runs):
+    checkpoint = torch.load(runs["tmp"] / f"kept_{rc.resume_name(1)}", map_location="cpu", weights_only=False)
+    assert checkpoint[rc.CORPUS_IDENTITY_KEY] == {"manifest_present": False, "manifest_sha256": None}
+    last = torch.load(runs["tmp"] / "kept_last.ckpt", map_location="cpu", weights_only=False)
+    assert last[rc.CORPUS_IDENTITY_KEY] == checkpoint[rc.CORPUS_IDENTITY_KEY]
+
+
+def test_resume_gate_accepts_the_runs_own_corpus_and_refuses_a_change_of_manifest_presence(runs, tmp_path):
+    values = runs["values"]
+    unfiltered = runs["tmp"] / f"kept_{rc.resume_name(1)}"
+    _gate(runs, unfiltered, values)                                      # current -> current
+    manifest, digest = _manifest_file(tmp_path / "m.json")
+    with pytest.raises(rc.ResumeIdentityError, match="without an exclusion manifest, the requested run uses it with"):
+        _gate(runs, unfiltered, _with_manifest(values, manifest))        # current -> clean
+    clean = _edited_checkpoint(runs, tmp_path, "clean.ckpt",
+                               identity={"manifest_present": True, "manifest_sha256": digest})
+    _gate(runs, clean, _with_manifest(values, manifest))                 # clean -> same clean
+    with pytest.raises(rc.ResumeIdentityError, match="with an exclusion manifest .* the requested run uses it without"):
+        _gate(runs, clean, values)                                       # clean -> current
+
+
+def test_resume_gate_compares_manifest_content_not_the_path(runs, tmp_path):
+    values = runs["values"]
+    manifest, digest = _manifest_file(tmp_path / "m.json", ids=("a",))
+    clean = _edited_checkpoint(runs, tmp_path, "clean.ckpt",
+                               identity={"manifest_present": True, "manifest_sha256": digest},
+                               config_updates={"multi_domain": _with_manifest(values, manifest)["multi_domain"]})
+    moved = tmp_path / "elsewhere"
+    moved.mkdir()
+    same_bytes = moved / "renamed.json"
+    same_bytes.write_bytes(manifest.read_bytes())
+    _gate(runs, clean, _with_manifest(values, same_bytes))               # same bytes at another path: accepted
+    other, other_digest = _manifest_file(moved / "other.json", ids=("b",))
+    with pytest.raises(rc.ResumeIdentityError, match=f"sha256 {digest}.*sha256 {other_digest}"):
+        _gate(runs, clean, _with_manifest(values, other))                # two valid manifests
+    manifest.write_text(manifest.read_text() + "\n")                     # the same path, other bytes
+    with pytest.raises(rc.ResumeIdentityError, match="exclusion manifest of sha256"):
+        _gate(runs, clean, _with_manifest(values, manifest))
+    with pytest.raises(rc.ResumeIdentityError, match="cannot be used"):
+        _gate(runs, clean, _with_manifest(values, tmp_path / "absent.json"))
+
+
+def test_legacy_checkpoints_without_a_digest_are_accepted_only_without_a_manifest(runs, tmp_path):
+    values = runs["values"]
+    manifest, digest = _manifest_file(tmp_path / "m.json")
+    legacy_plain = _edited_checkpoint(runs, tmp_path, "legacy_plain.ckpt", drop_identity=True)
+    _gate(runs, legacy_plain, values)                                    # never filtered: current -> current
+    with pytest.raises(rc.ResumeIdentityError, match="without an exclusion manifest, the requested run uses it with"):
+        _gate(runs, legacy_plain, _with_manifest(values, manifest))
+    legacy_clean = _edited_checkpoint(runs, tmp_path, "legacy_clean.ckpt", drop_identity=True,
+                                      config_updates={"multi_domain": _with_manifest(values, manifest)["multi_domain"]})
+    for requested in (values, _with_manifest(values, manifest)):         # no silent trust, not even for the same path
+        with pytest.raises(rc.ResumeIdentityError, match="written before the corpus manifest digest was recorded"):
+            _gate(runs, legacy_clean, requested)
+    for record in ({"manifest_present": True}, {"manifest_present": False, "manifest_sha256": digest},
+                   {"manifest_present": True, "manifest_sha256": "xyz"}, "garbage"):
+        bad = _edited_checkpoint(runs, tmp_path, "bad.ckpt", identity=record)
+        with pytest.raises(rc.ResumeIdentityError, match="malformed"):
+            _gate(runs, bad, values)
+
+
+def test_ratio_range_is_a_two_sided_hard_invariant_with_null_equal_to_absent(runs, tmp_path):
+    values = runs["values"]
+    ranged = {**values, "protein_block_mlm_ratio_range": [0.15, 0.5]}
+    off = runs["tmp"] / f"kept_{rc.resume_name(1)}"
+    with_range = _edited_checkpoint(runs, tmp_path, "range.ckpt", config_updates={"protein_block_mlm_ratio_range": (0.15, 0.5)})
+    _gate(runs, off, {**values, "protein_block_mlm_ratio_range": None})   # null == absent == null
+    _gate(runs, with_range, ranged)                                        # the same range
+    _gate(runs, with_range, {**values, "protein_block_mlm_ratio_range": (0.15, 0.5)})
+    for path, requested in ((off, ranged), (with_range, values), (with_range, {**values, "protein_block_mlm_ratio_range": [0.2, 0.5]})):
+        with pytest.raises(rc.ResumeIdentityError, match="protein_block_mlm_ratio_range"):
+            _gate(runs, path, requested)
+    absent_key = _edited_checkpoint(runs, tmp_path, "absent.ckpt")
+    config = torch.load(absent_key, map_location="cpu", weights_only=False)
+    config["hyper_parameters"]["config"].pop("protein_block_mlm_ratio_range")
+    torch.save(config, absent_key)
+    _gate(runs, absent_key, values)                                        # an older checkpoint without the key
+    with pytest.raises(rc.ResumeIdentityError, match="protein_block_mlm_ratio_range"):
+        _gate(runs, absent_key, ranged)
+    # the scaling inspection reports the same difference as a hard problem
+    assert any("protein_block_mlm_ratio_range" in p for p in _inspect(runs, off, expected_values=ranged).hard)
+    assert _inspect(runs, off, expected_values={**values, "protein_block_mlm_ratio_range": None}).hard == []
+
+
+def test_the_hiding_guard_also_holds_on_the_plain_resume_path(runs, tmp_path):
+    values = runs["values"]
+    trained = {"enabled": True, "bond_drop_max": 0.0}
+    hiding = _edited_checkpoint(runs, tmp_path, "hiding.ckpt", config_updates={"coconut_masked_geometry_hiding": trained})
+    _gate(runs, hiding, {**values, "coconut_masked_geometry_hiding": trained})
+    for requested in (values, {**values, "coconut_masked_geometry_hiding": {"enabled": True, "bond_drop_max": 0.5}}):
+        with pytest.raises(rc.ResumeIdentityError, match="coconut_masked_geometry_hiding"):
+            _gate(runs, hiding, requested)
+    with pytest.raises(rc.ResumeIdentityError, match="coconut_masked_geometry_hiding"):
+        _gate(runs, runs["tmp"] / f"kept_{rc.resume_name(1)}", {**values, "coconut_masked_geometry_hiding": trained})
+
+
+def test_the_scaling_inspection_uses_the_corpus_gate_and_ignores_a_moved_manifest_path(runs, tmp_path):
+    values = runs["values"]
+    manifest, digest = _manifest_file(tmp_path / "m.json")
+    unfiltered = runs["tmp"] / f"kept_{rc.resume_name(1)}"
+    assert any("cannot change in the middle of a run" in p
+               for p in _inspect(runs, unfiltered, expected_values=_with_manifest(values, manifest)).hard)
+    clean = _edited_checkpoint(runs, tmp_path, "clean.ckpt", identity={"manifest_present": True, "manifest_sha256": digest},
+                               config_updates={"multi_domain": _with_manifest(values, manifest)["multi_domain"]})
+    moved = tmp_path / "moved.json"
+    moved.write_bytes(manifest.read_bytes())
+    source = _inspect(runs, clean, expected_values=_with_manifest(values, moved))
+    assert source.hard == [] and "config" not in source.soft            # same content: neither hard nor a soft path diff
+    assert any("cannot change" in p for p in _inspect(runs, clean).hard)
+
+
+def test_the_plain_trainer_resume_is_refused_before_data_or_provenance_is_touched(runs, tmp_path, monkeypatch):
+    values = runs["values"]
+    manifest, _ = _manifest_file(tmp_path / "m.json")
+    boundary = runs["tmp"] / f"kept_{rc.resume_name(1)}"
+    out = tmp_path / "refused_run"
+
+    def opened(*args, **kwargs):
+        raise AssertionError("the dataset was opened before the resume gate refused")
+    monkeypatch.setattr(tp, "load_universal_dataset", opened)
+    with pytest.raises(rc.ResumeIdentityError, match="exclusion manifest"):
+        tp.train_universal_pretraining(create_pretraining_config(**_with_manifest(values, manifest)), "PDB", "",
+                                       str(out), "p", "r", ckpt_path=str(boundary))
+    assert not out.exists()
+    # make train CKPT=...: main() refuses it before the output directory and the process record exist
+    config_path = tmp_path / "config.yaml"
+    import yaml
+    config_path.write_text(yaml.safe_dump(values))
+    monkeypatch.setattr(tp, "train_universal_pretraining", opened)
+    monkeypatch.setattr("sys.argv", ["train_pretrain", "--config-yaml-path", str(config_path), "--output-dir", str(out),
+                                     "--ckpt-path", str(boundary), "--corpus-exclusions", str(manifest)])
+    with pytest.raises(SystemExit) as excinfo:
+        tp.main()
+    assert excinfo.value.code == 2 and not out.exists()

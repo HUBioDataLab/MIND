@@ -19,6 +19,7 @@ from esa.masked_layers import ESA
 from esa.mlp_utils import SmallMLP
 # Sub-module imports
 from core.pretraining_config import PretrainingConfig, create_pretraining_config
+from core.resume_checkpoint import CORPUS_IDENTITY_KEY
 from core.block_masking import legacy_oxt_eligible_node_mask, select_whole_blocks
 from core.masked_coordinate_corruption import apply_masked_slot_template_
 from core.masked_slot_mapping import flatten_pos_codes
@@ -444,6 +445,12 @@ class PretrainingESAModel(pl.LightningModule):
 
         if self.config.apply_attention_on == "node":
             self.config.is_node_task = True
+
+    def on_save_checkpoint(self, checkpoint):
+        # Set by the trainer once the corpus is open; absent for models built without a dataset.
+        identity = getattr(self, "corpus_identity", None)
+        if identity is not None:
+            checkpoint[CORPUS_IDENTITY_KEY] = dict(identity)
 
     def on_load_checkpoint(self, checkpoint):
         if self.equivariant_effective:

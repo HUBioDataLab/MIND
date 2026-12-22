@@ -32,6 +32,9 @@ The downstream molecule table is the reference of both molecule sections. The ge
 a table that does not cover every active downstream task with a small-molecule side (see
 ``check_downstream_task_coverage``) and records the covered scope in the manifest.
 
+The manifest is bound to the chunk metadata (and, for UniMol, the build manifest and plan) it was generated for: a
+changed or rebuilt corpus requires regenerating the manifest, and the loader refuses a manifest of another build.
+
 Chunk metadata is read (never the chunk tensors) to map each id to the string the loader
 sees and to count the corpus. Chunk directories follow the loader rule
 ``<prefix>_<split>_chunk_*``. The output is deterministic for identical inputs and

@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import uuid
 from collections import defaultdict
@@ -840,6 +841,13 @@ def flatten_eval(eval_dir: Path, catalog: dict, outputs_root: Optional[Path]) ->
             raise ValueError(f"{where}: provenance.coconut_masked_geometry_hiding has no 'effective' mapping")
         if coconut_hiding["effective"].get("enabled"):  # a disabled condition equals one without the key
             settings["coconut_masked_geometry_hiding"] = coconut_hiding["effective"]
+    exclusions = prov.get("corpus_exclusions")
+    if exclusions is not None:  # recorded as null without a manifest; the content digest, never the path, is the identity
+        digest = exclusions.get("sha256") if isinstance(exclusions, dict) else None
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"{where}: provenance.corpus_exclusions has no 64-hex content 'sha256' of the manifest "
+                             f"(found {digest!r}); the exclusion cannot be told apart from the unfiltered corpus")
+        settings["corpus_exclusions_sha256"] = digest
     base = {
         "schema_version": SCHEMA_VERSION, "model_key": card["name"] if card else f"ckpt_sha256:{sha[:12]}",
         "model_kind": "mind", "model_sha256": sha, "hf_revision": None, "hf_model": None,

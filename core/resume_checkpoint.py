@@ -39,9 +39,12 @@ OPERATIONAL_FIELDS = frozenset({
 ARCHITECTURE_FIELDS = ("graph_dim", "hidden_dims", "num_heads", "mlp_hidden_size", "layer_types", "num_mlp_layers",
                        "mlp_type", "norm_type", "use_mlps", "pre_or_post", "apply_attention_on",
                        "use_equivariant_features")
-# Config fields that change what the model sees as input; a change between the saved and the requested config would
-# continue the same weights on another task, so it refuses the resume (the generic config difference is soft).
-HARD_CONFIG_FIELDS = ("coconut_masked_geometry_hiding",)
+# Config fields that change what the model sees as input or what the objective draws; a change between the saved and the
+# requested config would continue the same weights on another task, so it refuses the resume (the generic config
+# difference is soft). Values are compared after normalisation: an absent key and an explicit "off" are equal.
+HARD_CONFIG_FIELDS = ("coconut_masked_geometry_hiding", "protein_block_mlm_ratio_range")
+# Top-level checkpoint key holding the corpus identity of the run that wrote it (see ``corpus_resume_problems``).
+CORPUS_IDENTITY_KEY = "corpus_identity"
 SOFT_CHECKS = ("seed", "schedule_length", "config")
 REQUIRED_KEYS = ("state_dict", "optimizer_states", "lr_schedulers", "loops", "hyper_parameters", "epoch",
                  "global_step")
@@ -281,6 +284,115 @@ def _short(value) -> str:
     return text if len(text) <= 60 else text[:57] + "..."
 
 
+def corpus_identity_record(manifest) -> dict:
+    """Identity of the exclusion manifest a run trains on: presence and the sha256 of its bytes (never its path)."""
+    return {"manifest_present": manifest is not None,
+            "manifest_sha256": getattr(manifest, "sha256", None)}
+
+
+def _saved_corpus_identity(checkpoint) -> tuple[Optional[dict], list]:
+    """``(identity, problems)`` of the corpus a checkpoint was trained on.
+
+    New checkpoints carry ``CORPUS_IDENTITY_KEY``. An older checkpoint carries none: without a manifest path in its
+    config it was trained on the unfiltered corpus; with one, the content of the manifest it used was never recorded,
+    so its corpus cannot be verified and the resume is refused (start a new run).
+    """
+    record = checkpoint.get(CORPUS_IDENTITY_KEY)
+    if record is not None:
+        present = record.get("manifest_present") if isinstance(record, dict) else None
+        digest = record.get("manifest_sha256") if isinstance(record, dict) else None
+        well_formed = (digest is None if present is False else
+                       isinstance(digest, str) and len(digest) == 64 and set(digest) <= set("0123456789abcdef")
+                       if present is True else False)
+        if not well_formed:
+            return None, [f"the corpus identity recorded in the checkpoint is malformed: {record!r}"]
+        return record, []
+    hparams = checkpoint.get("hyper_parameters") or {}
+    config = hparams.get("config", hparams)
+    path = ((config.get("multi_domain") if isinstance(config, dict) else None) or {}).get("corpus_exclusions")
+    if path is None:
+        return corpus_identity_record(None), []
+    return None, [f"the checkpoint was written before the corpus manifest digest was recorded and names the manifest "
+                  f"{path!r}; the corpus it was trained on cannot be verified, so it cannot be continued (start a new "
+                  "run; the corpus_exclusions.json of the original run directory records that run's digest)"]
+
+
+def corpus_resume_problems(checkpoint, expected_multi_domain) -> list:
+    """Why the corpus of the run that would continue differs from the checkpoint's corpus (empty: the same).
+
+    Compared are the presence of an exclusion manifest and the sha256 of its content: a clean run and a current run, or
+    two different manifests, never continue each other. The manifest path is no identity: the same content at another
+    path is the same corpus.
+    """
+    from data_loading.corpus_exclusions import corpus_exclusions_from_config_value
+
+    saved, problems = _saved_corpus_identity(checkpoint)
+    try:
+        current = corpus_identity_record(corpus_exclusions_from_config_value(
+            (expected_multi_domain or {}).get("corpus_exclusions")))
+    except Exception as exc:  # noqa: BLE001 - an unreadable manifest refuses the resume
+        problems.append(f"the corpus exclusion manifest of the requested config cannot be used: "
+                        f"{type(exc).__name__}: {exc}")
+        return problems
+    if saved is None:
+        return problems
+    if saved["manifest_present"] != current["manifest_present"]:
+        names = {True: "with an exclusion manifest (clean corpus)", False: "without an exclusion manifest"}
+        problems.append(f"the checkpoint was trained {names[saved['manifest_present']]}, the requested run uses it "
+                        f"{names[current['manifest_present']]}; the training corpus cannot change in the middle of a run")
+    elif saved["manifest_sha256"] != current["manifest_sha256"]:
+        problems.append(f"the checkpoint was trained with the exclusion manifest of sha256 {saved['manifest_sha256']}, "
+                        f"the requested run uses sha256 {current['manifest_sha256']}; the training corpus cannot "
+                        "change in the middle of a run")
+    return problems
+
+
+def hard_config_problems(found, expected) -> list:
+    """The ``HARD_CONFIG_FIELDS`` that differ between two normalised configs."""
+    changed = [f"{name} {_short(getattr(found, name, None))} (selected config {_short(getattr(expected, name, None))})"
+               for name in HARD_CONFIG_FIELDS if getattr(found, name, None) != getattr(expected, name, None)]
+    return (["the model input or objective differs and cannot be changed in the middle of a run: " + "; ".join(changed)]
+            if changed else [])
+
+
+class ResumeIdentityError(ValueError):
+    """The checkpoint of a plain resume belongs to another corpus or another model input or objective."""
+
+
+def check_resume_identity(path, config) -> None:
+    """Refuse a resume whose corpus, hiding or mask-range setting differs from the checkpoint's (raises).
+
+    This is the gate of the plain trainer resume (``--ckpt-path``), run before any data is opened or written; the
+    scaling inspection applies the same checks. A checkpoint without a nested config (legacy layout) holds none of the
+    guarded settings, so its values count as off.
+    """
+    from core.pretraining_config import create_pretraining_config
+
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except Exception as exc:  # noqa: BLE001 - an unreadable file refuses the resume
+        raise ResumeIdentityError(f"{path} cannot be loaded: {type(exc).__name__}: {exc}") from exc
+    hparams = checkpoint.get("hyper_parameters") if isinstance(checkpoint, dict) else None
+    if not isinstance(hparams, dict):
+        raise ResumeIdentityError(f"{path} is not a Lightning checkpoint with hyper_parameters; cannot resume")
+    try:
+        found = create_pretraining_config(**(hparams["config"] if "config" in hparams else {}))
+    except Exception as exc:  # noqa: BLE001 - a saved config that no longer builds refuses the resume
+        raise ResumeIdentityError(f"the config saved in {path} does not build with this code: "
+                                  f"{type(exc).__name__}: {exc}") from exc
+    problems = hard_config_problems(found, config) + corpus_resume_problems(
+        checkpoint, getattr(config, "multi_domain", None))
+    if problems:
+        raise ResumeIdentityError(f"cannot resume from {path}: " + " | ".join(problems))
+
+
+def _soft_comparable(name, value):
+    """A config value without the manifest path: the content digest, not the path, is the corpus identity."""
+    if name == "multi_domain" and isinstance(value, dict) and "corpus_exclusions" in value:
+        return {key: item for key, item in value.items() if key != "corpus_exclusions"}
+    return value
+
+
 def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: dict, batches_per_epoch: int,
                               seed: int, lr: float, epochs: int, milestones=()) -> ResumeSource:
     """Load ``path`` on the CPU and check it against the run that would continue from it.
@@ -326,10 +438,8 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
             for name in ARCHITECTURE_FIELDS if getattr(found, name, None) != getattr(expected, name, None)]
     if arch:
         source.hard.append("architecture differs: " + "; ".join(arch))
-    changed = [f"{name} {_short(getattr(found, name, None))} (selected config {_short(getattr(expected, name, None))})"
-               for name in HARD_CONFIG_FIELDS if getattr(found, name, None) != getattr(expected, name, None)]
-    if changed:
-        source.hard.append("the model input differs and cannot be changed in the middle of a run: " + "; ".join(changed))
+    source.hard += hard_config_problems(found, expected)
+    source.hard += corpus_resume_problems(checkpoint, getattr(expected, "multi_domain", None))
     shapes, counts, parameters = _model_layout(expected)
     saved = {key: tuple(value.shape) for key, value in checkpoint["state_dict"].items()}
     if saved != shapes:
@@ -400,10 +510,12 @@ def inspect_resume_checkpoint(path, *, expected_values: dict, expected_counts: d
             f"({before:.6g}) and the new schedule ({after:.6g} at this step) applies from the second update")
     differing = sorted(name for name, value in vars(expected).items()
                        if name not in OPERATIONAL_FIELDS and name not in ARCHITECTURE_FIELDS
-                       and name not in HARD_CONFIG_FIELDS and getattr(found, name, None) != value)
+                       and name not in HARD_CONFIG_FIELDS
+                       and _soft_comparable(name, getattr(found, name, None)) != _soft_comparable(name, value))
     if differing:
         source.soft["config"] = "the saved config differs from the selected one in: " + "; ".join(
-            f"{name} {_short(getattr(found, name, None))} -> {_short(getattr(expected, name))}"
+            f"{name} {_short(_soft_comparable(name, getattr(found, name, None)))} -> "
+            f"{_short(_soft_comparable(name, getattr(expected, name)))}"
             for name in differing[:8]) + (f" (+{len(differing) - 8} more)" if len(differing) > 8 else "")
     state = (checkpoint.get("callbacks") or {}).get(STATE_KEY) or {}
     source.rng_state = "rng" in state and state.get("global_step") == source.global_step

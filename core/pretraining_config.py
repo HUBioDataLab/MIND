@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -227,6 +229,38 @@ def normalize_coconut_masked_geometry_hiding_config(
     if not normalized["enabled"] and normalized["bond_drop_max"] > 0:
         raise ValueError("coconut_masked_geometry_hiding.bond_drop_max > 0 requires enabled=true")
     return normalized
+
+
+def canonical_config_for_hash(values: dict) -> dict:
+    """A copy of the resolved config dict with every key that only holds its default-off value removed.
+
+    These keys were added after earlier runs were recorded: ``protein_block_mlm_ratio_range`` (null),
+    ``coconut_masked_geometry_hiding`` (disabled, no bond drop) and ``multi_domain.corpus_exclusions`` (null). A
+    config that spells the default out and one that leaves the key out describe the same run, so they must hash
+    alike; an enabled or non-null value stays in the dict. A malformed hiding mapping is kept as written (the
+    config validation rejects it).
+    """
+    canonical = dict(values)
+    if canonical.get("protein_block_mlm_ratio_range", ...) is None:
+        del canonical["protein_block_mlm_ratio_range"]
+    if "coconut_masked_geometry_hiding" in canonical:
+        hiding = canonical["coconut_masked_geometry_hiding"]
+        try:
+            disabled = normalize_coconut_masked_geometry_hiding_config(hiding) == COCONUT_GEOMETRY_HIDING_DEFAULTS
+        except (TypeError, ValueError):
+            disabled = False
+        if disabled:
+            del canonical["coconut_masked_geometry_hiding"]
+    multi_domain = canonical.get("multi_domain")
+    if isinstance(multi_domain, dict) and multi_domain.get("corpus_exclusions", ...) is None:
+        canonical["multi_domain"] = {key: value for key, value in multi_domain.items() if key != "corpus_exclusions"}
+    return canonical
+
+
+def semantic_config_hash(values: dict) -> str:
+    """SHA-256 of the canonical (default-off keys removed) resolved config; see ``canonical_config_for_hash``."""
+    canonical = json.dumps(canonical_config_for_hash(values), sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def require_geometry_hiding_prerequisites(config, key: str) -> None:

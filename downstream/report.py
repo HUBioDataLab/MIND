@@ -184,12 +184,29 @@ def pair_markdown(rows: list) -> str:
     return "\n".join(lines) + "\n\n" + PAIR_NOTE + "\n"
 
 
+class ProbeOverrideResult(ValueError):
+    """A collected result was produced with probe overrides (a sweep setting), not with the default protocol."""
+
+
 def collect(task: str, root=None) -> list:
     base = outputs_root(root) / "downstream" / task
     groups = defaultdict(list)
+    overridden = []
     for path in sorted(base.glob("*/*/seed*/metrics.json")):
+        config_path = path.with_name("config.json")
+        if config_path.is_file() and "probe_overrides" in json.loads(config_path.read_text()):
+            overridden.append(config_path)
         metrics = json.loads(path.read_text())
         groups[(path.parents[2].name, path.parents[1].name)].append(metrics)
+    if overridden:
+        # the protocol id (mlp_probe) does not name the overrides, so such a result would read as a default-protocol
+        # row; the ledger refuses the same files (downstream.ledger), and no standard table is written from them
+        shown = ", ".join(str(path) for path in overridden[:3]) + (" ..." if len(overridden) > 3 else "")
+        raise ProbeOverrideResult(
+            f"{len(overridden)} result(s) under {base} were produced with overrides of the task.yaml probe settings "
+            f"(a sweep result; {shown}): the standard report holds the default protocol only, so none is written; "
+            "report a sweep from its own root with the sweep tool (SELECTION.md), or point --outputs-root at default "
+            "results only")
     rows = []
     for (model_id, protocol), runs in sorted(groups.items()):
         if all(run.get("kind") in MASKED_KINDS for run in runs):
@@ -444,7 +461,10 @@ def main(argv=None) -> int:
     parser.add_argument("--task", required=True)
     parser.add_argument("--outputs-root", type=Path, default=None)
     args = parser.parse_args(argv)
-    rows = collect(args.task, args.outputs_root)
+    try:
+        rows = collect(args.task, args.outputs_root)
+    except ProbeOverrideResult as exc:
+        raise SystemExit(f"no report written: {exc}")
     if not rows:
         raise SystemExit(f"no metrics.json under {outputs_root(args.outputs_root) / 'downstream' / args.task}")
     base = outputs_root(args.outputs_root) / "downstream" / args.task

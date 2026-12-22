@@ -413,14 +413,16 @@ def test_embedding_only_sets_are_recorded_for_the_missing_report(tmp_path):
 
 # -- pretraining evaluations ---------------------------------------------------------------------------------
 
-def _eval_dir(path, *, counterfactual=None, hiding=None):
+def _eval_dir(path, *, counterfactual=None, hiding=None, exclusions="absent", ce=0.2):
     path.mkdir(parents=True)
     provenance = {"checkpoint": {"path": "/m/model.ckpt", "sha256": SHA_A, "epoch": 98},
                   "git": {"commit": RUN_GIT, "dirty": True}, "split": "test", "seed": 0,
                   "masking_protocol": {"mlm_mask_ratio": 0.15}}
     if hiding is not None:
         provenance["unimol_masked_geometry_hiding"] = hiding
-    summary = {"n_masked": 100, "top1_acc_real": 0.9, "top3_acc_real": 0.99, "ce_real": 0.2, "ece_real": 0.01,
+    if exclusions != "absent":
+        provenance["corpus_exclusions"] = exclusions
+    summary = {"n_masked": 100, "top1_acc_real": 0.9, "top3_acc_real": 0.99, "ce_real": ce, "ece_real": 0.01,
                "top1_acc_virtual": None}
     metrics = {"provenance": provenance, "plan": {}, "losses": {}, "mask_digest": {},
                "domain_mlm": {"protein": {"batches": 3, "summary": summary},
@@ -472,6 +474,59 @@ def test_eval_settings_carry_the_effective_geometry_hiding(tmp_path):
     legacy_settings = {"masking_protocol": {"mlm_mask_ratio": 0.15}, "counterfactual": {"mode": "none", "domains": ["unimol"]},
                        "domains": None}
     assert sha["legacy"] == ledger.sha256_json(legacy_settings)
+
+
+DIGEST_A, DIGEST_B = "a" * 64, "b" * 64
+# settings hash of a plain evaluation written before the exclusion record existed (recorded value, must not change)
+LEGACY_PLAIN_EVAL_SETTINGS_SHA = "a2805c956204fe242760cffd96b8b7a83bdd7e18998259b14329e2032669705d"
+
+
+def _exclusion(digest, path="/m/manifest.json"):
+    return {"manifest": path, "sha256": digest, "requested_ids_by_domain": {"unimol": 3}}
+
+
+def _settings_sha_by_dir(tmp_path, dirs):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    ledger.ingest(root, outputs_root=outputs, eval_dirs=list(dirs.values()), command="test")
+    return root, {Path(r["source_metrics_path"]).parent.name: r["protocol_settings_sha256"]
+                  for r in _rows(root, task="pretrain_eval", subset="unimol", metric="ce_real")}
+
+
+def test_eval_settings_are_identified_by_the_exclusion_manifest_content_not_its_path(tmp_path):
+    dirs = {name: _eval_dir(tmp_path / "e" / name, exclusions=exclusions) for name, exclusions in {
+        "absent": "absent", "null": None, "clean_a": _exclusion(DIGEST_A), "clean_a_moved": _exclusion(DIGEST_A, "/other/dir/m.json"),
+        "clean_b": _exclusion(DIGEST_B)}.items()}
+    _, sha = _settings_sha_by_dir(tmp_path, dirs)
+    assert set(sha) == set(dirs)
+    assert sha["absent"] == sha["null"] == LEGACY_PLAIN_EVAL_SETTINGS_SHA  # no manifest: the hash of every earlier evaluation
+    assert sha["clean_a"] == sha["clean_a_moved"]  # same content at another path is the same protocol
+    assert len({sha["absent"], sha["clean_a"], sha["clean_b"]}) == 3  # unfiltered, manifest A and manifest B are three cells
+
+
+def test_current_and_clean_evaluations_of_one_checkpoint_are_separate_report_sections(tmp_path):
+    from downstream import ledger_report
+    dirs = {"current": _eval_dir(tmp_path / "e" / "current", ce=0.2),
+            "clean": _eval_dir(tmp_path / "e" / "clean", exclusions=_exclusion(DIGEST_A), ce=0.7)}
+    root, _ = _settings_sha_by_dir(tmp_path, dirs)
+    sections = ledger_report.sections(ledger_report.load_state(root), "pretrain_eval")
+    assert len(sections) == 2
+    for section in sections:
+        assert not section["older"]  # neither evaluation replaces the other as a refreshed cell
+        ce = [r["value"] for r in section["rows"] if r["subset"] == "unimol" and r["metric"] == "ce_real"]
+        assert len(ce) == 1
+    assert sorted(r["value"] for s in sections for r in s["rows"] if r["subset"] == "unimol" and r["metric"] == "ce_real") == [0.2, 0.7]
+
+
+@pytest.mark.parametrize("record", [{"manifest": "/m.json"}, {"sha256": None}, {"sha256": ""}, {"sha256": "abc"},
+                                    {"sha256": "A" * 64}, {"sha256": 7}, "/m.json", []])
+def test_an_exclusion_record_without_a_content_digest_is_refused(tmp_path, record):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "model_a", SHA_A)
+    bad = _eval_dir(tmp_path / "e" / "bad", exclusions=record)
+    with pytest.raises(ValueError, match="corpus_exclusions has no 64-hex content 'sha256'"):
+        ledger.ingest(root, outputs_root=outputs, eval_dirs=[bad], command="test")
+    assert ledger.read_records(root, "measurements") == []
 
 
 # -- annotations -------------------------------------------------------------------------------------------

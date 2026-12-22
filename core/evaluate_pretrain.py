@@ -46,9 +46,10 @@ evaluation unchanged; ``metrics.json`` gets a ``counterfactual`` block either wa
 The ``coconut_*`` modes (core/coconut_counterfactual.py) do the same for the masked atoms of
 COCONUT graphs, which carry explicit bonds.
 
-``--plan`` validates the whole command (checkpoint, output path, domains, mode, split data) and prints
-the evaluation plan without a forward pass, a GPU or any output; it exits 0 only if the real run
-would start.
+``--plan`` validates the whole command (checkpoint layout including the weights' keys and shapes, output path,
+domains, mode, split data) and prints the evaluation plan without a forward pass, a GPU or any output. It
+cannot prove that the real run succeeds at run time: CUDA availability and kernels, memory and finite
+numbers are not exercised.
 
 UniMol masked-geometry hiding (``unimol_masked_geometry_hiding``) is a model setting, so it
 comes from the checkpoint by default (a checkpoint without the key: disabled). ``--unimol-geometry-hiding
@@ -82,6 +83,7 @@ import sys
 import time
 import warnings
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -816,11 +818,11 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:
-        print(f"ℹ️  YAML keys that differ from the checkpoint and are NOT applied: {sorted(ignored)}")
+        print(f"INFO: YAML keys that differ from the checkpoint and are NOT applied: {sorted(ignored)}")
     masking_changes = {k: (model_config.get(k), eval_dict.get(k)) for k in MASKING_KEYS
                        if model_config.get(k) != eval_dict.get(k)}
     if masking_changes:
-        print(f"ℹ️  Masking protocol differs from the checkpoint's training config: {masking_changes}")
+        print(f"INFO: Masking protocol differs from the checkpoint's training config: {masking_changes}")
 
     model_eval_config, hiding_record = resolve_geometry_hiding(
         model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
@@ -960,8 +962,47 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
     return metrics
 
 
+def check_checkpoint_weights(checkpoint: dict, model_config: dict) -> dict:
+    """Check the checkpoint's model weights against the model the evaluation would build, without any real weights.
+
+    The model is built on the meta device and the checkpoint goes through the same layout normalisation as the real
+    evaluation (``on_load_checkpoint``); then ``state_dict`` must be a mapping of tensors whose keys and shapes are
+    exactly those of the model. Nothing of the optimizer or of the training state is read. Returns the number of
+    checked tensors. This proves the layout only: it cannot prove that the real run reaches a forward pass on CUDA or
+    that its numbers are finite.
+    """
+    if "state_dict" not in checkpoint:
+        raise ValueError("checkpoint has no 'state_dict'; the evaluation would stop when it loads the weights")
+    if not isinstance(checkpoint["state_dict"], Mapping):
+        raise ValueError(f"checkpoint 'state_dict' must be a mapping, got {type(checkpoint['state_dict']).__name__}")
+    with torch.device("meta"):
+        model = PretrainingESAModel(config=model_config)
+    model.on_load_checkpoint(checkpoint)
+    state_dict = checkpoint["state_dict"]
+    expected = {key: tuple(value.shape) for key, value in model.state_dict().items()}
+    not_tensors = sorted(key for key, value in state_dict.items() if not torch.is_tensor(value))
+    if not_tensors:
+        raise ValueError(f"checkpoint state_dict entries that are not tensors: {not_tensors[:10]}")
+    found = {key: tuple(value.shape) for key, value in state_dict.items()}
+    missing = sorted(set(expected) - set(found))
+    unexpected = sorted(set(found) - set(expected))
+    wrong = sorted(f"{key}: checkpoint {found[key]}, model {expected[key]}"
+                   for key in set(expected) & set(found) if found[key] != expected[key])
+    if missing or unexpected or wrong:
+        parts = [f"{label} ({len(items)}): {items[:10]}" for label, items in
+                 (("missing from the checkpoint", missing), ("not in the model", unexpected),
+                  ("shape differs", wrong)) if items]
+        raise ValueError("checkpoint weights do not match the model the evaluation would build; " + "; ".join(parts))
+    return len(expected)
+
+
 def plan_evaluation(args) -> dict:
-    """Everything the real run checks before its first forward pass, without a GPU, a model or any output."""
+    """What the real run checks before its first forward pass, without a GPU or any output: the paths, the
+    configs, the weights layout of the checkpoint (keys and shapes, on the meta device) and the data plan.
+
+    A passing plan cannot prove that the real run succeeds at run time: CUDA availability and kernels, memory and
+    numerically valid results are not exercised.
+    """
     ckpt, out = _prepare_paths(args)
     torch.set_num_threads(args.threads)
     checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -975,18 +1016,22 @@ def plan_evaluation(args) -> dict:
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:
-        print(f"ℹ️  YAML keys that differ from the checkpoint and are NOT applied: {sorted(ignored)}")
+        print(f"INFO: YAML keys that differ from the checkpoint and are NOT applied: {sorted(ignored)}")
     masking_changes = {k: (model_config.get(k), eval_dict.get(k)) for k in MASKING_KEYS
                        if model_config.get(k) != eval_dict.get(k)}
     if masking_changes:
-        print(f"ℹ️  Masking protocol differs from the checkpoint's training config: {masking_changes}")
-    _, hiding_record = resolve_geometry_hiding(model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
+        print(f"INFO: Masking protocol differs from the checkpoint's training config: {masking_changes}")
+    model_eval_config, hiding_record = resolve_geometry_hiding(
+        model_config, args.unimol_geometry_hiding, args.unimol_bond_threshold)
     print(describe_geometry_hiding(hiding_record))
-    coconut_config, coconut_hiding_record = resolve_coconut_geometry_hiding(model_config, args.coconut_geometry_hiding)
+    coconut_config, coconut_hiding_record = resolve_coconut_geometry_hiding(
+        model_eval_config, args.coconut_geometry_hiding)
     create_pretraining_config(**coconut_config)  # the prerequisites of an enabled feature (COCONUT domain, MLM ...)
     print(describe_coconut_geometry_hiding(coconut_hiding_record))
     if "mlm" not in eval_config.pretraining_tasks:
         raise ValueError("checkpoint was not trained with the MLM task; nothing to evaluate")
+    weights = check_checkpoint_weights(checkpoint, coconut_config)
+    print(f"PLAN weights: {weights} tensors match the model the evaluation would build")
     domains = resolve_domains(eval_config, args.domains)
     counterfactual = build_counterfactual_settings(args.counterfactual, args.counterfactual_sigma)
     if counterfactual is not None:

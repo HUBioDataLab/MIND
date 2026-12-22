@@ -608,15 +608,27 @@ def test_four_domain_evaluation_changes_only_unimol(spread_setup):
 # ---------------------------------------------------------------------------
 
 UNIMOL_ROOT = str(data_root() / "small_molecules" / "unimol")
-REAL_CHUNK = "universal_unimol_chunk_199"
+# Optional real data, tried in order: a chunk of the current build (file named like its directory) and the earlier
+# builder layout (``optimized_*.pt``). The test is skipped when neither exists.
+REAL_CHUNKS = (("unimol_v2_full_test_chunk_000", "{chunk}.pt"), ("universal_unimol_chunk_199", "optimized_*.pt"))
+
+
+def find_real_chunk(root=UNIMOL_ROOT):
+    """First existing ``.pt`` file of ``REAL_CHUNKS`` under ``root``, or ``None``."""
+    for chunk, pattern in REAL_CHUNKS:
+        paths = sorted(glob.glob(os.path.join(root, chunk, "processed", pattern.format(chunk=chunk))))
+        if paths:
+            return paths[0]
+    return None
 
 
 def _real_sample(count_random=300, count_halogen=150):
     rdkit = pytest.importorskip("rdkit", reason="RDKit is needed for the covalent-radius reference")
-    paths = glob.glob(os.path.join(UNIMOL_ROOT, REAL_CHUNK, "processed", "optimized_*.pt"))
-    if not paths:
-        pytest.skip(f"real UniMol chunk not found under {UNIMOL_ROOT}/{REAL_CHUNK}")
-    data, slices = torch.load(paths[0], map_location="cpu", weights_only=False, mmap=True)[:2]
+    path = find_real_chunk()
+    if path is None:
+        pytest.skip(f"optional real UniMol data not found under {UNIMOL_ROOT}: none of "
+                    + ", ".join(f"{chunk}/processed/{pattern.format(chunk=chunk)}" for chunk, pattern in REAL_CHUNKS))
+    data, slices = torch.load(path, map_location="cpu", weights_only=False, mmap=True)[:2]
     n_mol = slices["z"].numel() - 1
     gen = torch.Generator().manual_seed(0)
     chosen = torch.randperm(n_mol, generator=gen)[:count_random].tolist()
@@ -774,6 +786,7 @@ def _startup_output(monkeypatch, capsys, hiding, ckpt_path=None):
         raise _StopAfterBanner
 
     monkeypatch.setattr(train_pretrain, "load_universal_dataset", stop)
+    monkeypatch.setattr(train_pretrain, "check_resume_identity", lambda *args: None)  # the path is a placeholder
     values = _base_config_kwargs()
     values["unimol_masked_geometry_hiding"] = hiding
     config = create_pretraining_config(**values)
@@ -887,3 +900,17 @@ def test_eval_make_targets_pass_the_hiding_override(target, out):
     assert "--unimol-geometry-hiding on --unimol-bond-threshold 2.1" in dry_run("HIDING=on", "BOND_THRESHOLD=2.1")
     assert "--unimol-geometry-hiding off" in dry_run("HIDING=off")
     assert "--unimol-geometry-hiding" not in dry_run()
+
+
+def test_real_chunk_discovery_supports_both_builder_layouts(tmp_path):
+    assert find_real_chunk(str(tmp_path)) is None
+    old = tmp_path / "universal_unimol_chunk_199" / "processed"
+    old.mkdir(parents=True)
+    (old / "optimized_0.pt").write_bytes(b"")
+    assert find_real_chunk(str(tmp_path)) == str(old / "optimized_0.pt")
+    new = tmp_path / "unimol_v2_full_test_chunk_000" / "processed"
+    new.mkdir(parents=True)
+    (new / "unimol_v2_full_test_chunk_000_metadata.json").write_text("{}")
+    assert find_real_chunk(str(tmp_path)) == str(old / "optimized_0.pt")     # a metadata file is not a graph file
+    (new / "unimol_v2_full_test_chunk_000.pt").write_bytes(b"")
+    assert find_real_chunk(str(tmp_path)) == str(new / "unimol_v2_full_test_chunk_000.pt")

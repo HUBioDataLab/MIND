@@ -46,11 +46,12 @@ MAX_ATOMS ?=
 TRAIN_ARGS ?=
 PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
 # CORPUS=clean skips the graphs listed in the exclusion manifest CORPUS_MANIFEST (a machine-specific path: local.mk or
-# the command line; no default) in train, check-epoch-plan, eval-pretrain and eval-counterfactual. CORPUS=current changes nothing.
+# the command line; no default) in train, check-epoch-plan, eval-pretrain, eval-counterfactual and eval-counterfactual-coconut.
+# CORPUS=current changes nothing. ds-run COUNTERFACTUAL=1 refuses CORPUS=clean (it has no exclusion option).
 CORPUS ?= current
 CORPUS_MANIFEST ?=
-CORPUS_TARGETS := train check-epoch-plan eval-pretrain eval-counterfactual
-CORPUS_UNSUPPORTED := scale-run scale-pilot bench-steps
+CORPUS_TARGETS := train check-epoch-plan eval-pretrain eval-counterfactual eval-counterfactual-coconut
+CORPUS_UNSUPPORTED := scale-run scale-pilot bench-steps seen-counts
 CORPUS_ARGS :=
 empty :=
 space := $(empty) $(empty)
@@ -68,6 +69,13 @@ ifneq ($(filter $(CORPUS_TARGETS) $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)),)
     CORPUS_ARGS := $(space)--corpus-exclusions "$(CORPUS_MANIFEST)"
   else ifneq ($(CORPUS),current)
     $(error CORPUS must be current or clean, not "$(CORPUS)")
+  endif
+endif
+# ds-run COUNTERFACTUAL=1 also runs the pretraining evaluator, which reads the pretraining corpus, but ds-run has no
+# exclusion option: CORPUS=clean there is refused before anything starts. Plain ds-run (downstream data only) ignores CORPUS.
+ifneq ($(filter ds-run,$(MAKECMDGOALS)),)
+  ifeq ($(CORPUS)|$(COUNTERFACTUAL),clean|1)
+    $(error CORPUS=clean is not supported by ds-run COUNTERFACTUAL=1: the counterfactual sweep would read the unfiltered corpus; use eval-counterfactual with CORPUS=clean)
   endif
 endif
 
@@ -437,13 +445,19 @@ eval-pretrain:
 
 # UniMol counterfactual sweep on one frozen checkpoint (GPU workload, user-started).
 # Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/
-# (OUT_ROOT/<mode> must not exist). The loop stops at the first failing mode.
+# (OUT_ROOT must not exist). The loop stops at the first failing mode.
 #   make eval-counterfactual CKPT=<ckpt> SPLIT=test SEED=0 GPU=<id> OUT_ROOT=<new dir> \
 #        [CF_MODES="none masked_pos_noise ..."] [DOMAINS=unimol] [MAX_BATCHES=N] [HIDING=on BOND_THRESHOLD=2.1]
 CF_MODES ?= none masked_pos_noise masked_pos_random masked_dist_shuffle esa_edges_remove esa_edges_shuffle masked_edges_remove
+# OUT_ROOT must be new: a counterfactual sweep refuses an existing root, and a real run reserves it (mkdir without -p fails
+# when it exists) before anything starts; a PLAN=1 run only checks and creates nothing.
+CF_OUT_RESERVE = mkdir -p "$$(dirname "$(OUT_ROOT)")" && { mkdir "$(OUT_ROOT)" 2>/dev/null || \
+	{ echo "ERROR: OUT_ROOT exists or cannot be created: $(OUT_ROOT) (use a new directory)"; exit 1; }; }
+CF_OUT_CHECK = test ! -e "$(OUT_ROOT)" || { echo "ERROR: OUT_ROOT exists: $(OUT_ROOT) (use a new directory)"; exit 1; }
 eval-counterfactual:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT_ROOT)" || { echo "ERROR: set CKPT, SPLIT and OUT_ROOT"; exit 1; }
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
+	@$(CF_OUT_RESERVE)
 	@mkdir -p $(LOG_MONTH_DIR)
 	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup bash -c 'set -e; for mode in $(CF_MODES); do \
 		echo "=== counterfactual $$mode ==="; \
@@ -456,7 +470,7 @@ eval-counterfactual:
 	@echo "GPU: $(RESOLVED_GPU)   Modes: $(CF_MODES)   Log: $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log"
 
 # COCONUT counterfactual sweep on one frozen checkpoint (GPU workload, user-started; core/coconut_counterfactual.py).
-# Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/ (must not exist),
+# Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/ (OUT_ROOT must not exist),
 # the log ends with MODE_EXIT_CODE lines and EXIT_CODE. none is the normal input; the other modes hide one
 # channel of the masked atoms (geometry, then geometry and bonds) or shuffle the visible elements (control).
 #   make eval-counterfactual-coconut CKPT=<ckpt> SPLIT=test SEED=0 GPU=<id> OUT_ROOT=<new dir> \
@@ -469,16 +483,18 @@ CF_COCONUT_LOOP = rc=0; for mode in $(CF_MODES_COCONUT); do echo "=== counterfac
 	$(DS_ENV) CUDA_VISIBLE_DEVICES="$(1)" python -u -m core.evaluate_pretrain --threads $(DS_THREADS) --ckpt "$(CKPT)" \
 		--split $(SPLIT) --seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 --domains coconut \
 		--counterfactual $$mode $(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
-		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS) $(2); \
+		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS) $(2); \
 	c=$$?; echo "MODE_EXIT_CODE $$mode=$$c"; [ $$c -eq 0 ] || rc=1; done; [ $$rc -eq 0 ]
 eval-counterfactual-coconut:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT_ROOT)" || { echo "ERROR: set CKPT, SPLIT and OUT_ROOT"; exit 1; }
 	@test -f "$(CKPT)" || { echo "ERROR: CKPT is not a file: $(CKPT)"; exit 1; }
 ifeq ($(filter 1,$(PLAN)),)
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
+	@$(CF_OUT_RESERVE)
 	@mkdir -p $(LOG_MONTH_DIR)
 	$(call DS_DETACH,$(LOG_MONTH_DIR)/eval_counterfactual_coconut_$(SPLIT)_$(_LOG_DATETIME).log,$(CONDA_RUN) $(call CF_COCONUT_LOOP,$(RESOLVED_GPU),))
 else
+	@$(CF_OUT_CHECK)
 	$(CONDA_RUN) $(call CF_COCONUT_LOOP,,--plan)
 endif
 

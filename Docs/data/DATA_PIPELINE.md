@@ -309,8 +309,9 @@ make seen-counts CONFIG=pretraining_config_scale_30m SEED=42 EPOCHS=100 OUT=<new
 
 [`core/seen_counts.py`](../../core/seen_counts.py) builds the trainer's own train split and
 `ImprovedDynamicBatchSampler`, replays `set_epoch(e)` for the epoch range and counts the planned
-visits (it reads chunk metadata only; measured for the 100-epoch plan of a four-domain config: about
-20 GB of RAM and about 22 minutes on one CPU core). Epochs are the 0-based sampler epochs the trainer
+visits. It replays the sampler plan on the CPU without running the encoder; resource use depends on the
+corpus size and epoch count. It reads chunk metadata, and a loader index-cache miss can open the chunk
+files. Epochs are the 0-based sampler epochs the trainer
 passes to `set_epoch` (the n-th training epoch is sampler epoch n-1). Output directory:
 
 - `epoch_totals.csv`: per epoch and domain `samples`, `unique`, `repeated`, `atoms`, `available`,
@@ -352,9 +353,10 @@ make eval-pretrain CKPT=<ckpt> SPLIT=test OUT=<new dir> CORPUS=clean CORPUS_MANI
 without a manifest, with a manifest path that is not a file, or any `CORPUS` value other
 than `current` or `clean` stops `make` before anything starts. `CORPUS=clean` adds
 `--corpus-exclusions <manifest>` (config key `multi_domain.corpus_exclusions`) to `train`,
-`check-epoch-plan`, `eval-pretrain` and `eval-counterfactual`; with `CORPUS=current` the
-commands are unchanged. `scale-run`, `scale-pilot` and `bench-steps` refuse `CORPUS=clean`
-because they do not pass the flag on. `verify-data` checks chunk files, which are never
+`check-epoch-plan`, `eval-pretrain`, `eval-counterfactual` and `eval-counterfactual-coconut`; with `CORPUS=current` the
+commands are unchanged. `scale-run`, `scale-pilot`, `bench-steps` and `seen-counts` refuse `CORPUS=clean`
+because they do not pass the flag on, and so does `ds-run COUNTERFACTUAL=1` (its pretraining evaluations read the
+corpus; the downstream-only `ds-run` ignores the switch). Use `eval-counterfactual` with `CORPUS=clean` for a filtered sweep. `verify-data` checks chunk files, which are never
 changed, and does not apply the manifest.
 
 Manifest (JSON, schema `mind_corpus_exclusions_v1`):
@@ -363,11 +365,19 @@ Manifest (JSON, schema `mind_corpus_exclusions_v1`):
 {"schema": "mind_corpus_exclusions_v1",
  "domains": {"protein": {"mol_ids": ["<id>"]}, "rna": {"mol_ids": ["<id>"]}, "coconut": {"mol_ids": ["<id>"]},
              "unimol": {"mol_ids": ["unimol_<record>"]}},
- "counts": {}, "sources": {}}
+ "counts": {"<domain>": {"excluded_total": 0}},
+ "sources": {"chunk_metadata": {"<domain>": {"prefix": "<chunk directory prefix>", "metadata_files": 0,
+                                             "metadata_digest_sha256": "<64 hex characters>"}},
+             "unimol": {"build": {"build_manifest": {"sha256": "<64 hex characters>"},
+                                  "plan_sha256": "<64 hex characters>"}}}}
 ```
 
-A `mol_id` is the exact string in the chunk metadata (`samples[].mol_id`) of that domain;
-`counts` and `sources` are informational. An id found in no chunk of its domain stops the
+A `mol_id` is the exact string in the chunk metadata (`samples[].mol_id`) of that domain.
+Only `counts` is informational. `sources` is required: the generator writes
+`sources.chunk_metadata.<domain>` for every listed domain (and `sources.unimol.build` for UniMol), and the
+loader refuses a manifest without the record of a domain it opens (see "Build identity" below); the
+placeholders above show the shape and are not values to type in, so generate the manifest instead of editing
+one by hand. An id found in no chunk of its domain stops the
 run; an id that sits only in a chunk outside the loaded selection (another split or
 outside `chunk_range`) is counted and reported. The manifest path, its SHA-256 and the
 per-domain counts are logged and recorded with the run. The manifest is produced by a
@@ -417,6 +427,27 @@ What the manifest covers is whatever its producer listed, by exact id. This swit
 add structural similarity filtering or removal of homologs below the identity threshold used to
 build the list. For UniMol only copies of downstream molecules (same connectivity) are excluded;
 close analogues, scaffold neighbours and molecules without an InChIKey stay in the corpus.
+
+Identity of a clean run. A run, a resume and an evaluation are tied to the manifest by the SHA-256 of its bytes, not by
+its path. Every checkpoint of a run records whether a manifest was used and its digest; a resume (`CKPT=` and the scaling
+resume) is refused when presence or digest differ from the requested run (current to clean, clean to current, two
+different manifests, or a changed file at the same path), while the same bytes at another path are accepted. A checkpoint
+written before the digest was recorded that names a manifest is refused, since the corpus it was trained on cannot be
+verified; start a new run. The results ledger puts the digest into the settings of a pretraining evaluation, so a
+clean and a current evaluation of one checkpoint are two protocols and never replace each other; an evaluation whose
+record holds no valid digest is refused at ingest.
+
+What the loader guarantees, and what it does not. The loader's contract is: remove exactly the listed ids
+from a manifest made for the build that is opened (the build identity above). It does not check that the list
+covers every validation and test molecule or chain of the current downstream tasks, so a manifest that passes
+the loader is not thereby a proof of a downstream-clean corpus: a manifest made for the same build from an older
+reference table is accepted as well, and it can leave held-out graphs in the training split (for the UniMol and
+COCONUT domains, molecules that are held-out ligands of the RNA-ligand tasks). A clean control run therefore pins
+the SHA-256 of the one manifest whose scope was audited against the current reference table (the SHA-256 that
+`make` and the run records print), uses no other manifest, and takes the manifest's
+`sources.downstream_reference_scope` as a claim to compare with the current task registry, not as a check the
+loader makes. A changed corpus build needs a regenerated manifest; the same ids in a manifest for an older build
+are refused, not translated.
 
 ## Integrity checks
 

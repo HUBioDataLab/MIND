@@ -111,6 +111,15 @@ class Planned:
     def missing_seeds(self, model_id: str) -> list:
         return [seed for seed in self.seeds if not self.metrics_path(model_id, seed).is_file()]
 
+    def argv_for(self, seeds: list) -> list:
+        """``argv`` with its ``--seeds`` list replaced by ``seeds``: a rerun trains only the seeds that have no
+        result yet, because the probe refuses to overwrite the result of a finished seed."""
+        start = self.argv.index("--seeds")
+        stop = start + 1
+        while stop < len(self.argv) and not self.argv[stop].startswith("--"):
+            stop += 1
+        return self.argv[:start + 1] + [str(seed) for seed in seeds] + self.argv[stop:]
+
 
 def parse_list(text: str) -> list:
     return [item.strip() for item in text.split(",") if item.strip()]
@@ -354,12 +363,21 @@ def run(planned: list, args) -> int:
     (run_dir / "plan.txt").write_text(plan_text(planned, args))
     print(f"Run directory: {run_dir.resolve()}", flush=True)
     jobs = []
+    launched = {}  # id(planned job) -> the seeds its probe was started for; the check afterwards asks for the same
+
+    def launch_argv(job):
+        launched[id(job)] = job.missing_seeds(args.model_id)
+        return job.argv_for(launched[id(job)])
+
+    def check(job):
+        absent = [seed for seed in launched.get(id(job), job.seeds) if not job.metrics_path(args.model_id, seed).is_file()]
+        return f"metrics.json missing for seeds {absent}" if absent else None
+
     for job in todo:
         jobs.append(Job(f"probe_{job.setting.experiment}_{job.setting.id}", job.unit,
-                        lambda slot, job=job: job.argv,
+                        lambda slot, job=job: launch_argv(job),
                         lambda slot: {"CUDA_VISIBLE_DEVICES": "", **_thread_env(args.threads)},
-                        lambda job=job: (f"metrics.json missing for seeds {job.missing_seeds(args.model_id)}"
-                                         if job.missing_seeds(args.model_id) else None)))
+                        lambda job=job: check(job)))
     runner = Runner(run_dir, args.model_id, status_every=args.status_every, poll=5.0, out=lambda m: print(m, flush=True))
     failures = []
     for index, (ok, reason, _) in runner.run(jobs, [f"cpu{i}" for i in range(args.jobs)]).items():

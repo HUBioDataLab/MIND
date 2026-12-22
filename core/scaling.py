@@ -541,7 +541,8 @@ def inspect_config(size: str) -> ConfigInfo:
     """Load and check the size's config and count its parameters on the meta device (no data, no GPU)."""
     import torch
 
-    from core.pretraining_config import check_yaml_keys, create_pretraining_config, load_config_yaml
+    from core.pretraining_config import (check_yaml_keys, create_pretraining_config, load_config_yaml,
+                                         semantic_config_hash)
     from core.pretraining_model import PretrainingESAModel
 
     path = config_path(size)
@@ -556,7 +557,7 @@ def inspect_config(size: str) -> ConfigInfo:
     with torch.device("meta"):
         model = PretrainingESAModel(config)
     return ConfigInfo(path=str(path.relative_to(REPO_ROOT)), sha256=sha256_file(path),
-                      resolved_sha256=sha256_json(values), parameter_counts=dict(model.parameter_counts()),
+                      resolved_sha256=semantic_config_hash(values), parameter_counts=dict(model.parameter_counts()),
                       batches_per_epoch=batches,
                       checkpoint_every_n_epochs=int(values.get("checkpoint_every_n_epochs") or 0))
 
@@ -2194,10 +2195,28 @@ def spawn_driver(argv: list, log: Path) -> int:
     return process.pid
 
 
+def driver_liveness(files: RunFiles, pid: int) -> Verdict:
+    """Whether the process ``pid`` that was spawned as the driver is still that driver. When ``driver.json`` records
+    this pid (and no end) the full recorded identity decides, so a pid that another process has taken over is
+    ``reused`` or ``mismatch``; before the driver has written its record only the pid and its zombie state can be
+    checked."""
+    record = read_json(files.driver_json)
+    if record and record.get("pid") == pid and not record.get("ended_utc"):
+        return check_process(record)
+    info = read_proc(pid)
+    if info is None:
+        return Verdict("gone", f"no process {pid} in the process table")
+    if info.state == "Z":
+        return Verdict("exited", f"pid {pid} has exited and is not yet reaped", info)
+    return Verdict("alive", f"pid {pid} state {info.state}", info)
+
+
 def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) -> dict:
     """The driver's first state beyond ``verifying_data`` and ``starting`` (or its failure), or {} when the timeout
     passes first. Only a state written by this driver counts: the state of an earlier driver never does. A driver
-    that is gone while its state is not terminal is a failure, whichever phase the state names."""
+    that is gone while its state is not terminal is a failure, whichever phase the state names, and so is a pid that
+    belongs to another process than the recorded driver. When the recorded process cannot be looked at from this
+    host the result is ``{"state": "unverified", ...}``: liveness is neither confirmed nor refuted."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = read_json(files.state_json) or {}
@@ -2205,8 +2224,10 @@ def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) 
         beyond_start = bound and state.get("state") not in (None, "starting", "verifying_data")
         if beyond_start and state.get("state") in ("done", "failed"):
             return state                                       # a terminal state it wrote is its own outcome
-        info = read_proc(pid)
-        if info is not None and info.state != "Z":
+        verdict = driver_liveness(files, pid)
+        if verdict.kind == "no_view":
+            return {"state": "unverified", "reason": verdict.detail}
+        if verdict.kind == "alive":
             if beyond_start:
                 return state
             time.sleep(poll)
@@ -2214,13 +2235,15 @@ def wait_ready(files: RunFiles, pid: int, *, timeout: float, poll: float = 1.0) 
         state = read_json(files.state_json) or {}              # the final state may have been written just now
         if state.get("driver_pid") == pid and state.get("state") in ("done", "failed"):
             return state
+        foreign = (f"the process {pid} is not the recorded driver ({verdict.detail})"
+                   if verdict.kind in ("reused", "mismatch") else None)
         if state.get("driver_pid") == pid:                     # dead driver whose state stayed at a non-terminal phase
-            return {"state": "failed", "reason": f"the driver exited while the run state was "
+            return {"state": "failed", "reason": (foreign or "the driver exited") + f" while the run state was "
                                                  f"{state.get('state')!r}, before it finished"
                                                  + ("" if state.get("state") in ("starting", "verifying_data") else
                                                     "; a training process it started is not checked here, see "
                                                     "`make scale-status`")}
-        return {"state": "failed", "reason": "the driver exited before it recorded a state"}
+        return {"state": "failed", "reason": foreign or "the driver exited before it recorded a state"}
     return {}
 
 
@@ -2246,6 +2269,10 @@ def launch(request: Request, check: Preflight, commands: Commands, *, spawn=spaw
     if state.get("state") == "failed":
         print(f"FAILED: {state.get('reason')} (log {log})")
         return 1
+    if state.get("state") == "unverified":
+        print(f"UNVERIFIED: {state.get('reason')}; the driver is not confirmed running. Check "
+              f"`make scale-status RUN={params.run}` and {log}")
+        return 0
     detail = ", ".join(f"{k} {v}" for k, v in state.items() if k not in ("updated_utc", "driver_pid"))
     print(f"Running: {detail}\nRun directory: {files.dir}\nFollow: make scale-status RUN={params.run}")
     return 0
