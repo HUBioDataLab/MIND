@@ -5,6 +5,7 @@ import argparse
 import copy
 import json
 import math
+import re
 import socket
 import torch
 import wandb
@@ -973,9 +974,36 @@ def create_experiment_logger(
     )
     print(
         "🧾 Experiment logger: W&B enabled "
-        f"(project={project}, run={run_name}, save_dir={output_dir})"
+        f"(project={project}, run={run_name}, group={os.environ.get('WANDB_RUN_GROUP')}, "
+        f"tags={os.environ.get('WANDB_TAGS')}, save_dir={output_dir})"
     )
     return logger
+
+
+# <YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean> (the run-naming rule in AGENTS.md)
+RUN_NAME_PATTERN = re.compile(r"^\d{6}_.+_s\d+_ep\d+_(cur|clean)(_aborted)?$")
+
+
+def wandb_naming_warnings(config, cli_run_name: str | None, environ=None) -> list:
+    """WARNING lines about the W&B run name; nothing here refuses a run."""
+    if not getattr(config, "use_wandb", False):
+        return []
+    environ = os.environ if environ is None else environ
+    lines = []
+    if cli_run_name is None:
+        lines.append(
+            f"WARNING: no --wandb-run-name (make train RUN_NAME=...): the W&B run name is the YAML value "
+            f"{getattr(config, 'wandb_run_name', None)!r}; the run-naming rule wants "
+            "<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean>"
+        )
+    elif not RUN_NAME_PATTERN.match(cli_run_name):
+        lines.append(
+            f"WARNING: --wandb-run-name {cli_run_name!r} does not match "
+            "<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean>"
+        )
+    if environ.get("WANDB_NAME"):
+        lines.append("WARNING: WANDB_NAME is ignored (the name comes from --wandb-run-name or the YAML)")
+    return lines
 
 
 CSV_LOG_NAME = "csv_logs"
@@ -1340,6 +1368,13 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _non_empty_text(text: str) -> str:
+    value = text.strip()
+    if not value:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _positive_int_list(text: str) -> list:
     try:
         values = [int(item) for item in text.split(",") if item.strip()]
@@ -1385,6 +1420,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume-every", type=_non_negative_int, default=None,
                         help="Write resume-epoch-NNN.ckpt every N completed epochs and store the random state in "
                              "every checkpoint (0 = random state only)")
+    parser.add_argument("--wandb-run-name", type=_non_empty_text, default=None,
+                        help="W&B run name; overrides wandb_run_name of the YAML "
+                             "(<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean>)")
     parser.add_argument("--resume-keep", type=_positive_int, default=2,
                         help="Resume checkpoints kept (newest first); milestones are never deleted")
     return parser
@@ -1441,6 +1479,8 @@ def apply_cli_overrides(config_dict: dict, args, parser) -> dict:
         config_dict['checkpoint_milestone_epochs'] = args.checkpoint_epochs
     if args.checkpoint_steps is not None:
         config_dict['checkpoint_milestone_steps'] = args.checkpoint_steps
+    if args.wandb_run_name is not None:
+        config_dict['wandb_run_name'] = args.wandb_run_name
     return config_dict
 
 
@@ -1494,6 +1534,9 @@ def main():
             launch_guard.guard_worker_start(args.output_dir, ckpt_path, args.allow_existing_output)
         except launch_guard.LaunchRefused as exc:
             raise SystemExit(f"LAUNCH GUARD REFUSED: {exc}") from None
+
+    for line in wandb_naming_warnings(config, args.wandb_run_name):
+        print(line)
 
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)

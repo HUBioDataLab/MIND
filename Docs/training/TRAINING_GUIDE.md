@@ -36,6 +36,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `RESUME` | `1` continues the newest intact epoch-boundary checkpoint of `OUTPUT_DIR` (`--resume-latest`); an error when there is none; not together with `CKPT` |
 | `ALLOW_EXISTING_OUTPUT` | `1` starts from scratch into an `OUTPUT_DIR` that already holds checkpoints; new checkpoints can mix with the old ones |
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
+| `RUN_NAME` | W&B run name (`--wandb-run-name`), overriding `wandb_run_name` of the YAML; see [Logging and checkpoints](#logging-and-checkpoints) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
 
 A launch into an output directory is refused (nothing starts, nothing is written) while another training process uses it
@@ -117,6 +118,16 @@ The configs use explicit W&B logging. Training prints the resolved logger before
 model creation, records loss and per-domain metrics, and adds protein/RNA
 per-atom callbacks. The geometry-neutral diagnostics are observational: context
 counterfactuals and representation-gradient audits do not add losses.
+
+Run names follow `<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean>`, for example
+`261221_cleanctl_baseline_30m_s42_ep100_clean`. `RUN_NAME` (or `--wandb-run-name`) sets
+the W&B name; without it the YAML `wandb_run_name` is used and a `WARNING` line is
+printed, so runs of one config would otherwise share a name. The `WANDB_NAME` environment
+variable is ignored. The W&B group and tags are read from `WANDB_RUN_GROUP` and
+`WANDB_TAGS` in the launch environment (for example `WANDB_RUN_GROUP=cleanctl
+WANDB_TAGS=30m,s42,ep100,clean,baseline`) and are printed with the logger line. A resumed
+run starts a new W&B run; pass the same `RUN_NAME` to keep the name. The log and output
+directory name is the same string without the date and corpus parts.
 
 Validation cadence comes from `val_check_interval`; inspect the resolved value
 in the config and interpret logs from older code carefully because earlier sampler lengths

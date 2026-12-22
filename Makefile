@@ -45,6 +45,9 @@ CKPT ?=
 MAX_ATOMS ?=
 # Extra core.train_pretrain flags, e.g. TRAIN_ARGS="--lr 0.00025 --checkpoint-epochs 25 75"
 TRAIN_ARGS ?=
+# W&B run name <YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean> (--wandb-run-name); unset keeps the YAML name and warns.
+# Group and tags come from WANDB_RUN_GROUP and WANDB_TAGS in the environment.
+RUN_NAME ?=
 PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
 # CORPUS=clean skips the graphs listed in the exclusion manifest CORPUS_MANIFEST (a machine-specific path: local.mk or
 # the command line; no default) in train, check-epoch-plan, eval-pretrain, eval-counterfactual and eval-counterfactual-coconut.
@@ -99,6 +102,9 @@ ifneq ($(strip $(EPOCHS)),)
 endif
 ifneq ($(strip $(SEED)),)
   TRAIN_SEED_ARGS := --seed $(SEED)
+endif
+ifneq ($(strip $(RUN_NAME)),)
+  TRAIN_RUN_NAME_ARGS := --wandb-run-name "$(strip $(RUN_NAME))"
 endif
 ifneq ($(strip $(CKPT)),)
   TRAIN_CKPT_ARGS := --ckpt-path "$(CKPT)"
@@ -274,6 +280,7 @@ train:
 		$(TRAIN_SEED_ARGS) \
 		$(TRAIN_CKPT_ARGS) \
 		$(TRAIN_MAX_ATOMS_ARGS) \
+		$(TRAIN_RUN_NAME_ARGS) \
 		$(TRAIN_ARGS)$(CORPUS_ARGS) \
 		--output-dir "$(OUTPUT_DIR)" \
 		> $(LOG_FILE) 2>&1 &
@@ -880,6 +887,7 @@ help:
 	@echo "    make train CONFIG=f SEED=43          Independent seeded run"
 	@echo "    make train CONFIG=m CKPT=path EPOCHS=101  Resume full checkpoint state"
 	@echo "    make train CONFIG=m MAX_ATOMS=18000      Override dynamic atom budget"
+	@echo "    make train CONFIG=m RUN_NAME=<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur|clean>  W&B run name"
 	@echo "    make train CONFIG=pretraining_config_scale_30m TRAIN_ARGS=\"--lr 0.00025\"  Extra train_pretrain flags"
 	@echo "    make bench-steps GPU=<id> CONFIG=<cfg> REPORT=<new json> OUT=<new dir>  Step-time benchmark (GPU, detached)"
 	@echo "    make scale-eta REPORT=<bench-steps json> [EPOCHS=100] [GPUS=2]  Hours/days per run and for the two-seed series (CPU)"
