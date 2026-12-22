@@ -1,0 +1,23 @@
+# ===================================================================
+# MIND - 30M width-scaling config on the UniMol build that carries per-graph ids
+# ===================================================================
+# pretraining_config_scale_30m.yaml with ONE data change: the UniMol train/val/test splits read the
+# sibling unimol_v2_full_{train,val,test}_chunk_* directories (every graph has an id, which
+# `make ... CORPUS=clean` needs to match the exclusion manifest). Every hyper-parameter, sampler share,
+# mask and hiding setting is inherited unchanged; only the run name differs (a label).
+# The universal_unimol prefix of the base config has no per-graph ids, so the base stops loudly under CORPUS=clean.
+# UniMol validation and test use one chunk each, as in the base (validation cost and set size stay comparable);
+# reading all 20 val and 20 test chunks (chunk_range null) would be about 20 times more UniMol validation work.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_30m_unimol_v2 CORPUS=clean CORPUS_MANIFEST=<json> EPOCHS=<n> SEED=<seed> LOG=<name>
+# ===================================================================
+
+base_config: pretraining_config_scale_30m.yaml
+wandb_run_name: "scale-30m-unimol-v2"
+
+multi_domain:
+  datasets:
+    unimol:
+      splits:
+        train: {chunk_dir: "${MIND_DATA_ROOT}/small_molecules/unimol/unimol_v2_full_train", chunk_range: null}
+        val: {chunk_dir: "${MIND_DATA_ROOT}/small_molecules/unimol/unimol_v2_full_val", chunk_range: [0, 0]}
+        test: {chunk_dir: "${MIND_DATA_ROOT}/small_molecules/unimol/unimol_v2_full_test", chunk_range: [0, 0]}

@@ -729,6 +729,21 @@ def test_plan_accepts_a_checkpoint_whose_weights_match_the_model(model_setup, ca
     assert not (model_setup["tmp"] / "planned_ok").exists()
 
 
+def test_plan_applies_the_corpus_exclusion_override_like_the_real_run(model_setup, tmp_path):
+    missing = tmp_path / "missing_manifest.json"
+    args = ev.parse_args(["--ckpt", str(model_setup["a"]), "--split", "val", "--seed", "5", "--device", "cpu",
+                          "--output-dir", str(model_setup["tmp"] / "planned_excl"), "--domains", "coconut",
+                          "--corpus-exclusions", str(missing), "--plan"])
+    with pytest.raises(FileNotFoundError, match="corpus exclusion manifest"):
+        ev.plan_evaluation(args)
+    assert not (model_setup["tmp"] / "planned_excl").exists()
+    eval_dict = {"multi_domain": {"enabled": True, "corpus_exclusions": None}}
+    ev.apply_corpus_exclusions_override(args, eval_dict)
+    assert eval_dict["multi_domain"]["corpus_exclusions"] == str(missing)
+    with pytest.raises(ValueError, match="multi_domain section"):
+        ev.apply_corpus_exclusions_override(args, {})
+
+
 def test_plan_refuses_a_checkpoint_without_a_state_dict(model_setup):
     path = _damaged(model_setup, "no_state.ckpt", lambda c: c.pop("state_dict"))
     with pytest.raises(ValueError, match="no 'state_dict'"):

@@ -97,3 +97,29 @@ def test_the_hiding_overlays_add_no_parameter(path):
     assert model.parameter_counts() == {
         "downstream_encoder": encoder, "pretraining_heads": heads, "graph_readout": 0, "total": total,
     }
+
+
+UNIMOL_V2 = CORE / "pretraining_config_scale_30m_unimol_v2.yaml"
+
+
+def test_scale_30m_unimol_v2_differs_from_its_base_only_in_the_unimol_splits_and_run_name():
+    base, values = _load("30m"), load_config_yaml(UNIMOL_V2)
+    check_yaml_keys(values, UNIMOL_V2)
+    differing = {key for key in base.keys() | values.keys() if base.get(key) != values.get(key)}
+    assert differing == {"wandb_run_name", "multi_domain"}
+    assert values["wandb_run_name"] != base["wandb_run_name"]
+    # inside multi_domain only datasets.unimol.splits differs
+    base_md, new_md = base["multi_domain"], values["multi_domain"]
+    assert {k for k in base_md.keys() | new_md.keys() if base_md.get(k) != new_md.get(k)} == {"datasets"}
+    base_ds, new_ds = base_md["datasets"], new_md["datasets"]
+    assert {k for k in base_ds.keys() | new_ds.keys() if base_ds.get(k) != new_ds.get(k)} == {"unimol"}
+    base_um, new_um = base_ds["unimol"], new_ds["unimol"]
+    assert {k for k in base_um.keys() | new_um.keys() if base_um.get(k) != new_um.get(k)} == {"splits"}
+    # the new build: one prefix per split, one validation and one test chunk as in the base
+    splits = new_um["splits"]
+    assert set(splits) == {"train", "val", "test"}
+    for name, expected_range in (("train", None), ("val", [0, 0]), ("test", [0, 0])):
+        assert splits[name]["chunk_dir"].endswith(f"/small_molecules/unimol/unimol_v2_full_{name}")
+        assert splits[name]["chunk_range"] == expected_range
+    assert base_um["splits"]["val"]["chunk_range"] == [198, 198] and base_um["splits"]["test"]["chunk_range"] == [199, 199]
+    assert create_pretraining_config(**values).unimol_masked_geometry_hiding["enabled"] is True

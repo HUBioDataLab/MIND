@@ -127,6 +127,84 @@ def corpus_exclusions_from_config_value(value: Optional[str]) -> Optional[Corpus
     return load_corpus_exclusions(value)
 
 
+# --------------------------------------------------------------------------- audited manifest pin
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+REFERENCE_TABLE_OF_DOMAIN = {"coconut": "coconut_downstream_molecules", "unimol": "unimol_downstream_molecules"}
+
+
+def check_recorded_reference_scope(manifest: CorpusExclusions, expected_tasks) -> None:
+    """Refuse a manifest whose recorded downstream reference scope is not the current task registry's.
+
+    ``sources.downstream_reference_scope[<table>]`` maps each covered task to its validation and test row counts
+    (written by ``data_loading.build_corpus_exclusion_manifest``). For every molecule domain the manifest lists
+    (COCONUT, UniMol) the recorded scope must exist and name exactly the tasks of ``expected_tasks`` (the active
+    downstream tasks with a molecule side) with at least one validation and one test row each. A manifest made before
+    the scope was recorded, or for another set of tasks, is refused. This compares the recorded claim with the
+    registry; it does not recompute the reference rows.
+    """
+    sources = manifest.sources if isinstance(manifest.sources, dict) else {}
+    recorded = sources.get("downstream_reference_scope")
+    origin = f"corpus exclusion manifest {manifest.path}"
+    if not isinstance(recorded, dict) or not recorded:
+        raise ValueError(
+            f"{origin} records no sources.downstream_reference_scope, so it cannot be tied to the current downstream "
+            f"tasks (it was made before the scope was recorded); regenerate it with "
+            f"data_loading.build_corpus_exclusion_manifest")
+    expected = set(expected_tasks)
+    for domain in sorted(set(manifest.mol_ids) & set(REFERENCE_TABLE_OF_DOMAIN)):
+        table = REFERENCE_TABLE_OF_DOMAIN[domain]
+        scope = recorded.get(table)
+        if not isinstance(scope, dict) or not scope:
+            raise ValueError(f"{origin} lists domain {domain!r} but records no downstream reference scope "
+                             f"for it (sources.downstream_reference_scope.{table})")
+        if set(scope) != expected:
+            raise ValueError(
+                f"{origin}: the recorded scope {table} differs from the active downstream tasks with molecules; "
+                f"missing {sorted(expected - set(scope))[:8]}, unknown {sorted(set(scope) - expected)[:8]}")
+        for task, per_split in sorted(scope.items()):
+            if not isinstance(per_split, dict) or not all(
+                    isinstance(per_split.get(split), int) and per_split[split] > 0 for split in ("val", "test")):
+                raise ValueError(f"{origin}: the recorded scope {table} has no validation and test rows for {task!r}")
+
+
+def require_audited_manifest(path, expected_sha256: str, expected_tasks=None) -> CorpusExclusions:
+    """Load the manifest of a clean control run and require the pinned content and a current reference scope.
+
+    ``expected_sha256`` is the SHA-256 of the one manifest that was audited against the current downstream reference
+    table; it is supplied by the caller (command line or ``make`` variable), never stored in code. Any other manifest,
+    including one made for the same build from an older reference table, is refused. ``expected_tasks`` defaults to
+    the active downstream tasks with a molecule side of the manifest generator.
+    """
+    if not isinstance(expected_sha256, str) or not _SHA256_HEX.fullmatch(expected_sha256.strip().lower()):
+        raise ValueError(f"the pinned manifest digest must be 64 hexadecimal characters, got {expected_sha256!r}")
+    manifest = load_corpus_exclusions(path)
+    pinned = expected_sha256.strip().lower()
+    if manifest.sha256 != pinned:
+        raise ValueError(
+            f"corpus exclusion manifest {manifest.path} has SHA-256 {manifest.sha256}, but this run pins {pinned}; "
+            f"use the audited manifest or pin the digest of the manifest that was audited")
+    if expected_tasks is None:
+        from data_loading.build_corpus_exclusion_manifest import expected_reference_tasks
+        expected_tasks = expected_reference_tasks()
+    check_recorded_reference_scope(manifest, expected_tasks)
+    return manifest
+
+
+def enforce_manifest_pin(manifest_path: Optional[str], expected_sha256: Optional[str]) -> None:
+    """Run preparation of a clean control: a no-op without a pin, otherwise the pinned and scope-checked load.
+
+    A pin needs a manifest to apply to; ``manifest_path`` is the ``--corpus-exclusions`` value or the
+    ``multi_domain.corpus_exclusions`` of the config.
+    """
+    if expected_sha256 is None:
+        return
+    if manifest_path is None:
+        raise ValueError("--corpus-exclusions-sha256 needs a corpus exclusion manifest (--corpus-exclusions or "
+                         "multi_domain.corpus_exclusions); a pin cannot apply to a run without one")
+    require_audited_manifest(manifest_path, expected_sha256)
+
+
 # --------------------------------------------------------------------------- build identity
 
 IDENTITY_SPLITS = ("train", "val", "test")

@@ -14,7 +14,7 @@ from core import check_epoch_plan
 
 REPO = Path(__file__).resolve().parents[1]
 SETTINGS = ("MIND_CONDA_ENV", "CONDA_ROOT", "MIND_DATA_ROOT", "MIND_MODELS_ROOT", "MIND_HF_HOME", "MIND_RESULTS_ROOT",
-            "CORPUS", "CORPUS_MANIFEST", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")
+            "CORPUS", "CORPUS_MANIFEST", "CORPUS_MANIFEST_SHA256", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")
 no_local_mk = pytest.mark.skipif((REPO / "local.mk").exists(), reason="a local.mk overrides the defaults")
 # Every target that launches core.train_pretrain, core.evaluate_pretrain or core.check_epoch_plan.
 HONOURING = {
@@ -78,6 +78,28 @@ def test_clean_adds_the_flag_to_every_launching_target(target, manifest):
     flag = f'--corpus-exclusions "{manifest}"'
     assert text.count(flag) == 1
     assert text.replace(f" {flag}", "") == default
+
+
+@no_local_mk
+@pytest.mark.parametrize("target", HONOURING)
+def test_clean_with_a_pin_adds_the_digest_flag_to_every_launching_target(target, manifest):
+    digest = "ab" * 32
+    plain = _plan(target, *HONOURING[target], "CORPUS=clean", f"CORPUS_MANIFEST={manifest}")
+    assert "--corpus-exclusions-sha256" not in plain
+    pinned = _plan(target, *HONOURING[target], "CORPUS=clean", f"CORPUS_MANIFEST={manifest}",
+                   f"CORPUS_MANIFEST_SHA256={digest}")
+    flag = f'--corpus-exclusions-sha256 "{digest}"'
+    assert pinned.count(flag) == 1
+    assert pinned.replace(f" {flag}", "") == plain
+
+
+@no_local_mk
+def test_a_pin_without_the_clean_switch_is_refused(manifest):
+    result = _run("train", "GPU=0", "CONFIG=m", f"CORPUS_MANIFEST={manifest}", f"CORPUS_MANIFEST_SHA256={'ab' * 32}")
+    assert result.returncode != 0 and "CORPUS_MANIFEST_SHA256 needs CORPUS=clean" in result.stderr
+    assert result.stdout == ""
+    # a pin that is unset keeps the current recipe byte-identical
+    assert _plan("train", "GPU=0", "CONFIG=m", "CORPUS_MANIFEST_SHA256=") == _plan("train", "GPU=0", "CONFIG=m")
 
 
 @no_local_mk

@@ -311,7 +311,9 @@ make seen-counts CONFIG=pretraining_config_scale_30m SEED=42 EPOCHS=100 OUT=<new
 `ImprovedDynamicBatchSampler`, replays `set_epoch(e)` for the epoch range and counts the planned
 visits. It replays the sampler plan on the CPU without running the encoder; resource use depends on the
 corpus size and epoch count. It reads chunk metadata, and a loader index-cache miss can open the chunk
-files. Epochs are the 0-based sampler epochs the trainer
+files. The tool writes its results to `OUT`; the loader it calls is the trainer's own and, on an index-map cache
+miss, also writes its default index-map cache (`MIND_INDEX_MAP_CACHE_DIR`, default `~/.cache/mind/index_maps`);
+an existing valid cache is only read, and the replayed counts are never cached. Epochs are the 0-based sampler epochs the trainer
 passes to `set_epoch` (the n-th training epoch is sampler epoch n-1). Output directory:
 
 - `epoch_totals.csv`: per epoch and domain `samples`, `unique`, `repeated`, `atoms`, `available`,
@@ -341,7 +343,9 @@ UniMol is matched by id like the other domains, but only in chunks whose metadat
 `mol_id` per graph (`unimol_<record>`, written by `data_loading/build_unimol.py`). UniMol
 chunks built without ids store none: a manifest that has a `unimol` section is refused for them
 with an error, never applied as a no-op, while a manifest without that section leaves UniMol
-chunks of either kind untouched.
+chunks of either kind untouched. The legacy `universal_unimol` prefix has no ids, so the configs that read it
+stop under `CORPUS=clean`; `pretraining_config_scale_30m_unimol_v2` is the 30M config on the `unimol_v2_full_*`
+build (per-graph ids) and differs from `pretraining_config_scale_30m` only in the UniMol splits and the run name.
 
 ```bash
 make train CONFIG=m CORPUS=clean CORPUS_MANIFEST=<manifest json> ...
@@ -444,10 +448,14 @@ the loader is not thereby a proof of a downstream-clean corpus: a manifest made 
 reference table is accepted as well, and it can leave held-out graphs in the training split (for the UniMol and
 COCONUT domains, molecules that are held-out ligands of the RNA-ligand tasks). A clean control run therefore pins
 the SHA-256 of the one manifest whose scope was audited against the current reference table (the SHA-256 that
-`make` and the run records print), uses no other manifest, and takes the manifest's
-`sources.downstream_reference_scope` as a claim to compare with the current task registry, not as a check the
-loader makes. A changed corpus build needs a regenerated manifest; the same ids in a manifest for an older build
-are refused, not translated.
+`make` and the run records print) and uses no other manifest. The pin is an explicit argument, never stored in code:
+`CORPUS_MANIFEST_SHA256=<digest>` next to `CORPUS=clean` for `make train`, `check-epoch-plan` and the evaluation
+targets (the tools take `--corpus-exclusions-sha256`). With a pin, run preparation refuses a manifest whose bytes
+hash differently, and a manifest whose `sources.downstream_reference_scope` is missing (made before the scope was
+recorded) or does not name exactly the active downstream tasks with a molecule side, each with validation and
+test rows; this compares the recorded claim with the task registry and does not recompute the reference rows.
+Without a pin nothing is checked beyond the loader contract above (and `CORPUS=current` accepts no pin). A changed
+corpus build needs a regenerated manifest; the same ids in a manifest for an older build are refused, not translated.
 
 ## Integrity checks
 

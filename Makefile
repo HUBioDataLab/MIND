@@ -50,6 +50,9 @@ PYTEST_ARGS ?= tests --ignore=tests/test_multigpu_training.py
 # CORPUS=current changes nothing. ds-run COUNTERFACTUAL=1 refuses CORPUS=clean (it has no exclusion option).
 CORPUS ?= current
 CORPUS_MANIFEST ?=
+# Optional pin for a clean control: the SHA-256 of the audited manifest. The run then refuses any other manifest and
+# any manifest that records no downstream reference scope equal to the current downstream tasks.
+CORPUS_MANIFEST_SHA256 ?=
 CORPUS_TARGETS := train check-epoch-plan eval-pretrain eval-counterfactual eval-counterfactual-coconut
 CORPUS_UNSUPPORTED := scale-run scale-pilot bench-steps seen-counts
 CORPUS_ARGS :=
@@ -67,8 +70,16 @@ ifneq ($(filter $(CORPUS_TARGETS) $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)),)
       $(error CORPUS=clean is not supported by $(filter $(CORPUS_UNSUPPORTED),$(MAKECMDGOALS)))
     endif
     CORPUS_ARGS := $(space)--corpus-exclusions "$(CORPUS_MANIFEST)"
+    ifneq ($(strip $(CORPUS_MANIFEST_SHA256)),)
+      CORPUS_ARGS += --corpus-exclusions-sha256 "$(strip $(CORPUS_MANIFEST_SHA256))"
+    endif
   else ifneq ($(CORPUS),current)
     $(error CORPUS must be current or clean, not "$(CORPUS)")
+  endif
+  ifneq ($(CORPUS),clean)
+    ifneq ($(strip $(CORPUS_MANIFEST_SHA256)),)
+      $(error CORPUS_MANIFEST_SHA256 needs CORPUS=clean)
+    endif
   endif
 endif
 # ds-run COUNTERFACTUAL=1 also runs the pretraining evaluator, which reads the pretraining corpus, but ds-run has no
@@ -866,6 +877,7 @@ help:
 	@echo "    make seen-counts OUT=<new dir> [CONFIG=<config>] [SEED=42] [EPOCHS=100]  Planned visits per dataset and example (CPU, detached)"
 	@echo "    make verify-data EXPECTED=<yaml> [CONFIG=<config>] [REPORT=<new json>]  Training data matches the expected inventory? (CPU)"
 	@echo "    make train CONFIG=m CORPUS=clean CORPUS_MANIFEST=<json>  Skip the manifest's graphs (also check-epoch-plan, eval-pretrain)"
+	@echo "    ... CORPUS_MANIFEST_SHA256=<digest>                      Clean control: refuse any other manifest or an unrecorded scope"
 	@echo "    make test-unit                       Run the complete unit-test suite"
 	@echo "    make env-check [ENV_CHECK_ARGS=--warn]  Compare the active environment with environment/lock.txt (CPU)"
 	@echo "    make eval-pretrain CKPT=<ckpt> SPLIT=test GPU=<id> OUT=<new dir>  Offline checkpoint eval (GPU)"

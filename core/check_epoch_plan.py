@@ -15,6 +15,7 @@ import sys
 
 from core.pretraining_config import check_yaml_keys, create_pretraining_config, load_config_yaml
 from core.train_pretrain import _build_train_batch_sampler, load_universal_dataset, split_dataset
+from data_loading.corpus_exclusions import enforce_manifest_pin
 
 
 def natural_plan_counts(config, epochs: int) -> tuple[int | None, list[dict]]:
@@ -63,6 +64,9 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--corpus-exclusions", default=None,
                         help="Override multi_domain.corpus_exclusions: plan the corpus without the manifest's graph ids")
+    parser.add_argument("--corpus-exclusions-sha256", type=str, default=None,
+                        help="Clean control: require the manifest to have exactly this SHA-256 and to record a "
+                             "downstream reference scope equal to the active downstream tasks (default: off)")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
@@ -75,6 +79,7 @@ def main() -> int:
         if not isinstance(config_dict.get("multi_domain"), dict):
             parser.error("--corpus-exclusions needs a config with a multi_domain section")
         config_dict["multi_domain"] = {**config_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
+    enforce_manifest_pin((config_dict.get("multi_domain") or {}).get("corpus_exclusions"), args.corpus_exclusions_sha256)
     config = create_pretraining_config(**config_dict)
     fixed, rows = natural_plan_counts(config, args.epochs)
     counts = [row["natural_batches"] for row in rows]

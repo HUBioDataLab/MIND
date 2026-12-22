@@ -120,6 +120,7 @@ from core.pretraining_config import (
     validate_unimol_bond_threshold,
 )
 from core.pretraining_model import PretrainingESAModel
+from data_loading.corpus_exclusions import enforce_manifest_pin
 from data_loading.lazy_universal_dataset import LazyUniversalDataset
 from data_loading.pt_schema import edge_free_runtime_contract_from_config
 
@@ -704,6 +705,9 @@ def parse_args(argv=None):
     parser.add_argument("--corpus-exclusions", default=None,
                         help="Override multi_domain.corpus_exclusions (a mind_corpus_exclusions_v1 manifest of graph ids "
                              "dropped from the evaluated split; default: the evaluation config's setting)")
+    parser.add_argument("--corpus-exclusions-sha256", type=str, default=None,
+                        help="Clean control: require the manifest to have exactly this SHA-256 and to record a "
+                             "downstream reference scope equal to the active downstream tasks (default: off)")
     parser.add_argument("--domains", default=None, help="comma list (protein,rna,unimol,coconut); default: all enabled")
     parser.add_argument("--max-batches", type=int, default=None, help="cap on batches per domain")
     parser.add_argument("--max-atoms-per-batch", type=int, default=None, help="override the config atom budget")
@@ -750,6 +754,7 @@ def parse_args(argv=None):
 
 
 def _prepare_paths(args) -> tuple:
+    enforce_manifest_pin(args.corpus_exclusions, args.corpus_exclusions_sha256)
     ckpt = Path(args.ckpt).expanduser().resolve()
     if not ckpt.is_file():
         raise FileNotFoundError(f"checkpoint does not exist or is not a file: {ckpt}")
@@ -770,6 +775,15 @@ def _trainer_device(device: str) -> tuple:
     if device.type == "cpu":
         return "cpu", 1
     raise ValueError(f"unsupported device: {device}")
+
+
+def apply_corpus_exclusions_override(args, eval_dict: dict) -> None:
+    """Apply ``--corpus-exclusions`` to ``eval_dict``; the real run and the plan both use this one function."""
+    if args.corpus_exclusions is None:
+        return
+    if not isinstance(eval_dict.get("multi_domain"), dict):
+        raise ValueError("--corpus-exclusions needs an evaluation config with a multi_domain section")
+    eval_dict["multi_domain"] = {**eval_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
 
 
 def evaluate(args) -> dict:
@@ -811,10 +825,7 @@ def _evaluate(args, ckpt: Path, out: Path, accelerator, devices, ckpt_sha256: st
         eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
     if args.num_workers is not None:
         eval_dict["num_workers"] = int(args.num_workers)
-    if args.corpus_exclusions is not None:
-        if not isinstance(eval_dict.get("multi_domain"), dict):
-            raise ValueError("--corpus-exclusions needs an evaluation config with a multi_domain section")
-        eval_dict["multi_domain"] = {**eval_dict["multi_domain"], "corpus_exclusions": args.corpus_exclusions}
+    apply_corpus_exclusions_override(args, eval_dict)
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:
@@ -1013,6 +1024,7 @@ def plan_evaluation(args) -> dict:
         eval_dict["max_atoms_per_batch"] = int(args.max_atoms_per_batch)
     if args.num_workers is not None:
         eval_dict["num_workers"] = int(args.num_workers)
+    apply_corpus_exclusions_override(args, eval_dict)
     eval_dict["use_wandb"] = False
     eval_config = create_pretraining_config(**eval_dict)
     if ignored:

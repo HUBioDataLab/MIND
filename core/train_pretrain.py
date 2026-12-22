@@ -45,7 +45,8 @@ from data_loading.cache_to_pyg import OptimizedUniversalQM9Dataset
 from data_loading.pretraining_transforms import MaskAtomTypes, AddRandomNoise
 from data_loading.chunk_names import is_staging_chunk_dir
 from data_loading.chunk_sampler import ChunkAwareSampler
-from data_loading.corpus_exclusions import corpus_exclusions_from_config_value, verify_manifest_identity
+from data_loading.corpus_exclusions import (
+    corpus_exclusions_from_config_value, enforce_manifest_pin, verify_manifest_identity)
 from data_loading.dynamic_chunk_sampler import DynamicChunkAwareBatchSampler
 from data_loading.pt_schema import edge_free_runtime_contract_from_config
 from data_loading.improved_dynamic_sampler import ImprovedDynamicBatchSampler
@@ -1348,6 +1349,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--corpus-exclusions", type=str, default=None,
                         help="Override multi_domain.corpus_exclusions: a mind_corpus_exclusions_v1 JSON manifest of graph ids "
                              "removed from train, val and test at load time")
+    parser.add_argument("--corpus-exclusions-sha256", type=str, default=None,
+                        help="Clean control: require the manifest to have exactly this SHA-256 and to record a "
+                             "downstream reference scope equal to the active downstream tasks (default: off)")
     parser.add_argument("--checkpoint-every-n-epochs", type=_non_negative_int, default=None,
                         help="Override checkpoint_every_n_epochs (0 = off)")
     parser.add_argument("--checkpoint-epochs", type=_positive_int_list, default=None,
@@ -1405,6 +1409,7 @@ def apply_cli_overrides(config_dict: dict, args, parser) -> dict:
             parser.error("--corpus-exclusions needs a config with a multi_domain section")
         config_dict['multi_domain'] = {**config_dict['multi_domain'], 'corpus_exclusions': args.corpus_exclusions}
         print(f"Using corpus exclusion manifest: {args.corpus_exclusions}")
+    enforce_manifest_pin((config_dict.get('multi_domain') or {}).get('corpus_exclusions'), args.corpus_exclusions_sha256)
 
     if args.checkpoint_every_n_epochs is not None:
         config_dict['checkpoint_every_n_epochs'] = args.checkpoint_every_n_epochs

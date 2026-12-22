@@ -69,8 +69,9 @@ SELECTABLE = {
     "multitarget_regression": (None, False, (("all", "rmse"), ("all", "mae"))),
     "multilabel_masked": ("roc_auc", True, (("all", "roc_auc"), ("all", "prc_auc"))),
 }
-# Rough seconds of one seed-0 probe at one job at a time, from earlier ds-run logs of 30M models (linear, mlp); an
-# estimate for the plan text only, other tasks are counted with DEFAULT_SECONDS.
+# Rough planning heuristic: seconds of one seed-0 probe at one job at a time (linear, mlp). It is not a measurement and
+# depends on the machine and the model, so measure locally; it only feeds the plan text, and tasks that are not listed
+# are counted with DEFAULT_SECONDS.
 SECONDS = {"ec": (50, 60), "go_mf": (70, 90), "fold": (25, 35), "lba": (10, 15), "mn_esol": (10, 10)}
 DEFAULT_SECONDS = (60, 60)
 
@@ -248,8 +249,8 @@ def plan_text(planned: list, args) -> str:
     seconds = sum(estimate_seconds(job) for job in todo)
     lines += ["", f"{len(planned)} setting runs planned, {len(todo)} to run, {len(planned) - len(todo)} already complete.",
               f"ESTIMATE (not measured here): {seconds / 60:.0f} min of probe time in total, about "
-              f"{seconds / 60 / args.jobs:.0f} min wall with {args.jobs} job(s) at a time; from seed-0 runs of 30M models, "
-              f"{', '.join(f'{t} {SECONDS[t][1]} s' for t in SECONDS)} (mlp)."]
+              f"{seconds / 60 / args.jobs:.0f} min wall with {args.jobs} job(s) at a time; a rough planning heuristic "
+              f"(per seed-0 probe, mlp: {', '.join(f'{t} {SECONDS[t][1]} s' for t in SECONDS)}), so measure locally."]
     return "\n".join(lines)
 
 
