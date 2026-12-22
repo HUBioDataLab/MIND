@@ -42,7 +42,7 @@ Layout under the outputs root (``--outputs-root``, else ``$MIND_OUTPUTS_ROOT``, 
         manifest.json            run manifest of the training process
         active.json              identity of the process the driver waits for (training or evaluation)
         stages/<stage>.json      completion markers (done or failed, with the reason)
-        stages/<stage>.pin.json  commit a snapshot or eval stage first started on (see ``--allow-code-change``)
+        stages/<stage>.pin.json  commit a snapshot or eval stage runs on, with every change of it
         train/                   core.train_pretrain output (process.json, csv_logs/, epoch-NNN.ckpt, last.ckpt,
                                  resume-epoch-NNN.ckpt + .ready.json, superseded/attempt-<n>/)
     scaling/gpu_locks/<uuid>.json   GPU reservations (``--lock-dir`` or $MIND_GPU_LOCK_DIR overrides the directory)
@@ -175,6 +175,10 @@ def git_state(repo: Path = REPO_ROOT) -> tuple[str, bool]:
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ScalingError(f"cannot read the git state of {repo}: {exc}") from exc
     return commit, dirty
+
+
+def code_text(commit: str, dirty: bool) -> str:
+    return f"{commit} (dirty)" if dirty else commit
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1130,17 +1134,15 @@ class Check:
     detail: str
 
 
-def pin_problems(files: RunFiles, stages: list, commit: str, allow_change: bool) -> Optional[list]:
-    """Commit-pin problems of the requested snapshot/eval stages; ``None`` when no pending stage holds a pin."""
+def pin_changes(files: RunFiles, stages: list, commit: str, dirty: bool) -> Optional[list]:
+    """Requested snapshot/eval stages that started on other code; ``None`` when no pending stage holds a pin."""
     pins = {stage: files.pin(stage) for stage in stages if stage in PINNED_STAGES and not files.done(stage)}
     pins = {stage: pin for stage, pin in pins.items() if pin is not None}
     if not pins:
         return None
-    if allow_change:
-        return []
-    return [f"stage {stage} started on commit {pin['git_commit']}, the checkout is {commit}; continue from the "
-            "pinned commit, or pass ALLOW_CODE_CHANGE=1 (--allow-code-change) to re-pin the stage deliberately"
-            for stage, pin in pins.items() if pin["git_commit"] != commit]
+    return [f"stage {stage} started on commit {code_text(pin['git_commit'], pin['git_dirty'])}, the checkout is "
+            f"{code_text(commit, dirty)}"
+            for stage, pin in pins.items() if (pin["git_commit"], pin["git_dirty"]) != (commit, dirty)]
 
 
 @dataclass
@@ -1153,7 +1155,6 @@ class Request:
     expected: Optional[Path] = None
     bench: Optional[Path] = None
     allow_dirty: bool = False
-    allow_code_change: bool = False         # continue a pinned snapshot/eval stage on another commit (re-pins it)
     nvidia_smi: str = "nvidia-smi"
     resume: str = "auto"
     force: bool = False
@@ -1382,16 +1383,16 @@ def preflight(request: Request, commands: Commands, host: GpuHost, locks: GpuLoc
             result.data_sha256 = sha256_file(Path(request.expected))
     try:
         result.commit, result.dirty = commands.git_state()
-        result.add("git", f"uncommitted changes in {REPO_ROOT} (ALLOW_DIRTY=1 records them as dirty)"
-                   if result.dirty and not request.allow_dirty else [],
-                   f"{result.commit}{' (dirty)' if result.dirty else ''}")
+        result.add("git", [], code_text(result.commit, result.dirty) + (
+            f"; WARNING (the launch continues): uncommitted changes in {REPO_ROOT}, recorded as dirty"
+            if result.dirty and not request.allow_dirty else ""))
     except ScalingError as exc:
         result.add("git", str(exc), "")
     else:
-        pinned = pin_problems(files, request.stages, result.commit, request.allow_code_change)
-        if pinned is not None:
-            result.add("code", pinned, f"checkout {result.commit} matches the commit pinned by the earlier "
-                                       "snapshot/eval stage start")
+        changed = pin_changes(files, request.stages, result.commit, result.dirty)
+        if changed is not None:
+            result.add("code", [], f"WARNING (the launch continues): {'; '.join(changed)}" if changed else
+                       f"checkout {result.commit} matches the commit pinned by the earlier snapshot/eval stage start")
     problems = resume_problems(files, params, config, request.stages, request.resume)
     problems += data_binding_problems(read_json(files.run_json), result.data_sha256, request.expected is not None,
                                       params.run, train_pending="train" in request.stages and not files.done("train"))
@@ -1600,6 +1601,21 @@ def effective_params(params: Params, record: dict) -> Params:
                                milestones=tuple(sorted({k for k in params.milestones if k < final} | {final})))
 
 
+def reconcile_snapshots(text: str, planned: Params, realized: Params) -> tuple[str, list]:
+    """``EVAL_SNAPSHOTS`` for a run that ended early: (selector valid for ``realized``, dropped planned epochs).
+
+    Only epochs that were planned milestones and never came to exist are dropped; ``final`` and ``all`` need no change,
+    and an epoch that was never a milestone stays in the list for ``selected_snapshots`` to refuse.
+    """
+    if (text or "final").strip().lower() in ("final", "all"):
+        return text, []
+    listed = _int_list(text, "EVAL_SNAPSHOTS")
+    dropped = [k for k in listed if k in planned.milestones and k not in realized.milestones]
+    if not dropped:
+        return text, []
+    return ",".join(str(k) for k in listed if k not in dropped) or "final", dropped
+
+
 def training_problems(train_dir: Path, *, params: Params, config: ConfigInfo, worker_pid: Optional[int],
                       returncode: Optional[int], commands: Commands,
                       first_csv_version: Optional[int]) -> tuple[list, list]:
@@ -1712,7 +1728,7 @@ class Driver:
         self.child: Optional[subprocess.Popen] = None
         self.record = read_json(self.files.run_json)
         self.warned = False     # the keep-free warning is printed once, not at every wait poll
-        self.pinned: dict = {}  # stage -> commit pinned for the running stage
+        self.pinned: dict = {}  # stage -> (commit, dirty) recorded for the running stage
         self._lock_handle = None
 
     def say(self, message: str) -> None:
@@ -1746,46 +1762,52 @@ class Driver:
     def _adopt_early_stop(self) -> None:
         """After a run that the stop rule ended before EPOCHS, the later stages use the epoch it ended at as final."""
         record = early_stop(self.files.train_dir, self.params)
-        if record is not None:
-            self.params = self.request.params = effective_params(self.params, record)
-            self.say(f"the stop rule ended the run after {record['completed_epochs']} epochs: the final epoch of the "
-                     "snapshot and eval stages is that one")
+        if record is None:
+            return
+        planned, requested = self.params, self.request.eval_snapshots
+        self.params = self.request.params = effective_params(planned, record)
+        self.say(f"the stop rule ended the run after {record['completed_epochs']} epochs: the final epoch of the "
+                 "snapshot and eval stages is that one")
+        self.request.eval_snapshots, dropped = reconcile_snapshots(requested, planned, self.params)
+        if dropped:
+            self.say(f"WARNING: EVAL_SNAPSHOTS={requested}: epoch(s) {', '.join(map(str, dropped))} do not exist "
+                     f"because the run ended early; evaluating EVAL_SNAPSHOTS={self.request.eval_snapshots} and the "
+                     f"final epoch {self.params.epochs}")
 
     def _pin_stage(self, stage: str) -> None:
-        """Pin a snapshot/eval stage to the commit it first started on; a later start must run the same commit.
+        """Record the commit a snapshot/eval stage runs on; a later change is recorded and warned about, never refused.
 
         The stages import code in new processes (every eval job, every snapshot), so a merge or checkout in the
-        source directory between two moments would mix commits under one result. The commit of the checkout is
-        compared at the stage start and before every child process and snapshot. Uncommitted edits are not seen.
+        source directory between two moments mixes commits under one result. The commit of the checkout is
+        compared at the stage start and before every child process and snapshot, and so is whether the tree has
+        uncommitted edits (not their content).
         """
         self.pinned = {}
         if stage not in PINNED_STAGES:
             return
         commit, dirty = self.commands.git_state()
         pin = self.files.pin(stage)
-        if pin is not None and pin["git_commit"] != commit:
-            if not self.request.allow_code_change:
-                raise ScalingError(f"stage {stage} started on commit {pin['git_commit']} and the checkout is now "
-                                   f"{commit}; refusing to mix commits (ALLOW_CODE_CHANGE=1 re-pins the stage)")
-            self.say(f"WARNING: stage {stage} re-pinned from commit {pin['git_commit']} to {commit} "
-                     "(ALLOW_CODE_CHANGE=1)")
-            pin = {**pin, "git_commit": commit, "git_dirty": dirty,
-                   "repinned": [*pin.get("repinned", []), {"from": pin["git_commit"], "to": commit,
-                                                           "utc": utc_now()}]}
-            write_json_atomic(self.files.pin_path(stage), pin)
-        elif pin is None:
+        if pin is None:
             pin = {"stage": stage, "git_commit": commit, "git_dirty": dirty, "pinned_utc": utc_now()}
             write_json_atomic(self.files.pin_path(stage), pin)
-            self.say(f"stage {stage}: pinned to commit {commit}{' (dirty)' if dirty else ''}")
-        self.pinned = {stage: pin["git_commit"]}
+            self.say(f"stage {stage}: pinned to commit {code_text(commit, dirty)}")
+        self.pinned = {stage: (pin["git_commit"], pin["git_dirty"])}
+        self._check_pin()
 
     def _check_pin(self) -> None:
-        """Before a child process or snapshot: the checkout still has the commit of the running stage."""
-        for stage, pinned in self.pinned.items():
-            commit, _ = self.commands.git_state()
-            if commit != pinned:
-                raise ScalingError(f"stage {stage} is pinned to commit {pinned} but the checkout is now {commit}; "
-                                   "nothing more was started (finish from the pinned commit or ALLOW_CODE_CHANGE=1)")
+        """At the stage start and before a child process or snapshot: record and warn when the code changed."""
+        for stage, pinned in list(self.pinned.items()):
+            commit, dirty = self.commands.git_state()
+            if (commit, dirty) == pinned:
+                continue
+            self.say(f"WARNING: the code changed since stage {stage} started: commit {code_text(*pinned)} -> "
+                     f"{code_text(commit, dirty)}; the stage continues (recorded in {self.files.pin_path(stage)})")
+            pin = self.files.pin(stage)
+            write_json_atomic(self.files.pin_path(stage), {
+                **pin, "git_commit": commit, "git_dirty": dirty,
+                "repinned": [*pin.get("repinned", []), {
+                    "from": pinned[0], "from_dirty": pinned[1], "to": commit, "to_dirty": dirty, "utc": utc_now()}]})
+            self.pinned[stage] = (commit, dirty)
 
     def _unlock(self) -> None:
         if self._lock_handle is not None:
@@ -1977,9 +1999,10 @@ class Driver:
             return [f"the resume plan changed after the preflight (planned {_plan_text(source)}, now "
                     f"{_plan_text(fresh)}); nothing was started; run the command again"], {}
         commit, dirty = self.commands.git_state()           # the commit of this attempt, not only of the creation
-        if commit != self.record["git_commit"]:
-            self.say(f"WARNING: this attempt runs commit {commit}; the run was created on "
-                     f"{self.record['git_commit']}")
+        created = (self.record["git_commit"], self.record["git_dirty"])
+        if (commit, dirty) != created:
+            self.say(f"WARNING: this attempt runs commit {code_text(commit, dirty)}; the run was created on "
+                     f"{code_text(*created)}")
         if source is not None and source["kind"] == "complete":
             problems, warnings = training_problems(files.train_dir, params=params, config=config, worker_pid=None,
                                                    returncode=None, commands=self.commands,
@@ -2241,7 +2264,6 @@ def driver_argv(commands: Commands, request: Request) -> list:
              if request.eval_ri_finetune_tasks is not None else [])
     argv += ["--ckpt", params.ckpt] if params.ckpt else []
     argv += ["--force"] if request.force else []
-    argv += ["--allow-code-change"] if request.allow_code_change else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
     argv += ["--expected", str(Path(request.expected).resolve())] if request.expected is not None else []
     return argv + (["--pilot"] if params.pilot else [])
@@ -2697,8 +2719,9 @@ def _positive(text: str) -> int:
     return value
 
 
-ALLOW_CODE_CHANGE_HELP = ("continue a snapshot or eval stage on a commit other than the one it first started on "
-                          "(the stage is re-pinned and the change is recorded)")
+ALLOW_DIRTY_HELP = "leave out the preflight warning about uncommitted changes (they are recorded as dirty either way)"
+ALLOW_CODE_CHANGE_HELP = ("no effect, accepted for existing commands: a snapshot or eval stage always continues on "
+                          "another commit, with a warning and a record of the change")
 
 
 def _add_keep_free(parser: argparse.ArgumentParser) -> None:
@@ -2717,13 +2740,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--expected", type=Path, default=None, help="expected data inventory (make verify-data)")
     run.add_argument("--bench", type=Path, default=None, help="bench-steps report for the ETA")
     run.add_argument("--plan", action="store_true", help="print the stages and commands; start and write nothing")
-    run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--allow-dirty", action="store_true", help=ALLOW_DIRTY_HELP)
     run.add_argument("--allow-code-change", action="store_true", help=ALLOW_CODE_CHANGE_HELP)
     run.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
     drive = commands.add_parser("drive", help="the driver itself (started by run)")
     _add_run_args(drive)
     _add_common(drive)
-    drive.add_argument("--allow-code-change", action="store_true", help=argparse.SUPPRESS)
     drive.add_argument("--resume-source", type=json.loads, default=None, help=argparse.SUPPRESS)
     drive.add_argument("--expected", type=Path, default=None, help=argparse.SUPPRESS)
     status = commands.add_parser("status")
@@ -2744,7 +2766,7 @@ def build_parser() -> argparse.ArgumentParser:
     pilot.add_argument("--expected", type=Path, default=None)
     pilot.add_argument("--bench", type=Path, default=None)
     pilot.add_argument("--plan", action="store_true")
-    pilot.add_argument("--allow-dirty", action="store_true")
+    pilot.add_argument("--allow-dirty", action="store_true", help=ALLOW_DIRTY_HELP)
     pilot.add_argument("--ready-timeout", type=float, default=READY_TIMEOUT_SECONDS)
     _add_keep_free(pilot)
     _add_common(pilot)
@@ -2792,7 +2814,7 @@ def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
                    eval_gpus=parse_gpus(args.eval_gpus, "EVAL_GPUS"), layout=layout,
                    expected=getattr(args, "expected", None), bench=getattr(args, "bench", None),
                    allow_dirty=getattr(args, "allow_dirty", False),
-                   allow_code_change=getattr(args, "allow_code_change", False), nvidia_smi=args.nvidia_smi,
+                   nvidia_smi=args.nvidia_smi,
                    resume=args.resume, force=args.force, resume_every=args.resume_every,
                    resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
                    eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None

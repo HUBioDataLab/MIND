@@ -57,8 +57,8 @@ another one.
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it; the driver runs `verify_data` on it again under the run lock, so `EXPECTED` is passed on to it (no digest argument counts as proof) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
-| `ALLOW_DIRTY` | `1` accepts uncommitted changes (recorded as `git_dirty` in `run.json`) | refused |
-| `ALLOW_CODE_CHANGE` | `1` lets a snapshot or eval stage continue on a commit other than the one it first started on (the stage is re-pinned and the change is recorded in `stages/<stage>.pin.json`) | refused |
+| `ALLOW_DIRTY` | `1` leaves out the preflight warning about uncommitted changes (recorded as `git_dirty` in `run.json` either way) | warning |
+| `ALLOW_CODE_CHANGE` | no effect, accepted for existing commands: a snapshot or eval stage always continues on changed code, with a warning (see Commit record) | none |
 | `CKPT` | full Lightning checkpoint to continue training from (a new run; `EPOCHS` is the total target) | from scratch |
 | `FORCE` | `1` accepts the soft checks of `CKPT` (`seed`, `schedule_length`, `config`), never a hard one | refused |
 | `RESUME` | `auto`: an interrupted train stage of the same run continues from its newest epoch-boundary checkpoint; `no`: refuse it | `auto` |
@@ -76,8 +76,8 @@ another one.
   counts (30m: downstream encoder 30,760,154, pretraining heads 1,900,307, total 32,660,461);
 - `tools/env_check.py` passes (the environment matches `environment/lock.txt`);
 - with `EXPECTED=<yaml>`, `data_loading.verify_data` passes for the config, seed and epochs;
-- the Git tree is clean (or `ALLOW_DIRTY=1`);
-- a snapshot or eval stage that started earlier runs on the same commit (below);
+- the Git state is readable; uncommitted changes give a warning, never a refusal;
+- a snapshot or eval stage that started earlier on other code gives a warning, never a refusal (below);
 - the run directory is new, or it is the same run with the same parameter set and config (a resume; parameters left
   out are taken from its record, an explicit one that differs is refused), and no other process writes its training
   directory;
@@ -88,13 +88,13 @@ another one.
 - `MIND_RESULTS_ROOT` is set (the Makefile sets it) when the eval stage is requested;
 - free disk space covers the checkpoints plus a 20 GiB margin.
 
-**Commit pin.** The snapshot and eval stages import code in new processes (every snapshot, every evaluation job). The
+**Commit record.** The snapshot and eval stages import code in new processes (every snapshot, every evaluation job). The
 first start of such a stage writes the checkout commit to `stages/<stage>.pin.json`. A later start of the stage, and every
-child process or snapshot inside it, compares the checkout commit with the pin and refuses on a difference, so a merge or
-checkout in the source directory cannot mix commits inside one stage. The training stage is not pinned, and an
-evaluation may run on a newer commit than the training: the pin is per stage. Only the commit is compared, not uncommitted
-edits. `ALLOW_CODE_CHANGE=1` re-pins deliberately and records the change. For evaluations that run for days, start them
-from a separate clean worktree of one commit.
+child process or snapshot inside it, compares the checkout commit, and whether the tree has uncommitted edits, with that record. On a difference the driver log gets a
+`WARNING` with the old and new commit, the file takes the new commit and lists the change with its time under `repinned`,
+and the stage continues; results of one stage can then come from more than one commit. The training stage has no such file
+(its manifest records the commit of every attempt). The content of uncommitted edits is not compared. To keep a long
+evaluation on one commit, start it from a separate clean worktree.
 
 **Driver.** `make scale-run` then starts a driver process in its own session (closing the terminal does not stop
 it) and returns when the driver reports its first stage. The driver log is
@@ -127,7 +127,7 @@ driver started in its own session: `make scale-status` shows whether one is stil
 |---|---|---|
 | `train` | reserves the training GPU, starts `core.train_pretrain --config-yaml-path core/pretraining_config_scale_<size>.yaml --seed --max-epochs --lr --checkpoint-epochs <milestones> --output-dir <run>/train --resume-every --resume-keep [--ckpt-path <source>]` in its own session with `CUDA_VISIBLE_DEVICES=<TRAIN_GPU>`, marks the stage `running`, writes the run manifest, waits for it, releases the GPU | non-zero exit; a milestone checkpoint `epoch-NNN.ckpt` missing or holding another epoch or `global_step` than the completed epochs x `epoch_num_batches`; a non-finite loss or gradient norm, no validation loss, a CSV log that ends before the planned steps, or a last validation row older than the last planned step, in the CSV log |
 
-A run whose size config sets `convergence_stopping` can end before `EPOCHS`: the stop rule leaves `convergence_stop.json` in `train/` and `epoch-<N>.ckpt` for the epoch it stopped after. The train stage then counts that ending as finished (not as a CSV log that ends early), checks the milestones up to that epoch and the final checkpoint, and records `stop_reason`, `stopped_after_epochs` and `stopped_at_step` in the stage marker; the snapshot and eval stages use the epoch the run stopped at as its final epoch. `EPOCHS` stays the ceiling.
+A run whose size config sets `convergence_stopping` can end before `EPOCHS`: the stop rule leaves `convergence_stop.json` in `train/` and `epoch-<N>.ckpt` for the epoch it stopped after. The train stage then counts that ending as finished (not as a CSV log that ends early), checks the milestones up to that epoch and the final checkpoint, and records `stop_reason`, `stopped_after_epochs` and `stopped_at_step` in the stage marker; the snapshot and eval stages use the epoch the run stopped at as its final epoch. Epochs listed in `EVAL_SNAPSHOTS` that the run never reached are dropped with one `WARNING` in the driver log; the listed milestones that exist and the final snapshot are evaluated. `EPOCHS` stays the ceiling.
 | `snapshot` | `downstream.common.registry.snapshot_model` for every milestone: `models/<run>_epoch<k>/` | a checkpoint missing or with an unplanned step count; a snapshot of that name with another sha256 (changed content is refused; the same sha256 is accepted unchanged) |
 | `eval` | waits until every evaluation GPU is idle and unreserved, reserves them, then runs the job matrix below: the final snapshot, its random-init control and their comparison, plus `downstream.run_all --model <run>_epoch<k>` (probe heads) for the milestones `EVAL_SNAPSHOTS` selects; its marker records the evaluated snapshots and the random-init matrix | `run_all` exits non-zero (a failed or missing job; its summary lists them) |
 

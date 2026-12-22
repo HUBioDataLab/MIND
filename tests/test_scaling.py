@@ -43,6 +43,7 @@ parser.add_argument("--resume-keep", type=int, default=2)
 args = parser.parse_args()
 mode = os.environ.get("FAKE_TRAIN_MODE", "ok")
 crash_after = int(os.environ.get("FAKE_CRASH_AFTER", "0"))
+stop_after = int(os.environ.get("FAKE_STOP_AFTER", "0"))   # end early, as the convergence rule does
 batches = int(os.environ.get("FAKE_BATCHES", "4"))
 out = args.output_dir
 os.makedirs(out, exist_ok=True)
@@ -78,7 +79,7 @@ for epoch in range(start, args.max_epochs):
         rows.append({"epoch": epoch, "step": (epoch + 1) * batches - 1, "train_total_loss_step": "",
                      "val_total_loss": 1.0 / (epoch + 2)})
     completed = epoch + 1
-    if completed in milestones and not (mode == "nockpt" and completed == args.max_epochs):
+    if (completed in milestones or completed == stop_after) and not (mode == "nockpt" and completed == args.max_epochs):
         write_ckpt(os.path.join(out, f"epoch-{completed:03d}.ckpt"), completed,
                    completed * batches - (1 if mode == "short" else 0))
     if args.resume_every and completed % args.resume_every == 0 and completed < args.max_epochs:
@@ -92,7 +93,7 @@ for epoch in range(start, args.max_epochs):
         for old in ready[:-args.resume_keep]:
             os.remove(old)
             os.remove(old.replace(".ready.json", ".ckpt"))
-    if crash_after and completed == crash_after:
+    if completed in (crash_after, stop_after):
         break
 with open(os.path.join(out, "csv_logs", f"version_{version}", "metrics.csv"), "w", newline="") as handle:
     writer = csv.DictWriter(handle, fieldnames=["epoch", "step", "train_total_loss_step", "val_total_loss"])
@@ -101,6 +102,9 @@ with open(os.path.join(out, "csv_logs", f"version_{version}", "metrics.csv"), "w
 if crash_after and crash_after < args.max_epochs:
     print("trainer crashed", flush=True)
     sys.exit(3)
+if stop_after:
+    with open(os.path.join(out, "convergence_stop.json"), "w") as handle:
+        json.dump({"reason": "convergence", "completed_epochs": stop_after, "global_step": stop_after * batches}, handle)
 print("finished", flush=True)
 '''
 
@@ -364,18 +368,27 @@ def test_preflight_refuses_wrong_parameter_counts(env):
     assert "expected" in _failed(env.preflight(env.request()), "parameters")[0].detail
 
 
-def test_preflight_refuses_environment_data_git_and_missing_results_root(env, monkeypatch):
+def test_preflight_refuses_environment_data_and_missing_results_root(env, monkeypatch):
     failing = [sys.executable, "-c", "print('FAIL: mismatch'); raise SystemExit(1)"]
     env.commands.env_check = failing
     env.commands.verify_data = failing
-    env.commands.git_state = lambda: ("c0ffee", True)
     monkeypatch.delenv("MIND_RESULTS_ROOT")
     check = env.preflight(env.request(expected=env.tmp / "expected.yaml"))
-    assert {c.name for c in check.checks if not c.ok} == {"environment", "data", "git", "evaluation"}
+    assert {c.name for c in check.checks if not c.ok} == {"environment", "data", "evaluation"}
     assert "mismatch" in _failed(check, "environment")[0].detail
-    request = env.request()
-    request.allow_dirty = True
-    assert not _failed(env.preflight(request), "git")
+
+
+def test_uncommitted_changes_only_warn_at_preflight_and_are_recorded(env):
+    env.commands.git_state = lambda: ("c0ffee", True)
+    details = {}
+    for allow in (False, True):
+        check = env.preflight(env.request(allow_dirty=allow))
+        assert check.ok, check.text()
+        details[allow], = [c.detail for c in check.checks if c.name == "git"]
+    assert "WARNING" in details[False] and "WARNING" not in details[True] and "(dirty)" in details[True]
+    request = env.request(epochs=1)
+    assert env.drive(request)[0] == 0
+    assert json.loads(request.files.run_json.read_text())["git_dirty"] is True
 
 
 def test_plan_prints_commands_and_writes_nothing(env, capsys):
@@ -1514,6 +1527,50 @@ def test_the_final_snapshot_fine_tune_count_depends_on_the_seeds_through_the_npa
         scaling.make_params(size="30m", seed=42, lr=0.00025, epochs=100, heads="linear,mlp"))
 
 
+# -- a run that converges before its planned EPOCHS -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("selector, stop_after, milestones_evaluated, dropped", [
+    ("all", 2, [1], None),
+    ("1,3,4", 2, [1], "3, 4"),          # one kept, one milestone and the planned final epoch gone
+    ("1 2 4", 2, [1], "4"),             # the run ended at a requested milestone: evaluated once, as the final
+    ("3,4", 2, [], "3, 4"),             # nothing of the request exists: the final snapshot only
+    ("1,3", 3, [1], None),              # every requested epoch exists
+])
+def test_an_early_stop_still_evaluates_the_snapshots_that_exist(env, monkeypatch, selector, stop_after,
+                                                               milestones_evaluated, dropped):
+    monkeypatch.setenv("FAKE_STOP_AFTER", str(stop_after))
+    request = env.request(epochs=4, milestones="1,2,3", eval_snapshots=selector)
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    assert all(request.files.done(stage) for stage in ("train", "snapshot", "eval"))
+    expected = [scaling.snapshot_name(request.params.run, k) for k in [stop_after, *milestones_evaluated]]
+    assert request.files.marker("eval")["evaluated_snapshots"] == expected
+    assert [call[call.index("--model") + 1] for call in env.eval_calls()] == expected
+    warnings = [m for m in messages if "WARNING: EVAL_SNAPSHOTS" in m]
+    assert len(warnings) == (1 if dropped else 0)
+    if dropped:
+        assert f"epoch(s) {dropped} do not exist" in warnings[0]
+
+
+def test_an_eval_stage_started_later_reconciles_the_snapshots_of_an_early_stop(env, monkeypatch):
+    monkeypatch.setenv("FAKE_STOP_AFTER", "2")
+    assert env.drive(env.request(epochs=4, milestones="1,3", stages="train,snapshot"))[0] == 0
+    later = env.request(epochs=4, milestones="1,3", stages="eval", eval_snapshots="1,3")
+    code, messages = env.drive(later)
+    assert code == 0, messages
+    assert later.files.marker("eval")["evaluated_snapshots"] == [
+        scaling.snapshot_name(later.params.run, k) for k in (2, 1)]
+
+
+def test_reconciling_never_hides_an_epoch_that_was_not_planned():
+    planned = scaling.make_params(size=SIZE, seed=42, lr=0.00025, epochs=4, milestones="1,3")
+    realized = scaling.effective_params(planned, {"completed_epochs": 2})
+    assert scaling.reconcile_snapshots("1,3,7", planned, realized) == ("1,7", [3])
+    with pytest.raises(scaling.ScalingError, match="EVAL_SNAPSHOTS"):
+        scaling.selected_snapshots(realized, "1,7")
+
+
 # -- commit pin of the snapshot and eval stages -------------------------------------------------------------------
 
 
@@ -1526,55 +1583,78 @@ def test_snapshot_and_eval_pin_the_commit_they_start_on_and_train_does_not(env):
     assert request.files.pin("train") is None
 
 
-def test_a_failed_eval_refuses_to_continue_on_another_commit_unless_allowed(env, monkeypatch):
+CHANGED_CODE = [("deadbeef", False), ("c0ffee", True), ("deadbeef", True)]      # commit, uncommitted edits, both
+
+
+def _code_warnings(messages):
+    return [m for m in messages if "WARNING: the code changed" in m]
+
+
+@pytest.mark.parametrize("changed", CHANGED_CODE)
+def test_code_change_at_preflight_only_warns(env, monkeypatch, changed):
+    monkeypatch.setenv("FAKE_EVAL_CODE", "1")
+    assert env.drive(env.request(epochs=1))[0] == 1
+    env.commands.git_state = lambda: changed
+    check = env.preflight(env.request(epochs=1, allow_dirty=True))
+    assert check.ok, check.text()
+    code, = [c for c in check.checks if c.name == "code"]
+    assert "WARNING" in code.detail and "c0ffee" in code.detail and scaling.code_text(*changed) in code.detail
+
+
+@pytest.mark.parametrize("changed", CHANGED_CODE)
+def test_code_change_at_stage_start_only_warns_and_continues(env, monkeypatch, changed):
     monkeypatch.setenv("FAKE_EVAL_CODE", "1")
     request = env.request(epochs=1)
     assert env.drive(request)[0] == 1
     monkeypatch.setenv("FAKE_EVAL_CODE", "0")
-    env.commands.git_state = lambda: ("deadbeef", False)
-    # the preflight refuses a stage that was pinned on another commit
-    check = env.preflight(env.request(epochs=1))
-    assert "c0ffee" in _failed(check, "code")[0].detail and "deadbeef" in _failed(check, "code")[0].detail
-    # the driver refuses it as well and starts no new evaluation
-    calls = len(env.eval_calls())
-    driver = scaling.Driver(env.request(epochs=1), env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
-                            out=lambda m: None)
-    assert driver.run() == 1 and len(env.eval_calls()) == calls
-    assert request.files.marker("eval")["status"] == "failed" and "ALLOW_CODE_CHANGE" in request.files.marker(
-        "eval")["reason"]
-    assert request.files.pin("eval")["git_commit"] == "c0ffee"
-    # a deliberate change re-pins the stage and records it
-    allowed = env.request(epochs=1, allow_code_change=True)
-    assert not _failed(env.preflight(allowed), "code")
-    driver = scaling.Driver(allowed, env.commands, env.host, env.locks, poll=0.05, gpu_wait_poll=0.01,
-                            out=lambda m: None)
-    assert driver.run() == 0
+    env.commands.git_state = lambda: changed
+    code, messages = env.drive(env.request(epochs=1, allow_dirty=True))
+    assert code == 0, messages
+    warning, = _code_warnings(messages)
+    assert "stage eval" in warning and f"c0ffee -> {scaling.code_text(*changed)}" in warning
     pin = request.files.pin("eval")
-    assert pin["git_commit"] == "deadbeef" and pin["repinned"][0]["from"] == "c0ffee"
+    assert (pin["git_commit"], pin["git_dirty"]) == changed
+    change, = pin["repinned"]
+    assert (change["from"], change["from_dirty"], change["to"], change["to_dirty"]) == ("c0ffee", False, *changed)
 
 
-def test_a_commit_change_inside_the_eval_stage_stops_before_the_next_job(env):
+@pytest.mark.parametrize("changed", CHANGED_CODE)
+def test_code_change_during_stage_only_warns_and_continues(env, changed):
     request = env.request(epochs=1)
     request = scaling.Request(**{**request.__dict__, "params": scaling.make_params(
         size=SIZE, seed=42, lr=0.00025, epochs=1, eval_tasks="ec,fold,mn_bbbp", heads="linear,finetune")})
-    env.commands.git_state = lambda: ("deadbeef" if env.eval_calls() else "c0ffee", False)
+    env.commands.git_state = lambda: changed if env.eval_calls() else ("c0ffee", False)
     code, messages = env.drive(request)
-    assert code == 1 and len(env.eval_calls()) == 1
-    assert "pinned to commit c0ffee" in request.files.marker("eval")["reason"]
+    assert code == 0, messages
+    assert len(env.eval_calls()) == len(scaling.eval_jobs(request.params)) > 1
+    assert len(_code_warnings(messages)) == len(request.files.pin("eval")["repinned"]) == 1
 
 
-def test_the_same_commit_continues_a_pinned_stage(env, monkeypatch):
+def test_code_change_between_snapshots_only_warns_and_continues(env):
+    request = env.request(epochs=2, milestones="1", stages="train,snapshot")
+    models = env.layout.outputs_root / "models"
+    env.commands.git_state = lambda: ("deadbeef" if models.exists() else "c0ffee", False)
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    assert len(request.files.marker("snapshot")["snapshots"]) == 2
+    assert len(_code_warnings(messages)) == len(request.files.pin("snapshot")["repinned"]) == 1
+
+
+def test_the_same_commit_continues_a_pinned_stage_without_a_warning(env, monkeypatch):
     monkeypatch.setenv("FAKE_EVAL_CODE", "1")
     request = env.request(epochs=1)
     assert env.drive(request)[0] == 1
     monkeypatch.setenv("FAKE_EVAL_CODE", "0")
-    assert env.drive(env.request(epochs=1))[0] == 0
+    code, messages = env.drive(env.request(epochs=1))
+    assert code == 0 and not _code_warnings(messages)
+    assert "repinned" not in request.files.pin("eval")
 
 
-def test_the_code_change_flag_reaches_the_driver_command(env):
-    request = env.request(epochs=1, allow_code_change=True)
-    assert "--allow-code-change" in scaling.driver_argv(env.commands, request)
-    assert "--allow-code-change" not in scaling.driver_argv(env.commands, env.request(epochs=1))
+def test_the_code_change_flag_is_still_accepted_and_changes_nothing(env):
+    parser = scaling.build_parser()
+    plain, flagged = (scaling.request_from_args(parser.parse_args(_cli(env, *extra)), env.layout)
+                      for extra in ((), ("--allow-code-change",)))
+    assert plain == flagged
 
 
 # -- milestone and terminal validation of a finished training --------------------------------------------------
