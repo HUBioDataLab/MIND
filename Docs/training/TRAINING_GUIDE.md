@@ -30,7 +30,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 |---|---|
 | `GPU` | GPU index or `auto` (the GPU with the most free memory, at least `MIN_VRAM_MB`, default 15000) |
 | `LOG` | log name prefix; the file is `logs/<MonthYear>/<LOG>_<datetime>.log` (fast configs add `fast`) |
-| `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`) |
+| `EPOCHS` | overrides `max_epochs` of the config (`--max-epochs`); an epoch is a fixed budget, not a pass over the data ([Epochs, batches and steps](#epochs-batches-and-steps)) |
 | `SEED` | overrides the config seed (`--seed`) |
 | `CKPT` | resumes full checkpoint state (`--ckpt-path`); combine with a larger `EPOCHS`; a low-level path that does not check the schedule, optimizer or position against the run (`make scale-run` runs the checks of [SCALING_RUNS](SCALING_RUNS.md)); it refuses, before any data is opened or any record is written, a checkpoint whose corpus (presence and content digest of the exclusion manifest), `coconut_masked_geometry_hiding` or `protein_block_mlm_ratio_range` differs from the run's, a checkpoint that names a manifest but recorded no digest, and a requested peak LR (`LR`, `--lr`, or the config's `lr`) that differs from the peak LR stored with the checkpoint's scheduler (which would otherwise be silently ignored; the message names both values) |
 | `RESUME` | `1` continues the newest intact epoch-boundary checkpoint of `OUTPUT_DIR` (`--resume-latest`); an error when there is none; not together with `CKPT` |
@@ -101,6 +101,65 @@ policies, the splits and the per-domain graph-size limit are described in the
 [data pipeline](../data/DATA_PIPELINE.md#loading-and-batching), together with how to
 check a log (`Ready! ... batches created` against consumed batches and per-domain
 totals) before calling a run full-pass.
+The definitions of epoch, batch and step and the epoch-to-steps conversion are in
+[Epochs, batches and steps](#epochs-batches-and-steps).
+
+## Epochs, batches and steps
+
+| Term | Meaning here |
+|---|---|
+| Batch | graphs packed whole, from all enabled domains, up to `max_atoms_per_batch` atoms (18,000 in the four-domain configs); the sampler plans the batches of an epoch in advance |
+| Step | one optimizer step: one forward/backward pass on one batch (no gradient accumulation, `devices: 1`), so steps = batches. `global_step`, the `step` column of the CSV log and the `step-NNNNNNNN.ckpt` milestones count steps |
+| Epoch | with `atom_sampling.enabled: true` (all 1M and fast configs): a fixed budget of `epoch_atom_budget` atoms in exactly `epoch_num_batches` batches. With `enabled: false` (the three-domain 40k baseline): one natural pass over the selected train graphs |
+| Domain share | `domain_weights` divide the atom budget of an epoch between the domains; they apply to the epoch total, not to each batch, so the mix of a single batch varies |
+| Planned visit | one selection of a train graph into the plan of an epoch |
+| Pass | planned visits of a domain divided by its number of train graphs (mean visits per graph); coverage is the fraction of graphs visited at least once |
+
+**Budget arithmetic** (`CONFIG=m` and the `pretraining_config_scale_*` configs): an epoch is 100,000,000 atoms
+(`epoch_atom_budget`) in 6,400 batches (`epoch_num_batches`) with weights 55 / 15 / 20 / 10, that is 55 M protein,
+15 M RNA, 20 M UniMol and 10 M COCONUT atoms. One epoch is therefore 6,400 steps and a batch holds 15,625 atoms on
+average, below the 18,000 packing cap. Atoms are the `num_atoms` of the chunk metadata (the node count of the stored graph).
+The sampler first packs the quota stream (about 6,085 batches in the plan logs, `natural=`) and then splits the
+largest batches until the count is exactly 6,400 (`ImprovedDynamicBatchSampler._split_batches_to_fixed_count`);
+a plan that needs more batches than the fixed count is refused. The count must stay constant because Lightning keeps
+the batch count of its first epoch (see the [data pipeline](../data/DATA_PIPELINE.md#loading-and-batching)).
+Neither number is a property of the data: 100 M atoms is about the size of an epoch of the 40k baseline and 6,400
+batches is that plan plus a margin of about 5 %.
+
+**Why passes differ by domain.** A domain is visited for its atom share, whatever the size of its corpus. In the
+scale-30m plan (seed 42, 100 epochs; train graphs: protein 894,444, RNA 6,930, UniMol 18,465,899, COCONUT 4,447,230)
+one epoch is 0.019 passes of protein, 1.05 of RNA, 0.040 of UniMol and 0.076 of COCONUT. Each epoch draws a new
+shuffled chunk order per domain (seed plus epoch) and takes graphs from its start until the quota is full; no position
+is carried to the next epoch (`cycle_to_quota` repeats a domain only inside an epoch, as for RNA, whose quota is
+slightly above its whole train split). Visits are therefore drawn with replacement across epochs: a domain does not
+reach full coverage when its passes reach 1.
+
+| Epochs | Steps | Atoms | Protein passes | RNA passes | UniMol passes | COCONUT passes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 64,000 | 1 G | 0.19 | 10.5 | 0.40 | 0.76 |
+| 25 | 160,000 | 2.5 G | 0.48 | 26 | 1.0 | 1.9 |
+| 50 | 320,000 | 5 G | 0.96 | 52.6 | 2.0 | 3.8 |
+| 100 | 640,000 | 10 G | 1.92 | 105 | 4.05 | 7.6 |
+| 150 | 960,000 | 15 G | 2.9 | 158 | 6.1 | 11.5 |
+| 200 | 1,280,000 | 20 G | 3.8 | 210 | 8.1 | 15.3 |
+
+Steps and atoms are exact for the fixed plan. The passes are planned visits of the train split, counted for the epochs
+10, 50 and 100 from the sampler plan; the other epochs up to 100 follow the constant per-epoch rate, and 150 and 200
+extend that rate (an expectation, not a measurement). Protein coverage was 16 %, 58 % and 84 % after 10, 50 and 100
+epochs (at most 7 visits per graph); at that point 15.6 % of the protein graphs had never been planned, and the later
+rows are expected to follow roughly `1 - exp(-passes)`. Counts for another config, seed or epoch number come from
+`make seen-counts CONFIG=<config> SEED=<seed> EPOCHS=<n> OUT=<new directory>`
+([counting visits](../data/DATA_PIPELINE.md#counting-how-often-each-dataset-and-example-is-seen)); they are plans, not
+proof that the trainer consumed every planned batch.
+
+**Reading other numbers.** The base `lr_schedule_interval` is `epoch` (one schedule step per epoch); the
+`pretraining_config_scale_*` configs set `step`, so warmup (`lr_warmup_fraction`, 10 % of all steps, 64,000 at 100
+epochs) and the cosine decay to 0.1x run per optimizer step over `max_epochs` x 6,400 steps. Validation runs
+`1/val_check_interval` times per epoch (twice at 0.5), and `checkpoint_every_n_epochs` and the milestone checkpoints
+count completed epochs (a validation every 3,200 steps at 0.5). Because an epoch is a budget, "100 epochs" does not tell
+how much a model has seen: compare runs by total steps and atoms (and by passes per domain), and only when the epoch
+settings of their configs are equal. Configs with another budget, weight set or batch cap (the table above lists them)
+give a different number of steps and atoms for the same epoch count.
 
 ## Model and objectives
 
