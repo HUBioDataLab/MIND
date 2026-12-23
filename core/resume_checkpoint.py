@@ -375,6 +375,23 @@ def peak_lr_problems(base_lrs, requested_lr) -> list:
             f"is {float(requested_lr):.10g}; give LR={recorded[0]:.10g} (--lr {recorded[0]:.10g})"]
 
 
+def seed_and_length_problems(recorded: dict, found, expected) -> list:
+    """The seed and the epoch count that differ from the checkpoint's (empty: the same run goes on).
+
+    ``recorded``: the raw config of the checkpoint; a value it does not hold is not compared. The epoch count is the
+    length of the cosine schedule; with an open-ended schedule it is only a ceiling and may change.
+    """
+    problems = []
+    if "seed" in recorded and recorded["seed"] != expected.seed:
+        problems.append(f"the checkpoint was trained with seed {recorded['seed']}, the requested seed is {expected.seed} "
+                        "(the data order would change)")
+    if ("max_epochs" in recorded and recorded["max_epochs"] != expected.max_epochs
+            and found.lr_schedule_mode == expected.lr_schedule_mode == "cosine"):
+        problems.append(f"the checkpoint's schedule spans {recorded['max_epochs']} epochs, the requested max_epochs is "
+                        f"{expected.max_epochs} (the cosine LR would be rebuilt for the new length)")
+    return problems
+
+
 def schedule_and_stop_rule_problems(found, expected) -> list:
     """Why the stop rule or the LR schedule of two normalised configs cannot continue each other (empty: they can).
 
@@ -407,11 +424,14 @@ def schedule_and_stop_rule_problems(found, expected) -> list:
 
 
 class ResumeIdentityError(ValueError):
-    """The checkpoint of a plain resume belongs to another corpus, model input, objective, LR schedule or stop rule."""
+    """The checkpoint of a plain resume belongs to another corpus, model input, objective, seed, LR schedule or stop rule."""
 
 
-def check_resume_identity(path, config) -> None:
+def check_resume_identity(path, config, output_dir=None) -> None:
     """Refuse a resume whose corpus, hiding, mask range, peak LR, LR schedule or stop rule differs (raises).
+
+    A checkpoint inside ``output_dir`` continues that very run, so its seed and schedule length must match too. From
+    another directory (a new run that continues a finished one) a change of these two is only reported as a WARNING.
 
     This is the gate of the plain trainer resume (``--ckpt-path``), run before any data is opened or written; the
     scaling inspection applies the same checks. A checkpoint without a nested config (legacy layout) holds none of the
@@ -437,6 +457,12 @@ def check_resume_identity(path, config) -> None:
                 + corpus_resume_problems(checkpoint, getattr(config, "multi_domain", None))
                 + peak_lr_problems(base_lrs, config.lr)
                 + schedule_and_stop_rule_problems(found, config))
+    changed = seed_and_length_problems(hparams.get("config", hparams), found, config)
+    if changed and output_dir is not None and Path(output_dir).resolve() in Path(path).resolve().parents:
+        problems.append("; ".join(changed) + "; repeat the EPOCHS and SEED of the original launch (--max-epochs, --seed), "
+                        "or continue deliberately as a new run: CKPT=<this checkpoint> with a new OUTPUT_DIR")
+    elif changed:
+        print(f"WARNING: {path} continues with other settings: " + " | ".join(changed), flush=True)
     if problems:
         raise ResumeIdentityError(f"cannot resume from {path}: " + " | ".join(problems))
 

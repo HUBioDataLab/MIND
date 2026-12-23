@@ -466,6 +466,23 @@ def test_the_plain_gate_refuses_a_changed_lr_schedule(tmp_path):
             _plain_gate(tmp_path, {}, requested)
 
 
+def test_the_epoch_ceiling_of_an_open_ended_schedule_may_change_inside_the_run_directory(tmp_path):
+    def gate(saved, requested):
+        path = tmp_path / "epoch-008.ckpt"
+        torch.save({"hyper_parameters": {"config": vars(create_pretraining_config(**saved))}}, path)
+        rc.check_resume_identity(path, create_pretraining_config(**requested), tmp_path)
+
+    gate({**CONSTANT, "max_epochs": 100}, {**CONSTANT, "max_epochs": 100000})
+    gate({**STEP, "max_epochs": 100}, {**CONSTANT, "max_epochs": 100000, "lr_switch_from_cosine": True})
+    with pytest.raises(rc.ResumeIdentityError, match="spans 100 epochs, the requested max_epochs is 100000"):
+        gate({**STEP, "max_epochs": 100}, {**STEP, "max_epochs": 100000})
+    with pytest.raises(rc.ResumeIdentityError, match="seed 42, the requested seed is 43"):
+        gate({**CONSTANT, "seed": 42}, {**CONSTANT, "seed": 43})
+    flat = tmp_path / "epoch-009.ckpt"                             # nothing recorded: nothing to compare
+    torch.save({"hyper_parameters": {}}, flat)
+    rc.check_resume_identity(flat, create_pretraining_config(seed=43, max_epochs=7), tmp_path)
+
+
 def test_the_plain_gate_accepts_only_an_explicit_switch_from_cosine(tmp_path):
     with pytest.raises(rc.ResumeIdentityError, match="lr_switch_from_cosine: true"):
         _plain_gate(tmp_path, STEP, CONSTANT)

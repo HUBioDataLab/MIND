@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -120,6 +122,58 @@ class TrainResumeCliTest(unittest.TestCase):
             code, training = run("--lr", str(config.lr))           # the stored peak: accepted
             self.assertIsNone(code)
             training.assert_called_once()
+
+    def _resume(self, saved, *extra, inside=True, latest=True):
+        """Exit code (None: accepted), the trainer mock and the printed text of a resume from a run saved with ``saved``."""
+        import torch
+
+        from core.pretraining_config import create_pretraining_config, load_config_yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "output"
+            source = out if inside else Path(tmp) / "earlier_run"
+            source.mkdir()
+            values = load_config_yaml("core/pretraining_config_fast.yaml")
+            config = create_pretraining_config(**{**values, **saved})
+            checkpoint = source / "epoch-008.ckpt"
+            torch.save({"hyper_parameters": {"config": vars(config)},
+                        "lr_schedulers": [{"base_lrs": [config.lr]}]}, checkpoint)
+            argv = ["train_pretrain", "--config-yaml-path", "core/pretraining_config_fast.yaml", "--output-dir", str(out),
+                    *(["--resume-latest"] if latest else ["--ckpt-path", str(checkpoint)]), *extra]
+            text = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                train_pretrain, "train_universal_pretraining"
+            ) as training, contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+                training.return_value = (mock.sentinel.model, mock.sentinel.trainer)
+                try:
+                    train_pretrain.main()
+                    code = None
+                except SystemExit as exit_:
+                    code = exit_.code
+            return code, training, text.getvalue()
+
+    def test_a_run_resumes_only_with_its_own_seed_and_epoch_count(self):
+        saved = {"seed": 43, "max_epochs": 10}
+        same = ("--max-epochs", "10", "--seed", "43")
+        for latest in (True, False):                               # RESUME=1, and CKPT inside the output directory
+            code, training, text = self._resume(saved, *same, latest=latest)
+            self.assertIsNone(code, text)
+            training.assert_called_once()
+            for extra, expected in (((), ("seed 43, the requested seed is 42", "spans 10 epochs, the requested max_epochs is 3")),
+                                    (("--max-epochs", "10", "--seed", "44"), ("seed 43, the requested seed is 44",)),
+                                    (("--max-epochs", "20", "--seed", "43"), ("spans 10 epochs, the requested max_epochs is 20",))):
+                code, training, text = self._resume(saved, *extra, latest=latest)
+                self.assertEqual(code, 2, text)
+                training.assert_not_called()
+                for part in expected:
+                    self.assertIn(part, text)
+
+    def test_continuing_another_runs_checkpoint_warns_about_seed_and_epoch_count(self):
+        code, training, text = self._resume({"seed": 43, "max_epochs": 10}, "--max-epochs", "20", "--seed", "44",
+                                            inside=False, latest=False)
+        self.assertIsNone(code, text)                              # a forced scaling continuation takes this path too
+        training.assert_called_once()
+        self.assertRegex(text, r"WARNING: .*seed 43, the requested seed is 44.*spans 10 epochs, the requested max_epochs is 20")
 
 
 if __name__ == "__main__":

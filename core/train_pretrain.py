@@ -1079,7 +1079,7 @@ def train_universal_pretraining(
     """
 
     if ckpt_path is not None:
-        check_resume_identity(ckpt_path, config)  # before any data is opened or any record is written
+        check_resume_identity(ckpt_path, config, output_dir)  # before any data is opened or any record is written
 
     print("🚀 Starting Universal Representation Pretraining")
     print("=" * 60)
@@ -1403,7 +1403,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "or --resume-latest is accepted")
     parser.add_argument("--resume-latest", action="store_true",
                         help="Continue the newest intact epoch-boundary checkpoint of --output-dir (RESUME=1); fails when "
-                             "there is none. Replaces --ckpt-path (no config checks, like --ckpt-path)")
+                             "there is none. Replaces --ckpt-path; seed and cosine schedule length (--max-epochs) must "
+                             "equal the checkpoint's")
     parser.add_argument("--lr", type=_positive_finite_float, default=None, help="Override the config peak learning rate")
     parser.add_argument("--corpus-exclusions", type=str, default=None,
                         help="Override multi_domain.corpus_exclusions: a mind_corpus_exclusions_v1 JSON manifest of graph ids "
@@ -1524,7 +1525,7 @@ def main():
     config = create_pretraining_config(**config_dict)
     if ckpt_path is not None:
         try:
-            check_resume_identity(ckpt_path, config)  # before the output directory or any record is written
+            check_resume_identity(ckpt_path, config, args.output_dir)  # before the output directory or any record is written
         except ResumeIdentityError as error:
             parser.error(str(error))
 
