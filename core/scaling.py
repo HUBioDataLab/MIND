@@ -691,9 +691,7 @@ def make_params(*, size: str, seed: int, lr: float, epochs: int, milestones: str
         raise ScalingError(f"HEADS={heads!r}: a comma list of {', '.join(HEAD_CHOICES)}, each at most once")
     run = _check_id(run or default_run_id(size, seed, lr, pilot=pilot))
     if ckpt is not None:
-        if not Path(ckpt).is_file():
-            raise ScalingError(f"CKPT={ckpt!r}: no such file")
-        ckpt = str(Path(ckpt).resolve())
+        ckpt = str(Path(ckpt).resolve())        # plan_resume requires the file, only when training starts from it
     params = Params(size=size, seed=seed, lr=lr, epochs=epochs, milestones=tuple(sorted(set(listed) | {epochs})),
                     eval_tasks=expand_tasks(eval_tasks), heads=",".join(chosen), run=run, pilot=pilot, ckpt=ckpt,
                     ri_finetune_tasks=expand_ri_finetune(ri_finetune_tasks))
@@ -1333,6 +1331,8 @@ def plan_resume(request: Request, config: ConfigInfo, commands: Commands) -> tup
                           "scratch"]
     elif not params.ckpt:
         return None, []
+    if not Path(params.ckpt).is_file():
+        return None, [f"CKPT={params.ckpt}: no such file; the train stage has to start from it"]
     source = commands.inspect_checkpoint(Path(params.ckpt), params, config)
     problems, forced = list(source.hard), {}
     registered = (read_json(files.run_json) or {}).get("source_checkpoint")

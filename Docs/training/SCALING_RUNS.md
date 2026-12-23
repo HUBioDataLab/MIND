@@ -311,7 +311,8 @@ not pass this one. `RESUME=no` refuses the interrupted run instead.
 **Continuing from a given checkpoint (`CKPT`).** `CKPT` starts a new run that continues from any full-state
 checkpoint whose architecture equals the selected size config; `EPOCHS` is the total target, so a checkpoint after
 k epochs trains epochs k+1 to `EPOCHS` (`EPOCHS` <= k is refused, and so are `MILESTONES` at or before k). The path
-is part of the parameter set; `run.json` records its sha256.
+is part of the parameter set; `run.json` records its sha256. The file is needed only when the train stage starts from it:
+once the run has its own epoch-boundary checkpoint, a resume and the later stages work without it.
 
 | Check | Kind | Refused when |
 |---|---|---|

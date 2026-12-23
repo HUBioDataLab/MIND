@@ -1095,8 +1095,38 @@ def test_ckpt_checks_hard_and_soft_problems(env):
     check = env.preflight(forced)
     assert check.ok and set(check.resume["forced"]) == {"seed", "schedule_length"}
     assert "FORCED: seed" in [c for c in check.checks if c.name == "resume"][0].detail
-    with pytest.raises(scaling.ScalingError, match="no such file"):
-        env.request(epochs=4, ckpt=str(env.tmp / "missing.ckpt"))
+    assert "no such file" in detail(env.request(epochs=4, ckpt=str(env.tmp / "missing.ckpt"), run="r5"))
+
+
+def test_later_stages_do_not_need_the_ckpt_source_once_training_is_done(env):
+    source = _source_checkpoint(env, 1)
+    assert env.drive(env.request(epochs=3, ckpt=str(source), run="continued", stages="train"))[0] == 0
+    source.unlink()
+    argv = ["run", "--size", SIZE, "--seed", "42", "--lr", "0.00025", "--epochs", "3", "--run", "continued",
+            "--stages", "snapshot,eval", "--eval-gpus", "2"]             # CKPT comes from run.json
+    request = scaling.request_from_args(scaling.build_parser().parse_args(argv), env.layout)
+    assert request.params.ckpt == str(source)
+    drive = scaling.driver_argv(env.commands, request)
+    scaling.request_from_args(scaling.build_parser().parse_args(drive[len(env.commands.driver):]), env.layout)
+    code, messages = env.drive(request)
+    assert code == 0, messages
+
+
+def test_a_resume_needs_the_ckpt_source_only_without_an_own_checkpoint(env, monkeypatch):
+    source = _source_checkpoint(env, 1)
+    options = {"epochs": 5, "ckpt": str(source), "stages": "train", "resume_every": 1}
+    monkeypatch.setenv("FAKE_CRASH_AFTER", "3")
+    assert env.drive(env.request(run="own", **options))[0] == 1
+    monkeypatch.delenv("FAKE_CRASH_AFTER")
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "crash")
+    assert env.drive(env.request(run="none", **options))[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    source.unlink()
+    assert "no such file" in _failed(env.preflight(env.request(run="none", **options)), "resume")[0].detail
+    request = env.request(run="own", **options)
+    check = env.preflight(request)
+    assert check.ok and check.resume["kind"] == "auto" and check.resume["completed_epochs"] == 3, check.text()
+    assert env.drive(request)[0] == 0
 
 
 def test_plan_shows_the_resume_source_epochs_left_and_eta(env, monkeypatch, capsys):
