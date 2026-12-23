@@ -367,10 +367,10 @@ scale-pilot-pick:
 	@test -n "$(SIZE)" || { echo "ERROR: set SIZE"; exit 1; }
 	$(SCALE_CMD) pilot-pick --size $(SIZE) $(if $(strip $(SEED)),--seed $(SEED),) $(SCALE_COMMON)
 
+# SIGTERM to this user's core.train_pretrain processes whose CUDA_VISIBLE_DEVICES equals GPU; fails when none matches or one
+# is still alive after the wait. PLAN=1 only lists them.
 stop:
-	@echo "Killing training processes on GPU $(GPU)..."
-	@ps aux | grep "CUDA_VISIBLE_DEVICES=$(GPU).*train_pretrain" | grep -v grep | awk '{print $$2}' | xargs -r kill
-	@echo "Done."
+	@$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -I core/launch_guard.py stop --gpu "$(GPU)" $(if $(filter 1,$(PLAN)),--plan,)
 
 status:
 	@echo "=== MIND Training (all users) ==="
@@ -942,7 +942,7 @@ help:
 	@echo "         make ds-probe TASK=lba MODEL_ID=<id> HEAD=mlp [SPLIT_TAG=identity30] [REPRESENTATION=joint]"
 	@echo "    RSR: make ds-download|ds-validate|ds-process TASK=rsr WORKERS=8   (RNA; then ds-embed/ds-probe/ds-finetune TASK=rsr)"
 	@echo "    SS:  make ds-download TASK=ss_q3 [SS_ARGS=--records-only] / ds-process TASK=ss_q3 (ss_q8 shares the data; CB513 Q3/Q8)"
-	@echo "    make stop GPU=6                      Kill training on GPU 6"
+	@echo "    make stop GPU=6 [PLAN=1]             Stop your training on GPU 6 (PLAN=1 only lists it)"
 	@echo "    make status                          Show all processes + GPUs"
 	@echo "    make logs                            List recent log files"
 	@echo ""

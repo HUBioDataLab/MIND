@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -47,6 +48,7 @@ class LaunchRefused(RuntimeError):
 
 
 LEGACY_LOCK_DIR = Path.home() / ".cache" / "mind" / "launch_locks"   # the former location, a cache directory that people clean
+STOP_WAIT_SECONDS = 120.0
 PROBE_RETRY_SECONDS = 1.0   # a probe holds the lock for microseconds; real acquirers retry for this long before they refuse
 
 
@@ -254,6 +256,11 @@ def _worker_output_dir(argv, cwd):
     return canonical(value, cwd or None)
 
 
+def _is_trainer(argv) -> bool:
+    return (bool(argv) and os.path.basename(argv[0]).startswith("python")
+            and any(a == "core.train_pretrain" or a.endswith("train_pretrain.py") for a in argv))
+
+
 def trainers_writing(output_dir, ignore=()) -> list:
     """Live ``core.train_pretrain`` workers whose --output-dir is ``output_dir``: [(pid, argv)]."""
     want = canonical(output_dir)
@@ -265,13 +272,83 @@ def trainers_writing(output_dir, ignore=()) -> list:
         if proc is None:
             continue
         _, argv, cwd = proc
-        if not argv or not os.path.basename(argv[0]).startswith("python"):
-            continue
-        if not any(a == "core.train_pretrain" or a.endswith("train_pretrain.py") for a in argv):
+        if not _is_trainer(argv):
             continue
         if _worker_output_dir(argv, cwd) == want:
             found.append((int(entry.name), argv))
     return found
+
+
+def own_trainers() -> dict:
+    """Live ``core.train_pretrain`` processes of the current user (the data-loader workers of a run included):
+    {pid: (start_ticks, argv, CUDA_VISIBLE_DEVICES)}; the variable is None when it is unset or unreadable."""
+    found = {}
+    for entry in Path("/proc").iterdir():
+        try:
+            if not entry.name.isdigit() or entry.stat().st_uid != os.getuid():
+                continue
+            proc = read_proc(int(entry.name))
+            if proc is None or not _is_trainer(proc[1]):
+                continue
+        except OSError:
+            continue
+        try:
+            values = [item.split(b"=", 1)[1].decode(errors="replace") for item in (entry / "environ").read_bytes().split(b"\0")
+                      if item.startswith(b"CUDA_VISIBLE_DEVICES=")]
+        except OSError:
+            values = []
+        found[int(entry.name)] = (proc[0], proc[1], values[0] if values else None)
+    return found
+
+
+def stop_trainers(gpu: str, wait: float, plan: bool = False) -> int:
+    """SIGTERM the current user's trainings whose environment has exactly ``CUDA_VISIBLE_DEVICES=<gpu>``; exit code.
+
+    The variable is not in a worker's command line, so it is read from the process environment. Only the main process of
+    a run is signalled (its data-loader workers end with it), and 0 is returned only when all of them are gone."""
+    gpu = "".join(gpu.split())
+    if gpu in ("", "auto"):
+        print("STOP REFUSED: name the GPU as it was given to the launch (make stop GPU=<n>); nothing was signalled",
+              file=sys.stderr)
+        return REFUSED_EXIT_CODE
+    trainers = own_trainers()
+    matched = {pid: item for pid, item in trainers.items() if item[2] is not None and "".join(item[2].split()) == gpu}
+    mains = [pid for pid in sorted(matched) if not (ancestor_pids(pid) - {pid}) & set(matched)]
+    if not mains:
+        others = "; ".join(f"pid {pid} CUDA_VISIBLE_DEVICES={item[2]}: {_short(item[1])}" for pid, item in sorted(trainers.items())
+                           if not (ancestor_pids(pid) - {pid}) & set(trainers))
+        print(f"STOP FAILED: no training of this user runs with CUDA_VISIBLE_DEVICES={gpu}; nothing was signalled. "
+              f"Trainings of this user: {others or 'none'}", file=sys.stderr)
+        return 1
+    for pid in mains:
+        start_ticks, argv, _ = matched[pid]
+        if not plan:
+            proc = read_proc(pid)
+            if proc is None or proc[0] != start_ticks:
+                continue   # ended since the scan; the pid may belong to another process now
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+        print(f"{'Would send' if plan else 'Sent'} SIGTERM to pid {pid} (CUDA_VISIBLE_DEVICES={gpu}): {' '.join(argv)}", flush=True)
+    if plan:
+        print("PLAN: nothing was signalled")
+        return 0
+
+    def alive() -> list:
+        states = {pid: read_proc(pid) for pid in matched}
+        return sorted(pid for pid, proc in states.items() if proc is not None and proc[0] == matched[pid][0])
+
+    deadline = time.monotonic() + wait
+    while alive() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    left = alive()
+    if left:
+        print(f"STOP FAILED: still running {wait:g} s after SIGTERM: pid {', '.join(map(str, left))}. A trainer stops at the "
+              "end of its current batch; run the same command with PLAN=1 to see what is left", file=sys.stderr)
+        return 1
+    print("Done: every signalled training has exited.")
+    return 0
 
 
 def _mtime(path: Path) -> float:
@@ -449,7 +526,13 @@ def _main(argv=None) -> int:
         cmd.add_argument("--kind", choices=KINDS, default="launch")
         if name == "note":
             cmd.add_argument("--pid", type=int, required=True)
+    stop = sub.add_parser("stop", help="SIGTERM this user's trainings on --gpu; exit 0 only when they are gone")
+    stop.add_argument("--gpu", required=True, help="exact CUDA_VISIBLE_DEVICES value of the launch")
+    stop.add_argument("--wait", type=float, default=STOP_WAIT_SECONDS, help="seconds to wait for the exit")
+    stop.add_argument("--plan", action="store_true", help="only list what would be signalled")
     args = parser.parse_args(argv)
+    if args.command == "stop":
+        return stop_trainers(args.gpu, args.wait, args.plan)
     if args.command == "arm-state":
         verdict, busy_now = arm_state(args.output_dir, args.final, tuple(args.ignore_pid))
         print(verdict, *busy_now)

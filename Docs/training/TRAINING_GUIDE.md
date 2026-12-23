@@ -43,6 +43,9 @@ A launch into an output directory is refused (nothing starts, nothing is written
 (a held lock file under `~/.local/state/mind/launch_locks`, or a live `core.train_pretrain` with that `--output-dir`) and
 when the directory already holds `*.ckpt` files, unless the launch continues that run (`RESUME=1`, or `CKPT` inside the directory).
 
+`make stop GPU=<n>` sends SIGTERM to your own training processes that were launched with exactly this `GPU` value (`GPU=1` does
+not match `1,2` or `10`), waits up to 120 s and fails when none matches or one is still alive; `PLAN=1` only lists them.
+
 The Make target chooses and prints the GPU, log path, output directory, config,
 epoch override, and seed, then starts the run in the background. `make status`
 and `make logs` are read-only inspection commands. The Makefile activates the
