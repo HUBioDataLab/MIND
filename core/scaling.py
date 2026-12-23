@@ -1076,8 +1076,12 @@ def train_dir_busy(files: RunFiles) -> list:
 
 
 def train_interrupted(files: RunFiles) -> bool:
-    """The train stage started earlier and did not finish (failed, or its output exists without a done marker)."""
-    return not files.done("train") and (files.marker("train") is not None or files.train_dir.exists())
+    """A trainer may have run earlier and the train stage is not done.
+
+    ``train/`` and ``manifest.json`` are both written before a trainer starts, so a failed marker without either means
+    that no trainer was started: the stage begins as in a new run.
+    """
+    return not files.done("train") and (files.train_dir.exists() or files.manifest_json.exists())
 
 
 def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages: list, resume: str = "auto") -> list:
@@ -2013,6 +2017,7 @@ class Driver:
             gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
         except ScalingError as exc:
             raise NotStarted(str(exc)) from exc
+        untouched = not train_interrupted(files)
         previous = read_json(files.manifest_json) or {}
         resumes = list(previous.get("resumes", []))
         superseded = []
@@ -2054,8 +2059,14 @@ class Driver:
         # the attempt binding (csv_first_version) is written before the trainer starts: a driver that dies right
         # after the start leaves a manifest that already names the CSV log directory of this attempt, so no later
         # start can take the validation of an earlier attempt for it; a failed write starts no trainer
-        write_json_atomic(files.manifest_json, manifest)
-        process = self._start(argv, env, log, "train", [gpu])
+        try:
+            write_json_atomic(files.manifest_json, manifest)
+            process = self._start(argv, env, log, "train", [gpu])
+        except OSError:
+            if untouched and self.child is None:            # no trainer was started: leave no trace of an attempt
+                files.train_dir.rmdir()
+                files.manifest_json.unlink(missing_ok=True)
+            raise
         write_json_atomic(files.manifest_json, {**manifest, "worker": read_json(files.active_json)})
         files.set_state("training", pid=process.pid, log=str(log), gpu=gpu.index)
         code = self._wait(process)

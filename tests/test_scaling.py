@@ -536,6 +536,95 @@ def test_a_train_stage_that_cannot_reserve_its_gpu_leaves_no_marker(env):
     assert env.drive(env.request(epochs=1))[0] == 0
 
 
+def _git_fails_in_the_driver(env, monkeypatch):
+    states = iter([("c0ffee", False)])                       # the preflight reads it, the driver's read fails
+
+    def git_state():
+        try:
+            return next(states)
+        except StopIteration:
+            raise scaling.ScalingError("cannot read the git state") from None
+    monkeypatch.setattr(env.commands, "git_state", git_state)
+
+
+def _gpu_mutex_cannot_be_opened(env, monkeypatch):
+    def acquire(*args, **kwargs):
+        raise PermissionError("cannot open .mutex")
+    monkeypatch.setattr(env.locks, "acquire", acquire)
+
+
+def _sigterm_before_the_reservation(env, monkeypatch):
+    def acquire(*args, **kwargs):
+        raise scaling.DriverTerminated()
+    monkeypatch.setattr(env.locks, "acquire", acquire)
+
+
+def _trainer_cannot_be_executed(env, monkeypatch):
+    monkeypatch.setattr(env.commands, "train", [str(env.tmp / "missing-python")])
+
+
+def _manifest_cannot_be_written(env, monkeypatch):
+    write = scaling.write_json_atomic
+
+    def failing(path, record):
+        if path.name == "manifest.json":
+            raise OSError("no space left on device")
+        write(path, record)
+    monkeypatch.setattr(scaling, "write_json_atomic", failing)
+
+
+@pytest.mark.parametrize("with_ckpt", [False, True])
+@pytest.mark.parametrize("break_start", [_git_fails_in_the_driver, _gpu_mutex_cannot_be_opened,
+                                         _sigterm_before_the_reservation, _trainer_cannot_be_executed,
+                                         _manifest_cannot_be_written])
+def test_a_failure_before_the_trainer_starts_leaves_the_run_startable(env, monkeypatch, break_start, with_ckpt):
+    options = {"epochs": 3, "stages": "train", "resume": "no"}      # RESUME=no: it must not count as interrupted
+    if with_ckpt:
+        options["ckpt"] = str(_source_checkpoint(env, 1))
+    with monkeypatch.context() as patch:
+        break_start(env, patch)
+        assert env.drive(env.request(**options))[0] in (1, 143)
+    files = env.request(**options).files
+    assert files.marker("train")["status"] == "failed"               # the cause stays visible in scale-status
+    assert not files.train_dir.exists() and not files.manifest_json.exists() and not files.active_json.exists()
+    code, messages = env.drive(env.request(**options))
+    assert code == 0, messages
+    assert ("--ckpt-path" in json.loads((files.train_dir / "process.json").read_text())["argv"]) is with_ckpt
+
+
+def test_a_trained_run_never_starts_afresh(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "crash")
+    request = env.request(epochs=2, stages="train")
+    assert env.drive(request)[0] == 1
+    monkeypatch.delenv("FAKE_TRAIN_MODE")
+    assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
+    request.files.train_dir.rename(env.tmp / "moved_away")           # the manifest still tells that a trainer ran
+    assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
+
+
+def test_an_error_right_after_the_trainer_started_keeps_the_attempt(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
+    write = scaling.write_json_atomic
+
+    def failing(path, record):
+        if path.name == "active.json":
+            raise OSError("no space left on device")
+        write(path, record)
+    request = env.request(epochs=2, stages="train")
+    check = env.preflight(request)
+    scaling.create_run(request, check)
+    driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(scaling, "write_json_atomic", failing)
+        try:
+            assert driver.run() == 1
+        finally:
+            driver.child.kill()
+            driver.child.wait()
+    assert request.files.train_dir.exists() and request.files.manifest_json.exists()
+    assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
+
+
 def test_sigterm_stops_the_trainer_and_records_the_failure(env, monkeypatch):
     monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
     request = env.request(epochs=1)
