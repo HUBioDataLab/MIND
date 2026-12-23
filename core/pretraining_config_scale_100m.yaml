@@ -1,0 +1,19 @@
+# ===================================================================
+# MIND - width-scaling series, W1152-L6 (downstream encoder 98,979,034 parameters; total 105,053,677)
+# ===================================================================
+# pretraining_config_scale_30m.yaml with width-only changes: graph_dim, hidden_dims and mlp_hidden_size = 1152 / 1152 / 2304,
+# 72 heads per layer (head dimension 16), six layers M,S,M,S,M,S. Data, sampling, masking, hiding and losses come from the base.
+# The peak LR is NOT in this file: pass --lr 0.000139 (2.5e-4 x 640/1152, the 1/width rule of the 30M run; untuned).
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_100m EPOCHS=<n> SEED=<seed> LOG=<name> TRAIN_ARGS="--lr 0.000139"
+# ===================================================================
+
+base_config: pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml
+wandb_run_name: "scale-100m"
+graph_dim: 1152
+hidden_dims: [1152, 1152, 1152, 1152, 1152, 1152]
+num_heads: [72, 72, 72, 72, 72, 72]
+mlp_hidden_size: 2304
+early_stopping_patience: 100000
+lr_schedule_interval: step
+lr_warmup_fraction: 0.1
+checkpoint_every_n_epochs: 10

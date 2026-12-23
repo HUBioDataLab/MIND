@@ -16,6 +16,8 @@ SIZES = {
     "6m": (256, 16, 512, 5_056_730, 317_843, 5_374_573),
     "15m": (448, 28, 896, 15_180_506, 943_187, 16_123_693),
     "30m": (640, 40, 1280, 30_760_154, 1_900_307, 32_660_461),
+    "60m": (896, 56, 1792, 60_019_930, 3_692_563, 63_712_493),
+    "100m": (1152, 72, 2304, 98_979_034, 6_074_643, 105_053_677),
 }
 # Keys a scale config may set differently from its base; everything else is inherited.
 SCALE_KEYS = {
@@ -152,3 +154,39 @@ def test_scale_30m_open_ended_overlay_changes_only_the_schedule_and_the_stop_rul
     # data, sampling, masking and width are those of the cosine 30M config
     for key in ("multi_domain", "graph_dim", "hidden_dims", "num_heads", "mlp_hidden_size", "lr"):
         assert values[key] == base[key]
+
+
+UNIMOL_V2_100M = CORE / "pretraining_config_scale_100m_unimol_v2.yaml"
+WIDTH_KEYS = {"wandb_run_name", "graph_dim", "hidden_dims", "num_heads", "mlp_hidden_size"}
+
+
+def test_scale_100m_unimol_v2_differs_from_the_clean_30m_baseline_config_only_in_width_and_run_name():
+    baseline, values = load_config_yaml(UNIMOL_V2), load_config_yaml(UNIMOL_V2_100M)
+    check_yaml_keys(values, UNIMOL_V2_100M)
+    differing = {key for key in baseline.keys() | values.keys() if baseline.get(key) != values.get(key)}
+    assert differing == WIDTH_KEYS
+    assert values["wandb_run_name"] == "scale-100m-unimol-v2"
+    assert (values["graph_dim"], values["hidden_dims"], values["num_heads"], values["mlp_hidden_size"]) == (
+        1152, [1152] * 6, [72] * 6, 2304)
+    # the recipe is the baseline recipe: the peak LR stays the base file's value (the run passes --lr), cosine per step,
+    # no stop rule, no mask-ratio range, COCONUT hiding off, UniMol hiding on, the same data and sampler
+    for key in ("lr", "lr_schedule_interval", "lr_warmup_fraction", "lr_schedule_mode", "early_stopping_patience",
+                "checkpoint_every_n_epochs", "max_epochs", "layer_types", "multi_domain", "gradient_clip_val",
+                "coconut_masked_geometry_hiding", "unimol_masked_geometry_hiding"):
+        assert values[key] == baseline[key], key
+    assert values["convergence_stopping"] is None and values["protein_block_mlm_ratio_range"] is None
+    assert values["lr_schedule_mode"] == "cosine" and values["lr_schedule_interval"] == "step"
+    assert values["coconut_masked_geometry_hiding"] == {"enabled": False, "bond_drop_max": 0.0}
+    config = create_pretraining_config(**values)
+    assert config.unimol_masked_geometry_hiding["enabled"] is True and config.convergence_stopping is None
+    assert config.multi_domain["corpus_exclusions"] is None   # the exclusion manifest comes from the command line
+    assert config.multi_domain["datasets"]["unimol"]["splits"]["train"]["chunk_dir"].endswith("/unimol_v2_full_train")
+
+
+def test_scale_100m_unimol_v2_parameter_counts_are_those_of_the_plan():
+    config = create_pretraining_config(**load_config_yaml(UNIMOL_V2_100M))
+    with torch.device("meta"):
+        model = PretrainingESAModel(config)
+    assert model.parameter_counts() == {
+        "downstream_encoder": 98_979_034, "pretraining_heads": 6_074_643, "graph_readout": 0, "total": 105_053_677,
+    }

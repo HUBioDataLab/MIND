@@ -1,0 +1,18 @@
+# ===================================================================
+# MIND - width-scaling series, W896-L6 (downstream encoder 60,019,930 parameters; total 63,712,493)
+# ===================================================================
+# pretraining_config_scale_30m.yaml with width-only changes: graph_dim, hidden_dims and mlp_hidden_size = 896 / 896 / 1792,
+# 56 heads per layer (head dimension 16), six layers M,S,M,S,M,S. Used for the step-time benchmark; the 1/width LR rule would give 1.79e-4.
+# Usage: make train GPU=<id> CONFIG=pretraining_config_scale_60m EPOCHS=<n> SEED=<seed> LOG=<name> TRAIN_ARGS="--lr 0.000179"
+# ===================================================================
+
+base_config: pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml
+wandb_run_name: "scale-60m"
+graph_dim: 896
+hidden_dims: [896, 896, 896, 896, 896, 896]
+num_heads: [56, 56, 56, 56, 56, 56]
+mlp_hidden_size: 1792
+early_stopping_patience: 100000
+lr_schedule_interval: step
+lr_warmup_fraction: 0.1
+checkpoint_every_n_epochs: 10
