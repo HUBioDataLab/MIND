@@ -256,7 +256,47 @@ def _worker_output_dir(argv, cwd):
     return canonical(value, cwd or None)
 
 
+def _python_entry(argv):
+    """What a Python command line runs: ("-m", module), ("script", path), or None for ``-c``, stdin, an interactive
+    interpreter, an unknown option or another program. Arguments of the program itself are never looked at."""
+    if not argv or not os.path.basename(argv[0]).startswith("python"):
+        return None
+    rest = list(argv[1:])
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--":
+            return ("script", rest[0]) if rest else None
+        if arg == "--check-hash-based-pycs":
+            rest = rest[1:]
+        elif arg == "-" or arg.startswith("--"):
+            return None
+        elif not arg.startswith("-"):
+            return "script", arg
+        else:   # single-letter options, possibly joined (-um module, -Werror)
+            for i, letter in enumerate(arg[1:], start=2):
+                if letter in "mWX":   # the value is the rest of this argument or the next one
+                    value = arg[i:] or (rest.pop(0) if rest else "")
+                    if letter == "m":
+                        return "-m", value
+                    break
+                if letter not in "bBdEhiIOPqRsStuvVx?":   # -c included
+                    return None
+    return None
+
+
+def _runs_trainer(argv, cwd) -> bool:
+    """Whether the process really runs the trainer: ``-m core.train_pretrain`` or the script ``core/train_pretrain.py`` of any
+    checkout. This decides who may be signalled, so a relative script path with an unreadable cwd is not a match."""
+    kind, target = _python_entry(argv) or (None, "")
+    if kind == "-m":
+        return target == "core.train_pretrain"
+    if kind != "script" or not (cwd or os.path.isabs(target)):
+        return False
+    return Path(os.path.realpath(os.path.join(cwd, target))).parts[-2:] == ("core", "train_pretrain.py")
+
+
 def _is_trainer(argv) -> bool:
+    """Broad match for the launch check, where a false match only refuses a launch; signals use :func:`_runs_trainer`."""
     return (bool(argv) and os.path.basename(argv[0]).startswith("python")
             and any(a == "core.train_pretrain" or a.endswith("train_pretrain.py") for a in argv))
 
@@ -288,7 +328,7 @@ def own_trainers() -> dict:
             if not entry.name.isdigit() or entry.stat().st_uid != os.getuid():
                 continue
             proc = read_proc(int(entry.name))
-            if proc is None or not _is_trainer(proc[1]):
+            if proc is None or not _runs_trainer(proc[1], proc[2]):
                 continue
         except OSError:
             continue
