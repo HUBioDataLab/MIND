@@ -573,8 +573,60 @@ def _manifest_cannot_be_written(env, monkeypatch):
     monkeypatch.setattr(scaling, "write_json_atomic", failing)
 
 
+def _at_write(monkeypatch, name, action, *, status=None, after=False):
+    """Run ``action`` at the write of the record ``name`` (with that ``status``), before or after the write."""
+    write = scaling.write_json_atomic
+
+    def acting(path, record):
+        hit = path.name == name and (status is None or record.get("status") == status)
+        if hit and not after:
+            action()
+        write(path, record)
+        if hit and after:
+            action()
+    monkeypatch.setattr(scaling, "write_json_atomic", acting)
+
+
+def _disk_full():
+    raise OSError("no space left on device")
+
+
+def _signal_self(signum=signal.SIGTERM):
+    os.kill(os.getpid(), signum)
+
+
+def _running_marker_cannot_be_written(env, monkeypatch):
+    _at_write(monkeypatch, "train.json", _disk_full, status="running")
+
+
+def _sigterm_at_the_running_marker(env, monkeypatch):
+    _at_write(monkeypatch, "train.json", _signal_self, status="running")
+
+
+def _sigterm_after_the_manifest(env, monkeypatch):
+    _at_write(monkeypatch, "manifest.json", _signal_self, after=True)
+
+
+def _sigint_after_the_manifest(env, monkeypatch):
+    _at_write(monkeypatch, "manifest.json", lambda: _signal_self(signal.SIGINT), after=True)
+
+
+def _sigterm_while_the_trainer_cannot_be_executed(env, monkeypatch):
+    spawn = subprocess.Popen
+
+    def popen(argv, *args, **kwargs):
+        if argv[:2] != env.commands.train:
+            return spawn(argv, *args, **kwargs)
+        _signal_self()
+        raise FileNotFoundError("no such interpreter")
+    monkeypatch.setattr(scaling.subprocess, "Popen", popen)
+
+
 @pytest.mark.parametrize("with_ckpt", [False, True])
-@pytest.mark.parametrize("break_start", [_git_fails_in_the_driver, _gpu_mutex_cannot_be_opened,
+@pytest.mark.parametrize("break_start", [_running_marker_cannot_be_written, _sigterm_at_the_running_marker,
+                                         _sigterm_after_the_manifest, _sigint_after_the_manifest,
+                                         _sigterm_while_the_trainer_cannot_be_executed,
+                                         _git_fails_in_the_driver, _gpu_mutex_cannot_be_opened,
                                          _sigterm_before_the_reservation, _trainer_cannot_be_executed,
                                          _manifest_cannot_be_written])
 def test_a_failure_before_the_trainer_starts_leaves_the_run_startable(env, monkeypatch, break_start, with_ckpt):
@@ -583,9 +635,13 @@ def test_a_failure_before_the_trainer_starts_leaves_the_run_startable(env, monke
         options["ckpt"] = str(_source_checkpoint(env, 1))
     with monkeypatch.context() as patch:
         break_start(env, patch)
-        assert env.drive(env.request(**options))[0] in (1, 143)
+        code, _ = env.drive(env.request(**options))
     files = env.request(**options).files
-    assert files.marker("train")["status"] == "failed"               # the cause stays visible in scale-status
+    marker = files.marker("train")
+    assert marker["status"] == "failed" and marker["reason"]         # the cause stays visible in scale-status
+    expected = 143 if "sigterm" in break_start.__name__ else 130 if "sigint" in break_start.__name__ else 1
+    assert code == expected, marker
+    assert ("SIGTERM" in marker["reason"], "SIGINT" in marker["reason"]) == (code == 143, code == 130)
     assert not files.train_dir.exists() and not files.manifest_json.exists() and not files.active_json.exists()
     code, messages = env.drive(env.request(**options))
     assert code == 0, messages
@@ -623,6 +679,65 @@ def test_an_error_right_after_the_trainer_started_keeps_the_attempt(env, monkeyp
             driver.child.wait()
     assert request.files.train_dir.exists() and request.files.manifest_json.exists()
     assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
+
+
+def test_a_signal_while_the_trainer_is_spawned_stops_it_and_keeps_the_attempt(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
+    popen, spawned = subprocess.Popen, []
+
+    def spawn_then_signal(argv, **kwargs):
+        process = popen(argv, **kwargs)
+        if argv[:2] == env.commands.train:
+            spawned.append(process)
+            _signal_self()                                  # the driver does not know the process yet
+        return process
+    request = env.request(epochs=2, stages="train")
+    with monkeypatch.context() as patch:
+        patch.setattr(scaling.subprocess, "Popen", spawn_then_signal)
+        try:
+            code, _ = env.drive(request)
+            stopped = [process.poll() for process in spawned]
+        finally:
+            for process in spawned:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    assert code == 143 and stopped == [-signal.SIGTERM]
+    assert request.files.train_dir.exists() and request.files.manifest_json.exists()
+    assert json.loads(request.files.active_json.read_text())["pid"] == spawned[0].pid
+    assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
+
+
+@pytest.mark.parametrize("break_start", [_running_marker_cannot_be_written, _sigterm_after_the_manifest])
+def test_a_resume_that_starts_no_trainer_keeps_the_earlier_attempt(env, monkeypatch, break_start):
+    options = {"epochs": 4, "stages": "train", "resume_every": 1}
+    monkeypatch.setenv("FAKE_CRASH_AFTER", "2")
+    assert env.drive(env.request(**options))[0] == 1
+    monkeypatch.delenv("FAKE_CRASH_AFTER")
+    files = env.request(**options).files
+    before = {path: path.read_bytes() for path in files.train_dir.rglob("*") if path.is_file()}
+    with monkeypatch.context() as patch:
+        break_start(env, patch)
+        assert env.drive(env.request(**options))[0] in (1, 143)
+    assert before and {path: path.read_bytes() for path in files.train_dir.rglob("*") if path.is_file()} == before
+    assert files.manifest_json.exists()
+    check = env.preflight(env.request(**options))
+    assert check.ok and check.resume["completed_epochs"] == 2, check.text()
+    assert env.drive(env.request(**options))[0] == 0
+
+
+def test_a_failed_start_never_removes_a_train_directory_with_content(env, monkeypatch):
+    request = env.request(epochs=2, stages="train")
+
+    def foreign_file_then_error():
+        (request.files.train_dir / "unknown.ckpt").write_text("x")
+        _disk_full()
+    with monkeypatch.context() as patch:
+        _at_write(patch, "manifest.json", foreign_file_then_error, after=True)
+        code, messages = env.drive(request)
+    assert code == 1 and "no space left" in request.files.marker("train")["reason"]     # the original error
+    assert (request.files.train_dir / "unknown.ckpt").exists() and request.files.manifest_json.exists()
+    assert any("started no trainer stay" in message for message in messages)
 
 
 def test_sigterm_stops_the_trainer_and_records_the_failure(env, monkeypatch):

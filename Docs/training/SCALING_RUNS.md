@@ -296,8 +296,11 @@ resume checkpoint or a milestone) and loads it on the CPU. It must pass every ch
 parameter set, with nothing forced, its sha256 must equal its ready marker, and the milestones before it must exist.
 If the newest one fails, the resume is refused and an older checkpoint is not used in its place. Without any
 epoch-boundary checkpoint the preflight says so; `RUN=<new id>` then starts from scratch (an existing run directory
-is never overwritten). A train stage that failed before its trainer started (neither `train/` nor `manifest.json`
-exists) has nothing to resume: the same command starts it again, from scratch or from `CKPT`. A train stage that failed on non-finite values is not resumed (it would replay the same
+is never overwritten). A train stage that ended before its trainer started (neither `train/` nor `manifest.json`
+exists) has nothing to resume: the same command starts it again, from scratch or from `CKPT`. On an error, SIGTERM or
+SIGINT before the trainer exists, the driver removes the empty `train/` and the `manifest.json` that this first attempt
+created; once a trainer exists, or when an earlier attempt left files, nothing is removed. A driver killed with SIGKILL
+(or a host failure) between the two cannot clean up, and the run then counts as interrupted. A train stage that failed on non-finite values is not resumed (it would replay the same
 steps). The driver takes the run lock and resolves the resume plan again (a newer checkpoint written since the
 preflight changes the plan, and a start from the old plan is refused: the driver writes the failed stage marker `stages/train.json` and `state.json` with the reason (and `driver.json` and `driver.lock` from taking the run lock), but no checkpoint is moved, `manifest.json` stays unchanged, no GPU is reserved and no trainer starts), checks the sha256, marks the train stage `running` again (later stages stay untouched), moves
 `last.ckpt`, best checkpoints of later epochs, `.partial` files and unready resume checkpoints of the interrupted

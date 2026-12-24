@@ -1716,6 +1716,27 @@ def _raise_terminated(signum, frame):
     raise DriverTerminated()
 
 
+@contextlib.contextmanager
+def _signals_deferred():
+    """Hold back SIGTERM and SIGINT until the block ends, then deliver the first one received.
+
+    The handlers are replaced instead of the signals being blocked, because a child inherits a signal mask; an ignored
+    signal stays ignored, for the child as well.
+    """
+    received = []
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    replaced = {sig: handler for sig, handler in previous.items() if callable(handler)}
+    try:
+        for sig in replaced:
+            signal.signal(sig, lambda signum, frame: received.append(signum))
+        yield
+    finally:
+        for sig, handler in replaced.items():
+            signal.signal(sig, handler)
+        if received:
+            signal.raise_signal(received[0])
+
+
 class Driver:
     """Runs the requested stages of one run in this process; children run in their own sessions."""
 
@@ -1949,12 +1970,13 @@ class Driver:
                model: Optional[str] = None) -> subprocess.Popen:
         self._check_pin()
         log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "x") as handle:
+        # a signal inside this block would leave a running child that self.child or active.json does not name
+        with open(log, "x") as handle, _signals_deferred():
             self.child = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                           cwd=REPO_ROOT, env={**os.environ, **env}, start_new_session=True)
-        record = {**process_record(self.child.pid), "label": label, "log": str(log), "model": model,
-                  "gpus": [{"index": g.index, "uuid": g.uuid} for g in gpus]}
-        write_json_atomic(self.files.active_json, record)
+            record = {**process_record(self.child.pid), "label": label, "log": str(log), "model": model,
+                      "gpus": [{"index": g.index, "uuid": g.uuid} for g in gpus]}
+            write_json_atomic(self.files.active_json, record)
         self.say(f"started {label}: pid {self.child.pid}, log {log}")
         return self.child
 
@@ -1983,6 +2005,26 @@ class Driver:
             process.wait()
 
     # -- stages -------------------------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _undo_unstarted_train(self):
+        """From the creation of ``train/`` until the trainer exists: an error or a signal leaves no trace of an attempt.
+
+        Only a first attempt is undone: files that existed before it, and everything once a trainer exists, stay.
+        """
+        files, untouched = self.files, not train_interrupted(self.files)
+        try:
+            yield
+        except BaseException:                               # signals and KeyboardInterrupt too; always raised again
+            if untouched and self.child is None:
+                with _signals_deferred():
+                    try:
+                        if files.train_dir.exists():
+                            files.train_dir.rmdir()         # refuses a directory with content
+                        files.manifest_json.unlink(missing_ok=True)
+                    except OSError as exc:
+                        self.say(f"WARNING: the files of the attempt that started no trainer stay: {exc}")
+            raise
 
     def stage_train(self) -> tuple[list, dict]:
         params, files, config = self.params, self.files, self.config
@@ -2017,7 +2059,6 @@ class Driver:
             gpu, = self._reserve(self.request.train_gpu, "train", wait=False)
         except ScalingError as exc:
             raise NotStarted(str(exc)) from exc
-        untouched = not train_interrupted(files)
         previous = read_json(files.manifest_json) or {}
         resumes = list(previous.get("resumes", []))
         superseded = []
@@ -2029,44 +2070,39 @@ class Driver:
                           resume_keep=self.request.resume_keep, ckpt_path=source["path"] if source else None)
         env = {"CUDA_VISIBLE_DEVICES": gpu.index}
         log = new_log(self.request.layout.log_dir, f"scale_{params.run}_train")
-        files.train_dir.mkdir(parents=True, exist_ok=source is not None)
-        if source is not None:
-            resumes.append({**{key: source[key] for key in ("kind", "path", "sha256", "completed_epochs",
-                                                            "global_step", "rng_state", "forced")},
-                            "superseded": superseded, "previous_log": previous.get("log_path"),
-                            "git_commit": commit, "git_dirty": dirty,
-                            "previous_worker": previous.get("worker"), "resumed_utc": utc_now()})
-            self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
-                     f"{source['global_step']})")
-        files.mark("train", "running", resumed_from=source["path"] if source else None)
-        from core import scale_pilot_summary as pilot
-        first_csv_version = pilot.next_version(files.train_dir)    # the CSV log directory this trainer start creates
-        manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
-                    "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
-                    "run_git_commit": self.record["git_commit"], "run_git_dirty": self.record["git_dirty"],
-                    "seed": params.seed, "lr": lr_text(params.lr),
-                    "epochs": params.epochs, "milestones": list(params.milestones),
-                    "expected_steps": params.epochs * config.batches_per_epoch,
-                    "start_step": source["global_step"] if source else 0,
-                    "csv_first_version": first_csv_version,
-                    "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
-                    "source_checkpoint": previous.get("source_checkpoint") or (
-                        {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
-                        if source and source["kind"] == "checkpoint" else None),
-                    "resumes": resumes,
-                    "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
-                    "log_path": str(log), "worker": None, "driver": self.owner, "start_utc": utc_now()}
-        # the attempt binding (csv_first_version) is written before the trainer starts: a driver that dies right
-        # after the start leaves a manifest that already names the CSV log directory of this attempt, so no later
-        # start can take the validation of an earlier attempt for it; a failed write starts no trainer
-        try:
+        with self._undo_unstarted_train():
+            files.train_dir.mkdir(parents=True, exist_ok=source is not None)
+            if source is not None:
+                resumes.append({**{key: source[key] for key in ("kind", "path", "sha256", "completed_epochs",
+                                                                "global_step", "rng_state", "forced")},
+                                "superseded": superseded, "previous_log": previous.get("log_path"),
+                                "git_commit": commit, "git_dirty": dirty,
+                                "previous_worker": previous.get("worker"), "resumed_utc": utc_now()})
+                self.say(f"resuming from {source['path']} ({source['completed_epochs']} completed epochs, step "
+                         f"{source['global_step']})")
+            files.mark("train", "running", resumed_from=source["path"] if source else None)
+            from core import scale_pilot_summary as pilot
+            first_csv_version = pilot.next_version(files.train_dir)     # the CSV log directory this start creates
+            manifest = {"run": params.run, "command": argv, "command_line": shell_line(argv, env),
+                        "config": config.__dict__, "git_commit": commit, "git_dirty": dirty,
+                        "run_git_commit": self.record["git_commit"], "run_git_dirty": self.record["git_dirty"],
+                        "seed": params.seed, "lr": lr_text(params.lr),
+                        "epochs": params.epochs, "milestones": list(params.milestones),
+                        "expected_steps": params.epochs * config.batches_per_epoch,
+                        "start_step": source["global_step"] if source else 0,
+                        "csv_first_version": first_csv_version,
+                        "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
+                        "source_checkpoint": previous.get("source_checkpoint") or (
+                            {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
+                            if source and source["kind"] == "checkpoint" else None),
+                        "resumes": resumes,
+                        "gpu_index": gpu.index, "gpu_uuid": gpu.uuid, "output_dir": str(files.train_dir),
+                        "log_path": str(log), "worker": None, "driver": self.owner, "start_utc": utc_now()}
+            # the attempt binding (csv_first_version) is written before the trainer starts: a driver that dies right
+            # after the start leaves a manifest that already names the CSV log directory of this attempt, so no later
+            # start can take the validation of an earlier attempt for it; a failed write starts no trainer
             write_json_atomic(files.manifest_json, manifest)
             process = self._start(argv, env, log, "train", [gpu])
-        except OSError:
-            if untouched and self.child is None:            # no trainer was started: leave no trace of an attempt
-                files.train_dir.rmdir()
-                files.manifest_json.unlink(missing_ok=True)
-            raise
         write_json_atomic(files.manifest_json, {**manifest, "worker": read_json(files.active_json)})
         files.set_state("training", pid=process.pid, log=str(log), gpu=gpu.index)
         code = self._wait(process)
