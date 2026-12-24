@@ -5,9 +5,9 @@
 # the UniMol train/val/test splits read the sibling unimol_v2_full_{train,val,test}_chunk_* directories (every graph has an id,
 # which `make ... CORPUS=clean` needs to match the exclusion manifest). Width, schedule, sampler shares, masks and hiding are
 # inherited unchanged; only the run name differs (a label). UniMol validation and test use one chunk each, as in the 30M config.
-# The peak LR is NOT in this file: pass --lr 0.000139 (see pretraining_config_scale_100m.yaml).
+# The peak LR is NOT in this file: pass --lr 0.000186 (see pretraining_config_scale_100m.yaml).
 # Usage: make train GPU=<id> CONFIG=pretraining_config_scale_100m_unimol_v2 CORPUS=clean CORPUS_MANIFEST=<json> CORPUS_MANIFEST_SHA256=<sha> \
-#        EPOCHS=<n> SEED=<seed> LOG=<name> TRAIN_ARGS="--lr 0.000139"
+#        EPOCHS=<n> SEED=<seed> LOG=<name> TRAIN_ARGS="--lr 0.000186"
 # ===================================================================
 
 base_config: pretraining_config_scale_100m.yaml
