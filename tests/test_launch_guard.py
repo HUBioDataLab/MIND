@@ -436,6 +436,67 @@ class WorkerCheckTest(GuardCase):
             launch_guard.guard_worker_start(self.out)
 
 
+GUARDED_STUB = """import sys, time
+sys.path.insert(0, sys.argv[1])
+from core import launch_guard
+out = sys.argv[3]
+if len(sys.argv) > 4:   # wait for the common start signal, then ask the guard like core.train_pretrain.main does
+    while not __import__("os").path.exists(sys.argv[4]):
+        time.sleep(0.005)
+try:
+    launch_guard.guard_worker_start(out)
+except launch_guard.LaunchRefused:
+    print("refused", flush=True)
+    sys.exit(3)
+print("accepted", flush=True)
+time.sleep(60)
+"""
+IDLE_STUB = "import time\ntime.sleep(60)\n"
+
+
+class ConcurrentWorkerStartTest(GuardCase):
+    """Two workers started for one directory at the same moment: exactly one is accepted."""
+
+    def stub_tree(self, name, body):
+        tree = self.root / name
+        (tree / "core").mkdir(parents=True)
+        script = tree / "core" / "train_pretrain.py"
+        script.write_text(body)
+        return tree, script
+
+    def start_stub(self, tree, *extra):
+        proc = subprocess.Popen([sys.executable, "core/train_pretrain.py", str(TOOL.parents[1]), "--output-dir", str(self.out), *extra],
+                                cwd=tree, stdout=subprocess.PIPE, text=True)
+        self.procs.append(proc)
+        return proc
+
+    def test_a_guard_aware_worker_that_has_not_taken_the_lock_does_not_refuse_the_lock_holder(self):
+        self.out.mkdir()
+        tree, _ = self.stub_tree("peer", IDLE_STUB + "# launch_guard.guard_worker_start is called by this worker\n")
+        self.start_stub(tree)
+        time.sleep(0.3)
+        launch_guard.guard_worker_start(self.out)   # the peer will meet the held lock itself
+
+    def test_a_worker_without_the_guard_still_refuses_the_lock_holder(self):
+        self.out.mkdir()
+        tree, _ = self.stub_tree("legacy", IDLE_STUB)
+        self.start_stub(tree)
+        time.sleep(0.3)
+        with self.assertRaises(launch_guard.LaunchRefused) as raised:
+            launch_guard.guard_worker_start(self.out)
+        self.assertIn("live training worker", str(raised.exception))
+
+    def test_two_workers_starting_together_accept_exactly_one(self):
+        self.out.mkdir()
+        tree, _ = self.stub_tree("pair", GUARDED_STUB)
+        go = self.root / "go"
+        procs = [self.start_stub(tree, str(go)) for _ in range(2)]
+        time.sleep(0.5)   # both are past their imports and wait for the signal
+        go.touch()
+        verdicts = sorted(proc.stdout.readline().strip() for proc in procs)   # the loser exits, the winner reports and stays
+        self.assertEqual(verdicts, ["accepted", "refused"])
+
+
 class ProcessIdentityTest(GuardCase):
     def test_worker_with_default_output_dir_is_found(self):
         proc = subprocess.Popen([sys.executable, "-c", FAKE_WORKER, "core.train_pretrain"], cwd=self.root)
