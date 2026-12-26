@@ -222,7 +222,7 @@ def test_a_run_recorded_before_the_identity_hash_existed_is_still_accepted_uncha
     files = scaling.RunFiles(tmp_path / "run")
     files.dir.mkdir()
     old = scaling.run_record(params, current, "c0ffee", False, None, None)
-    del old["config"]["identity_sha256"]                          # an old manifest has the old key set only
+    del old["config"]["identity_sha256"]                          # a manifest written before the key existed lacks it
     scaling.write_json_atomic(files.run_json, old)
     assert scaling.resume_problems(files, params, current, ["train"]) == []
     changed = _edited_30m_yaml(monkeypatch, attn_residual_dropout=0.25)
