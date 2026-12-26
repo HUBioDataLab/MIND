@@ -195,8 +195,8 @@ class ConvergenceStopping(Callback):
         print(f"Convergence stopping: {self.describe()}")
 
     def _warn_if_raised_ceiling_is_unreachable(self, trainer) -> None:
-        """A decay that began at the old epoch ceiling ends the run at its own end; a ceiling raised on resume cannot
-        extend it, so say so instead of stopping at the old ceiling without a word."""
+        """Warn when the decay that began at the epoch ceiling ends before the requested ceiling: the decay end stops
+        the run, so a ceiling raised on resume cannot extend it."""
         factor = self._factor
         if self.phase != "decaying" or factor is None or factor.decay_reason != "max_epochs":
             return
@@ -204,7 +204,7 @@ class ConvergenceStopping(Callback):
         if not isinstance(batches, int) or batches < 1 or factor.decay_end_step >= int(trainer.max_epochs) * batches:
             return
         end_epoch = factor.decay_end_step / batches
-        print(f"WARNING: the LR decay that began at the earlier epoch ceiling (step {factor.decay_start_step}) ends at "
+        print(f"WARNING: the LR decay that began at the epoch ceiling (step {factor.decay_start_step}) ends at "
               f"step {factor.decay_end_step} (epoch {end_epoch:g}) and stops the run there; the requested ceiling of "
               f"{int(trainer.max_epochs)} epochs will not be reached. To train longer, start a new run (or a "
               "convergence-governed decay); this resume ends the run at the decay end")
