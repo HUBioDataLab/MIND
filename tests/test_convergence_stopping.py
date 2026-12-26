@@ -324,6 +324,27 @@ def test_the_callback_refuses_the_state_of_another_rule():
         _callback([LOSS], window_epochs=3).load_state_dict(state)
 
 
+def test_a_self_stop_writes_its_record_before_the_final_checkpoint(tmp_path):
+    """A kill while the final checkpoint is written must still leave the record of the stop."""
+    callback = _callback([LOSS], tmp_path=tmp_path)
+    seen = {}
+
+    def save_checkpoint(path):
+        seen["record_before_save"] = read_stop_record(tmp_path)
+        raise KeyboardInterrupt("killed while the final checkpoint is written")
+
+    trainer = SimpleNamespace(is_global_zero=True, should_stop=False, global_step=12, current_epoch=1, max_epochs=10,
+                              save_checkpoint=save_checkpoint)
+    with pytest.raises(KeyboardInterrupt):
+        callback._stop(trainer, 2, "convergence")
+    assert seen["record_before_save"]["reason"] == "convergence"
+    assert (seen["record_before_save"]["completed_epochs"], seen["record_before_save"]["global_step"]) == (2, 12)
+    assert read_stop_record(tmp_path)["reason"] == "convergence"
+    assert not (tmp_path / cs.epoch_milestone_name(2)).exists()           # no final checkpoint, yet the record stands
+    callback.on_train_end(trainer, None)                                  # the normal end rewrites nothing different
+    assert read_stop_record(tmp_path)["completed_epochs"] == 2
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Warmup and decay must not overlap
 # ---------------------------------------------------------------------------------------------------------------

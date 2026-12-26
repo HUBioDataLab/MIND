@@ -374,6 +374,8 @@ class ConvergenceStopping(Callback):
         trainer.should_stop = True
         name = epoch_milestone_name(completed)
         final = self.output_dir / name
+        if trainer.is_global_zero:
+            self._write_record(trainer, completed, reason)      # first: a kill during the checkpoint keeps the record
         if trainer.is_global_zero and not final.exists():
             partial = self.output_dir / f".{name}.partial"
             trainer.save_checkpoint(str(partial))
@@ -381,16 +383,17 @@ class ConvergenceStopping(Callback):
             print(f"Final checkpoint saved: {final}")
         print(f"Run stops after epoch {completed} (step {trainer.global_step}): {reason}")
 
-    def on_train_end(self, trainer, pl_module) -> None:
-        if not trainer.is_global_zero:
-            return
-        completed = self._stopped_epochs or int(trainer.current_epoch)
-        reason = self.stop_reason or ("max_epochs" if completed >= int(trainer.max_epochs) else None)
-        if reason is None:
-            return
+    def _write_record(self, trainer, completed: int, reason: str) -> None:
         record = {"reason": reason, "completed_epochs": completed, "global_step": int(trainer.global_step),
                   "settings": self.settings, "lr_schedule_mode": self.mode, "last_decision": self.last_decision,
                   "decay": None if self._factor is None or self._factor.decay_start_step is None else {
                       "reason": self._factor.decay_reason, "start_step": self._factor.decay_start_step,
                       "end_step": self._factor.decay_end_step}}
         print(f"Stop record: {write_stop_record(self.output_dir, record)} ({reason})")
+
+    def on_train_end(self, trainer, pl_module) -> None:
+        if not trainer.is_global_zero or self._stopped_epochs is not None:      # a self-stop wrote its record in _stop
+            return
+        completed = int(trainer.current_epoch)
+        if completed >= int(trainer.max_epochs):
+            self._write_record(trainer, completed, "max_epochs")
