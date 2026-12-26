@@ -2217,8 +2217,14 @@ class Driver:
             label = job.label
             marker = f"eval_{label}"
             if self.files.done(marker):
-                self.say(f"eval {label}: done earlier, skipped")
-                finished[label] = (self.files.marker(marker) or {}).get("log")
+                done = self.files.marker(marker) or {}
+                job_seeds[label] = done.get("seeds")
+                if job_seeds[label] is not None and job_seeds[label] != used_seeds:
+                    self.say(f"warning: eval {label}: done earlier with seeds {job_seeds[label]}, skipped; the "
+                             f"requested seeds {used_seeds} are not added to it (make ds-run adds seeds)")
+                else:
+                    self.say(f"eval {label}: done earlier, skipped")
+                finished[label] = done.get("log")
                 continue
             argv = eval_argv(self.commands, params, job, indices, layout, self.request.eval_seeds)
             log = new_log(layout.log_dir, f"scale_{params.run}_eval_{label}")
@@ -2229,8 +2235,11 @@ class Driver:
                 self.files.mark(marker, "failed", f"run_all exited with code {code}", log=str(log))
                 self._release()
                 return [f"downstream.run_all for {label} exited with code {code}; its summary and the list of "
+        used_seeds = list(self.request.eval_seeds or RUN_ALL_SEEDS)
+        job_seeds = details["job_seeds"] = {}       # seeds each job ran with (None: a marker that did not record them)
                         f"missing jobs are in {log}"], {**details, "finished": finished}
-            self.files.mark(marker, "done", log=str(log))
+            self.files.mark(marker, "done", log=str(log), seeds=used_seeds)
+            job_seeds[label] = used_seeds
             finished[label] = str(log)
         self._release()
         self.say(f"evaluated snapshots: {', '.join(evaluated)}")

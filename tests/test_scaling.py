@@ -2587,3 +2587,35 @@ def test_the_gpu_lock_mutex_is_writable_for_other_users_whatever_the_umask(tmp_p
     finally:
         os.umask(old)
     assert (tmp_path / "locks" / ".mutex").stat().st_mode & 0o666 == 0o666
+
+
+def test_the_eval_marker_records_the_seeds_each_job_ran_with_and_the_text_says_when_a_done_job_kept_others(env):
+    first = env.request(epochs=2, milestones="1", eval_seeds=(0,), eval_snapshots="all")
+    assert env.drive(first)[0] == 0
+    snapshot_job = f"scale6m_s42_lr0.00025_epoch1"
+    assert first.files.marker(f"eval_{FINAL}")["seeds"] == [0]
+    # the second job failed in the story of the review: its marker and the stage marker are gone
+    first.files.marker_path(f"eval_{snapshot_job}").unlink()
+    first.files.marker_path("eval").unlink()
+    again = env.request(epochs=2, milestones="1", eval_seeds=(0, 1, 2), eval_snapshots="all", stages="eval")
+    code, messages = env.drive(again)
+    assert code == 0, messages
+    marker = again.files.marker("eval")
+    assert marker["eval_seeds"] == [0, 1, 2]
+    assert marker["job_seeds"] == {FINAL: [0], snapshot_job: [0, 1, 2]}
+    assert any(FINAL in m and "seeds [0]" in m and "[0, 1, 2]" in m for m in messages), messages
+
+
+def test_a_done_eval_marker_without_seeds_is_kept_and_recorded_as_unknown(env):
+    request = env.request(epochs=2, eval_seeds=(0,))
+    assert env.drive(request)[0] == 0
+    path = request.files.marker_path(f"eval_{FINAL}")
+    record = json.loads(path.read_text())
+    record.pop("seeds")                                     # a marker written before the seeds were recorded
+    path.write_text(json.dumps(record))
+    request.files.marker_path("eval").unlink()
+    again = env.request(epochs=2, eval_seeds=(0,), stages="eval")
+    calls = len(env.eval_calls())
+    code, messages = env.drive(again)
+    assert code == 0 and len(env.eval_calls()) == calls
+    assert again.files.marker("eval")["job_seeds"] == {FINAL: None}

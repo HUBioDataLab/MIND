@@ -49,7 +49,7 @@ another one.
 | `MILESTONES` | completed epochs to checkpoint and snapshot, e.g. `"25 50 75"`; the final epoch is always one | final only (an existing run: its record) |
 | `EVAL_SNAPSHOTS` | milestone snapshots evaluated besides the final one: `final` (none), `all`, or epochs of the run's milestones (`"25 50"`); not part of the run parameter set; it applies to the jobs that have no finished marker yet (see Seeds); milestone snapshots get the probe heads (`linear`, `mlp`) unless `HEADS` is given in the command | `final` |
 | `EVAL_RI_FINETUNE_TASKS` | eval-time scope of the random-init control's fine-tunes: `none` (no fine-tune job, three `run_all` invocations), a comma list, or `all`; default: the `RI_FINETUNE_TASKS` of the record; not part of the run parameter set; its requested and resolved value is printed by `PLAN=1` and the driver and recorded in the eval stage marker | the record |
-| `EVAL_SEEDS` | seeds of `downstream.run_all --seeds` for every eval job, e.g. `0` or `0,1,2`; they are the seeds of the probes and of the fine-tunes (embeddings do not depend on them, except the per-seed splits of the `npass_*` tasks); not part of the run parameter set; recorded in the eval stage marker | `run_all` default (`0 1 2`) |
+| `EVAL_SEEDS` | seeds of `downstream.run_all --seeds` for every eval job, e.g. `0` or `0,1,2`; they are the seeds of the probes and of the fine-tunes (embeddings do not depend on them, except the per-seed splits of the `npass_*` tasks); not part of the run parameter set; requested seeds are recorded in the eval stage marker (`eval_seeds`) and the seeds each job ran with in `job_seeds` and in its own marker | `run_all` default (`0 1 2`) |
 | `EVAL_TASKS` | `all`, or a comma list (`molnet`, `npass`, `rnalig` stand for their groups) | `all` (an existing run: its record) |
 | `HEADS` | `linear`, `mlp`, `finetune` (comma list) | `linear,mlp,finetune` (an existing run: its record) |
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
@@ -152,7 +152,7 @@ task.yaml `finetune_seconds_per_epoch` x `finetune.epochs` x the three `run_all`
 
 **Seeds.** `EVAL_SEEDS` is read once per eval job. A repeat of `make scale-run ... STAGES=eval` skips every job whose
 stage marker (`stages/eval_<label>.json`) is done, so it does not add seeds or milestone snapshots to a finished
-evaluation. Extra seeds, extra milestone snapshots and the later random-init fine-tunes go through `make ds-run`
+evaluation; a done job that ran with other seeds than the request is skipped with a warning naming its seeds. Extra seeds, extra milestone snapshots and the later random-init fine-tunes go through `make ds-run`
 (`PLAN=1` of `scale-run` prints the lines): `run_all` skips every embedding that exists and every probe and fine-tune
 seed whose `metrics.json` exists, so `make ds-run MODELS=<final> SEEDS="0 1 2" GPU=<ids>` trains seeds 1 and 2 only.
 What such a repeat still does is cheap and CPU only: it re-reads the plan, adds the outputs to the ledger (idempotent),
