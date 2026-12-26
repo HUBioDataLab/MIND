@@ -119,8 +119,8 @@ class HostError(RuntimeError):
     """Host data (process table, nvidia-smi) is unavailable."""
 
 
-class DriverTerminated(Exception):
-    """The driver received SIGTERM."""
+class DriverTerminated(BaseException):
+    """The driver received SIGTERM. Not an ``Exception``: a generic ``except Exception`` must not swallow it."""
 
 
 class NotStarted(ScalingError):

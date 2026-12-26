@@ -2557,3 +2557,22 @@ def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(
     out = capsys.readouterr().out
     assert "verif" in out and "not reported a stage" not in out
     assert "Running:" not in out and "no stage has started" in out and "not verified yet" in out
+
+
+# -- review fixes: L1 (SIGTERM is not an Exception), L3 (shared lock mutex), D6 (seeds of the eval jobs), T04 -------
+
+
+def test_driver_terminated_is_not_an_exception_so_a_generic_handler_cannot_swallow_it():
+    assert issubclass(scaling.DriverTerminated, BaseException)
+    assert not issubclass(scaling.DriverTerminated, Exception)
+
+
+def test_a_sigterm_during_the_final_checkpoint_checks_ends_the_run_as_terminated(env):
+    def terminated(path):
+        raise scaling.DriverTerminated()
+    env.commands.checkpoint_progress = terminated
+    request = env.request(epochs=2, stages="train")
+    code, messages = env.drive(request)
+    marker = request.files.marker("train")
+    assert code == 143, (messages, marker)
+    assert "SIGTERM" in marker["reason"] and "unreadable" not in marker["reason"]
