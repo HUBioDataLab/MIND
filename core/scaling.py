@@ -549,14 +549,21 @@ class ConfigInfo:
     parameter_counts: dict
     batches_per_epoch: int
     checkpoint_every_n_epochs: int
+    identity_sha256: str = ""       # resolved config without logging-only keys; absent in records of older runs
+
+    @property
+    def identity(self) -> tuple:
+        """(record key, value) a resume compares: the identity hash when there is one, else the full resolved hash."""
+        return ("identity_sha256", self.identity_sha256) if self.identity_sha256 else (
+            "resolved_sha256", self.resolved_sha256)
 
 
 def inspect_config(size: str) -> ConfigInfo:
     """Load and check the size's config and count its parameters on the meta device (no data, no GPU)."""
     import torch
 
-    from core.pretraining_config import (check_yaml_keys, create_pretraining_config, load_config_yaml,
-                                         semantic_config_hash)
+    from core.pretraining_config import (check_yaml_keys, create_pretraining_config, identity_config_hash,
+                                         load_config_yaml, semantic_config_hash)
     from core.pretraining_model import PretrainingESAModel
 
     path = config_path(size)
@@ -573,7 +580,8 @@ def inspect_config(size: str) -> ConfigInfo:
     return ConfigInfo(path=str(path.relative_to(REPO_ROOT)), sha256=sha256_file(path),
                       resolved_sha256=semantic_config_hash(values), parameter_counts=dict(model.parameter_counts()),
                       batches_per_epoch=batches,
-                      checkpoint_every_n_epochs=int(values.get("checkpoint_every_n_epochs") or 0))
+                      checkpoint_every_n_epochs=int(values.get("checkpoint_every_n_epochs") or 0),
+                      identity_sha256=identity_config_hash(values))
 
 
 def lr_text(lr: float) -> str:
@@ -1101,7 +1109,10 @@ def resume_problems(files: RunFiles, params: Params, config: ConfigInfo, stages:
         problems.append(f"run {params.run} was created with another parameter set; differing: " +
                         ", ".join(f"{key} (recorded {old}, requested {new})" for key, (old, new) in changed.items()) +
                         "; leave a parameter out to use the recorded one, or choose another RUN")
-    if record["config"].get("resolved_sha256") != config.resolved_sha256:
+    # a record without identity_sha256 (an older run) is compared by the full resolved hash, as it always was
+    key, current = (config.identity if record["config"].get("identity_sha256")
+                    else ("resolved_sha256", config.resolved_sha256))
+    if record["config"].get(key) != current:
         problems.append(f"the resolved config of {config.path} changed since run {params.run} was created; "
                         "choose another RUN")
     previous = read_json(files.driver_json)
@@ -2651,7 +2662,8 @@ def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_T
 def pilot_grid_identity(record: dict) -> str:
     """What the runs of one learning-rate grid must share: everything but the learning rate and the run name."""
     params = {key: value for key, value in recorded_params(record).items() if key not in ("lr", "run")}
-    return sha256_json({"params": params, "resolved_sha256": record["config"]["resolved_sha256"],
+    config = record["config"]
+    return sha256_json({"params": params, "resolved_sha256": config.get("identity_sha256") or config["resolved_sha256"],
                         "batches_per_epoch": record["config"]["batches_per_epoch"],
                         "data_inventory_sha256": record.get("data_inventory_sha256")})   # None: no inventory bound
 

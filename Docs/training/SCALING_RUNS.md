@@ -258,7 +258,10 @@ epoch-boundary checkpoints a resume would start from (newest first).
 
 Re-running `make scale-run` with the same parameters (or the same `RUN`) resumes: finished stages are skipped, a
 failed `snapshot` or `eval` stage is retried (`run_all` skips finished jobs), and a different parameter set or a
-changed resolved config is refused. Parameters left out are taken from the record. A failed or interrupted `train` stage continues from its newest epoch-boundary
+changed resolved config is refused. Logging-only YAML keys (`use_wandb`, `wandb_project_name`, `wandb_run_name`, `num_workers`,
+`log_every_n_steps`, `log_batch_statistics`, `batch_stats_log_frequency`) are not part of the config identity of a run
+created by this code (`config.identity_sha256` in `run.json`); a run recorded before that key existed is compared by its
+full resolved hash, so a logging edit still blocks it. Parameters left out are taken from the record. A failed or interrupted `train` stage continues from its newest epoch-boundary
 checkpoint (next section). `STAGES=snapshot,eval` runs the later stages of a run whose train stage is done.
 
 ## Resume and continued training

@@ -288,6 +288,21 @@ def semantic_config_hash(values: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+# Keys that only steer logging or the number of data-loader workers; no model, data or objective semantics. They stay in
+# ``semantic_config_hash`` (hashes recorded earlier include them) and leave ``identity_config_hash``.
+LOGGING_ONLY_HASH_FIELDS = ("use_wandb", "wandb_project_name", "wandb_run_name", "num_workers", "log_every_n_steps",
+                            "log_batch_statistics", "batch_stats_log_frequency")
+
+
+def identity_config_hash(values: dict) -> str:
+    """Run identity of a resolved config: ``semantic_config_hash`` without ``LOGGING_ONLY_HASH_FIELDS``.
+
+    Editing the W&B name or a logging interval of a YAML does not change which run it describes. Runs recorded before
+    this hash existed carry only ``semantic_config_hash``; that one is still computed and compared for them.
+    """
+    return semantic_config_hash({key: value for key, value in values.items() if key not in LOGGING_ONLY_HASH_FIELDS})
+
+
 def require_geometry_hiding_prerequisites(config, key: str) -> None:
     """The model-level conditions shared by the masked-geometry hiding of UniMol and COCONUT atoms."""
     tasks = getattr(config, "pretraining_tasks", None) or ()
