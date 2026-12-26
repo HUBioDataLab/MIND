@@ -394,6 +394,10 @@ class GpuLocks:
         self.directory.mkdir(parents=True, exist_ok=True)
         handle = os.open(self.directory / ".mutex", os.O_CREAT | os.O_RDWR, 0o666)
         try:
+            os.fchmod(handle, 0o666)    # the umask cut the mode above; another user of a shared directory must open it
+        except PermissionError:
+            pass                        # a file of another user was made writable by its owner already
+        try:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
         finally:

@@ -2576,3 +2576,14 @@ def test_a_sigterm_during_the_final_checkpoint_checks_ends_the_run_as_terminated
     marker = request.files.marker("train")
     assert code == 143, (messages, marker)
     assert "SIGTERM" in marker["reason"] and "unreadable" not in marker["reason"]
+
+
+def test_the_gpu_lock_mutex_is_writable_for_other_users_whatever_the_umask(tmp_path):
+    locks = scaling.GpuLocks(tmp_path / "locks")
+    old = os.umask(0o022)
+    try:
+        with locks.mutex():
+            pass
+    finally:
+        os.umask(old)
+    assert (tmp_path / "locks" / ".mutex").stat().st_mode & 0o666 == 0o666
