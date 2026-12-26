@@ -1535,6 +1535,13 @@ def main():
             launch_guard.guard_worker_start(args.output_dir, ckpt_path, args.allow_existing_output)
         except launch_guard.LaunchRefused as exc:
             raise SystemExit(f"LAUNCH GUARD REFUSED: {exc}") from None
+        if args.resume_latest:
+            # The pick above ran before the lock was held: a run may have ended in this directory since. Pick again now.
+            repicked = launch_guard.newest_resume_checkpoint(args.output_dir)
+            if repicked is None or str(repicked[1].resolve()) != ckpt_path:
+                raise SystemExit(f"LAUNCH GUARD REFUSED: --resume-latest picked {ckpt_path} before the run lock was taken, but the "
+                                 f"newest intact epoch-boundary checkpoint is now {repicked[1].resolve() if repicked else None}; "
+                                 "nothing was started, repeat the command")
 
     for line in wandb_naming_warnings(config, args.wandb_run_name):
         print(line)

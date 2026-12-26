@@ -587,6 +587,25 @@ class ResumeLatestMainTest(GuardCase):
         training = self.run_main("--resume-latest")
         self.assertEqual(training.call_args.kwargs["ckpt_path"], str(newest.resolve()))
 
+    def test_a_newer_checkpoint_that_appears_before_the_lock_is_not_silently_skipped(self):
+        self.out.mkdir()
+        write_ready_pair(self.out, 5)
+        calls = []
+
+        def identity_check(ckpt_path, config, output_dir):   # runs between the pick and the lock; another run ends here
+            calls.append(ckpt_path)
+            write_ready_pair(self.out, 10)
+        with mock.patch.object(sys, "argv", [*self.argv, "--output-dir", str(self.out), "--resume-latest"]), \
+                mock.patch.object(train_pretrain, "train_universal_pretraining") as training, \
+                mock.patch.object(train_pretrain, "check_resume_identity", identity_check):
+            training.return_value = (mock.sentinel.model, mock.sentinel.trainer)
+            with self.assertRaises(SystemExit) as raised:
+                train_pretrain.main()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("newest intact epoch-boundary checkpoint is now", str(raised.exception.code))
+        self.assertIn("resume-epoch-010.ckpt", str(raised.exception.code))
+        training.assert_not_called()   # it did not train from epoch 5 although epoch 10 exists
+
     def test_resume_latest_without_a_checkpoint_fails_loud_and_starts_nothing(self):
         self.out.mkdir()
         (self.out / "last.ckpt").write_bytes(b"x")
