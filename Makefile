@@ -273,7 +273,7 @@ train:
 	@test -z "$(TRAIN_RESUME_ARGS)" -o -z "$(strip $(CKPT)$(TRAIN_EXISTING_ARGS))" || { echo "ERROR: RESUME=1 replaces CKPT and ALLOW_EXISTING_OUTPUT; give only one"; exit 1; }
 	@$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -I core/launch_guard.py check --output-dir "$(OUTPUT_DIR)" \
 		$(if $(strip $(CKPT)),--ckpt-path "$(CKPT)",) $(if $(TRAIN_EXISTING_ARGS),--allow-existing,) $(if $(TRAIN_RESUME_ARGS),--resume,)
-	$(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -m core.train_pretrain \
+	$(CONDA_RUN) { CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -m core.train_pretrain \
 		--config-yaml-path $(CONFIG_FILE) \
 		$(TRAIN_EXISTING_ARGS) $(TRAIN_RESUME_ARGS) \
 		$(TRAIN_EPOCH_ARGS) \
@@ -283,8 +283,7 @@ train:
 		$(TRAIN_RUN_NAME_ARGS) \
 		$(TRAIN_ARGS)$(CORPUS_ARGS) \
 		--output-dir "$(OUTPUT_DIR)" \
-		> $(LOG_FILE) 2>&1 &
-	@echo "PID: $$!"
+		> $(LOG_FILE) 2>&1 & } && echo "PID: $$!"
 	@echo "Follow: tail -f $(LOG_FILE)"
 
 # Step-time and memory benchmark of a config on one GPU (detached); REPORT and OUT must be new paths.
