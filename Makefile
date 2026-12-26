@@ -311,7 +311,7 @@ scale-eta:
 # train -> snapshot -> eval for one run; one GPU per training run. PLAN=1 prints stages and commands, writes nothing.
 #   make scale-run SIZE=30m SEED=42 LR=<lr> EPOCHS=100 TRAIN_GPU=<id> EVAL_GPUS=<ids> [MILESTONES="25 50 75"]
 #        [EVAL_SNAPSHOTS=final|all|<epochs>] [EVAL_SEEDS=0,1,2] [EVAL_RI_FINETUNE_TASKS=none|<tasks>|all]
-#        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>]
+#        [EVAL_TASKS=all] [HEADS=linear,mlp,finetune] [RUN=<id>] [RUN_NAME=<W&B run name>]
 #        [STAGES=train,snapshot,eval] [EXPECTED=<yaml>]
 #        [BENCH=<bench-steps json>] [ALLOW_DIRTY=1] [ALLOW_CODE_CHANGE=1] [PLAN=1] [CKPT=<full checkpoint>] [FORCE=1] [RESUME=auto|no]
 #        [RESUME_EVERY=5] [RESUME_KEEP=2] [KEEP_FREE=1 (advisory: warns, never refuses)] [RI_FINETUNE_TASKS=<tasks the random-init control fine-tunes>|all]
@@ -342,7 +342,8 @@ scale-run:
 		$(SCALE_HEADS) $(if $(strip $(EVAL_SNAPSHOTS)),--eval-snapshots "$(EVAL_SNAPSHOTS)",) \
 		$(if $(strip $(EVAL_SEEDS)),--eval-seeds "$(EVAL_SEEDS)",) \
 		$(if $(strip $(EVAL_RI_FINETUNE_TASKS)),--eval-ri-finetune-tasks "$(EVAL_RI_FINETUNE_TASKS)",) \
-		$(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(STAGES)),--stages $(STAGES),) \
+		$(if $(strip $(RUN)),--run "$(RUN)",) $(if $(strip $(RUN_NAME)),--wandb-run-name "$(strip $(RUN_NAME))",) \
+		$(if $(strip $(STAGES)),--stages $(STAGES),) \
 		$(if $(strip $(RI_FINETUNE_TASKS)),--ri-finetune-tasks "$(RI_FINETUNE_TASKS)",) $(SCALE_RESUME_ARGS) $(SCALE_LAUNCH_ARGS) $(SCALE_COMMON)
 
 # Liveness is verified on the host (process identity, GPU PID, log progress over two observations).

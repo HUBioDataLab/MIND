@@ -809,12 +809,14 @@ class Commands:
 
 def train_argv(commands: Commands, params: Params, config: ConfigInfo, train_dir: Path, *,
                resume_every: int = RESUME_EVERY, resume_keep: int = RESUME_KEEP,
-               ckpt_path: Optional[str] = None) -> list:
+               ckpt_path: Optional[str] = None, wandb_run_name: Optional[str] = None) -> list:
     return commands.train + ["--config-yaml-path", config.path, "--seed", str(params.seed),
                              "--max-epochs", str(params.epochs), "--lr", lr_text(params.lr),
                              "--checkpoint-epochs", ",".join(map(str, params.milestones)),
                              "--output-dir", str(train_dir), "--resume-every", str(resume_every),
-                             "--resume-keep", str(resume_keep)] + (["--ckpt-path", ckpt_path] if ckpt_path else [])
+                             "--resume-keep", str(resume_keep)] + (
+        ["--ckpt-path", ckpt_path] if ckpt_path else []) + (["--wandb-run-name", wandb_run_name]
+                                                            if wandb_run_name else [])
 
 
 def evaluated_tasks(params: Params) -> list:
@@ -1183,6 +1185,7 @@ class Request:
     eval_seeds: Optional[tuple] = None      # run_all --seeds of every eval job (not fingerprinted); None: its default
     eval_snapshots: str = "final"           # milestone snapshots to evaluate besides the final one (not fingerprinted)
     milestone_heads: Optional[str] = None   # heads of those snapshots; None: the probe heads of the run
+    wandb_run_name: Optional[str] = None    # --wandb-run-name of the trainer (not fingerprinted); None: the YAML name
     from_record: tuple = ()                 # parameters taken from run.json because they were not given
     resume_source: Optional[dict] = None    # set by launch from the preflight result; the driver reads it
 
@@ -1529,8 +1532,8 @@ def plan_text(request: Request, check: Preflight, commands: Commands) -> str:
             uuid = check.gpus.get(gpu).uuid if gpu in check.gpus else "?"
             source = check.resume
             argv = train_argv(commands, params, config, files.train_dir, resume_every=request.resume_every,
-                              resume_keep=request.resume_keep,
-                              ckpt_path=source["path"] if source else None) if config else ["<config failed>"]
+                              resume_keep=request.resume_keep, ckpt_path=source["path"] if source else None,
+                              wandb_run_name=request.wandb_run_name) if config else ["<config failed>"]
             steps = params.epochs * config.batches_per_epoch if config else "?"
             lines += [f"Stage train: 1 GPU, GPU {gpu} ({uuid}), reserved under {layout.lock_dir}",
                       f"  {shell_line(argv, {'CUDA_VISIBLE_DEVICES': gpu})}",
@@ -2082,7 +2085,8 @@ class Driver:
             for path in superseded:
                 self.say(f"superseded: {path}")
         argv = train_argv(self.commands, params, config, files.train_dir, resume_every=self.request.resume_every,
-                          resume_keep=self.request.resume_keep, ckpt_path=source["path"] if source else None)
+                          resume_keep=self.request.resume_keep, ckpt_path=source["path"] if source else None,
+                          wandb_run_name=self.request.wandb_run_name)
         env = {"CUDA_VISIBLE_DEVICES": gpu.index}
         log = new_log(self.request.layout.log_dir, f"scale_{params.run}_train")
         with self._undo_unstarted_train():
@@ -2107,6 +2111,7 @@ class Driver:
                         "start_step": source["global_step"] if source else 0,
                         "csv_first_version": first_csv_version,
                         "resume_every": self.request.resume_every, "resume_keep": self.request.resume_keep,
+                        "wandb_run_name": self.request.wandb_run_name,
                         "source_checkpoint": previous.get("source_checkpoint") or (
                             {key: source[key] for key in ("path", "sha256", "completed_epochs", "global_step")}
                             if source and source["kind"] == "checkpoint" else None),
@@ -2224,6 +2229,8 @@ class Driver:
         gpus = self._reserve(self.request.eval_gpus, "eval", wait=True)
         indices = [gpu.index for gpu in gpus]
         finished = {}
+        used_seeds = list(self.request.eval_seeds or RUN_ALL_SEEDS)
+        job_seeds = details["job_seeds"] = {}       # seeds each job ran with (None: a marker that did not record them)
         for job in jobs:
             label = job.label
             marker = f"eval_{label}"
@@ -2246,8 +2253,6 @@ class Driver:
                 self.files.mark(marker, "failed", f"run_all exited with code {code}", log=str(log))
                 self._release()
                 return [f"downstream.run_all for {label} exited with code {code}; its summary and the list of "
-        used_seeds = list(self.request.eval_seeds or RUN_ALL_SEEDS)
-        job_seeds = details["job_seeds"] = {}       # seeds each job ran with (None: a marker that did not record them)
                         f"missing jobs are in {log}"], {**details, "finished": finished}
             self.files.mark(marker, "done", log=str(log), seeds=used_seeds)
             job_seeds[label] = used_seeds
@@ -2333,6 +2338,7 @@ def driver_argv(commands: Commands, request: Request) -> list:
     argv += ["--eval-seeds", ",".join(map(str, request.eval_seeds))] if request.eval_seeds else []
     argv += (["--eval-ri-finetune-tasks", request.eval_ri_finetune_tasks]
              if request.eval_ri_finetune_tasks is not None else [])
+    argv += ["--wandb-run-name", request.wandb_run_name] if request.wandb_run_name else []
     argv += ["--ckpt", params.ckpt] if params.ckpt else []
     argv += ["--force"] if request.force else []
     argv += ["--resume-source", json.dumps(request.resume_source, sort_keys=True)] if request.resume_source else []
@@ -2734,6 +2740,13 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nvidia-smi", default="nvidia-smi")
 
 
+def _non_empty_text(text: str) -> str:
+    value = text.strip()
+    if not value:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _add_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--size", required=True, choices=SIZES)
     parser.add_argument("--seed", type=int, required=True)
@@ -2760,6 +2773,10 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
                         help="downstream.run_all --seeds of every eval job (probes and fine-tunes), e.g. 0 or 0,1,2; "
                              "default: its own (0 1 2); not part of the run fingerprint")
     parser.add_argument("--run", default=None, help="run id (default scale<size>_s<seed>_lr<lr>)")
+    parser.add_argument("--wandb-run-name", type=_non_empty_text, default=None,
+                        help="W&B run name of the training stage, <YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_"
+                             "<cur|clean> (core.train_pretrain --wandb-run-name); default: the YAML name, with a "
+                             "WARNING in the trainer log; not part of the run fingerprint")
     parser.add_argument("--stages", default=",".join(STAGES))
     parser.add_argument("--train-gpu", default=None)
     parser.add_argument("--eval-gpus", default=None)
@@ -2891,7 +2908,8 @@ def request_from_args(args, layout: Layout, *, pilot: bool = False) -> Request:
                    resume_keep=args.resume_keep, keep_free=args.keep_free, eval_snapshots=args.eval_snapshots,
                    eval_seeds=seeds, eval_ri_finetune_tasks=ri_eval, milestone_heads=args.milestone_heads or (params.heads if args.heads is not None
                                                             and args.command == "run" else None),
-                   from_record=taken, resume_source=getattr(args, "resume_source", None))
+                   from_record=taken, resume_source=getattr(args, "resume_source", None),
+                   wandb_run_name=getattr(args, "wandb_run_name", None))
 
 
 def run_command(args, commands: Commands, host: GpuHost, locks: GpuLocks, layout: Layout, *, spawn=spawn_driver) -> int:

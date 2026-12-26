@@ -35,7 +35,8 @@ esac
 FAKE_TRAINER = r'''
 import argparse, csv, glob, hashlib, json, os, sys, time
 parser = argparse.ArgumentParser()
-for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir", "--ckpt-path"):
+for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir", "--ckpt-path",
+             "--wandb-run-name"):
     parser.add_argument(name)
 parser.add_argument("--max-epochs", type=int)
 parser.add_argument("--resume-every", type=int, default=0)
@@ -2561,7 +2562,6 @@ def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(
 
 # -- review fixes: L1 (SIGTERM is not an Exception), L3 (shared lock mutex), D6 (seeds of the eval jobs), T04 -------
 
-
 def test_driver_terminated_is_not_an_exception_so_a_generic_handler_cannot_swallow_it():
     assert issubclass(scaling.DriverTerminated, BaseException)
     assert not issubclass(scaling.DriverTerminated, Exception)
@@ -2619,3 +2619,32 @@ def test_a_done_eval_marker_without_seeds_is_kept_and_recorded_as_unknown(env):
     code, messages = env.drive(again)
     assert code == 0 and len(env.eval_calls()) == calls
     assert again.files.marker("eval")["job_seeds"] == {FINAL: None}
+
+
+def test_the_wandb_run_name_reaches_the_trainer_and_stays_out_of_the_fingerprint(env):
+    name = "261226_scalecmp_a_6m_s42_ep2_clean"
+    request = env.request(epochs=2, stages="train", wandb_run_name=name)
+    assert "wandb_run_name" not in request.params.fingerprint
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    argv = json.loads((request.files.train_dir / "process.json").read_text())["argv"]
+    assert argv[argv.index("--wandb-run-name") + 1] == name
+    assert json.loads(request.files.manifest_json.read_text())["wandb_run_name"] == name
+    plain = env.request(epochs=2, stages="train", run="no_name")
+    assert env.drive(plain)[0] == 0
+    assert "--wandb-run-name" not in json.loads((plain.files.train_dir / "process.json").read_text())["argv"]
+
+
+def test_the_wandb_run_name_travels_through_the_cli_and_the_driver_command_and_the_plan(env, capsys):
+    name = "261226_scalecmp_a_6m_s42_ep2_clean"
+    args = scaling.build_parser().parse_args(_cli(env, "--run", "named", "--train-gpu", "1",
+                                                  "--wandb-run-name", name, stages="train"))
+    request = scaling.request_from_args(args, env.layout)
+    assert request.wandb_run_name == name
+    driven = scaling.build_parser().parse_args(scaling.driver_argv(env.commands, request)[len(env.commands.driver):])
+    assert scaling.request_from_args(driven, env.layout).wandb_run_name == name
+    assert scaling.main(_cli(env, "--run", "named", "--train-gpu", "1", "--wandb-run-name", name, stages="train"),
+                        commands=env.commands) == 0
+    assert f"--wandb-run-name {name}" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        scaling.build_parser().parse_args(_cli(env, "--wandb-run-name", "  ", stages="train"))

@@ -55,6 +55,7 @@ another one.
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
+| `RUN_NAME` | W&B run name of the train stage (`core.train_pretrain --wandb-run-name`), `<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur\|clean>`; not part of the run parameter set and not checked against `RUN`; give it again on a resume, otherwise the trainer uses the YAML name and logs a WARNING; recorded in `manifest.json` | the YAML `wandb_run_name` |
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it; the driver runs `verify_data` on it again under the run lock, so `EXPECTED` is passed on to it (no digest argument counts as proof) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` leaves out the preflight warning about uncommitted changes (recorded as `git_dirty` in `run.json` either way) | warning |
