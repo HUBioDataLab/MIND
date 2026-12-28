@@ -116,10 +116,13 @@ python -m data_loading.build_coconut --verify-only --dest-prefix <prefix>
 ```
 
 [`data_loading/build_coconut.py`](../../data_loading/build_coconut.py) goes from the raw SDF (or
-the official zip, extracted next to the destination and removed on success) to chunks in
+a zip that contains it, extracted next to the destination and removed on success) to chunks in
 one run. It never overwrites; an interrupted run resumes only when its recorded plan and
 parameters are identical.
 
+- The production input is a derivative SDF with several precomputed conformers per molecule and
+  hydrogens included (5,656,564 records); the recipe that produced the conformers is not recorded
+  here. The official COCONUT 3D download has one conformer per molecule and no hydrogens.
 - A record is one conformer; a molecule has several. A record is rejected, in this order,
   when it has fewer than 10 heavy atoms, an element outside H, C, O, N, S, Cl, Br, P, I, Na,
   F, or only z = 0 heavy atoms (a 2D depiction). Each reason is counted. A record that cannot

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Build the COCONUT pretraining chunks from the raw 3D SDF in one recorded command.
 
-Raw SDF (or the official zip) -> record filters -> molecule-level train/val/test
+Raw SDF (or a zip that contains it) -> record filters -> molecule-level train/val/test
 assignment -> chunk plan -> adapter conversion -> stored-edge chunks, followed by a
 completeness check that fails the run when the books do not close.
 
-Records and molecules. The COCONUT 3D SDF holds one record per conformer, several
-conformers per molecule, ordered by molecule size. A split is assigned per molecule
+Records and molecules. The input SDF holds one record per conformer, several
+conformers per molecule (the official COCONUT 3D download has only one), ordered by
+molecule size. A split is assigned per molecule
 (SHA-256 of ``salt:key``, ``--molecule-key``), so all conformers of a molecule land in
 one split; the assignment never depends on the record position. Inside each split the
 records are shuffled with ``--shuffle-seed`` before chunking, so a chunk mixes sizes, and
@@ -1030,7 +1031,7 @@ def _run_build_locked(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--input", type=Path, help="raw COCONUT 3D SDF or the official .zip")
+    parser.add_argument("--input", type=Path, help="raw COCONUT 3D SDF or a .zip that contains it")
     parser.add_argument("--dest-prefix", required=True, type=Path,
                         help="new prefix; writes <prefix>_<split>_chunk_NNN and <prefix>_* records")
     parser.add_argument("--chunk-size", type=int, default=5000, help="upper bound of records per chunk")
