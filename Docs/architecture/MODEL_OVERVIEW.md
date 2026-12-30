@@ -168,5 +168,6 @@ cover this; a matched learning comparison against the earlier graph-global sourc
 not been run, so its effect on learning is unmeasured.
 
 The metabolite/COCONUT domain is disabled in the three-domain comparison
-configuration and enabled in the three four-domain configurations and in `coconut_only`.
+configuration and enabled in every four-domain configuration (including the
+`pretraining_config_scale_*` files) and in `coconut_only`.
 See [hybrid edges](HYBRID_EDGES.md) for graph construction.

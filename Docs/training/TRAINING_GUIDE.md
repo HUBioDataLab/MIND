@@ -70,15 +70,15 @@ edge-free fixed-slot chunks; UniMol and COCONUT chunks store radius-graph edges.
 | `pretraining_config_multidomain.yaml` | protein (40k), UniMol, RNA (8,556-structure subset); metabolite off | protein chunks 0-9, UniMol chunks 0-9, all RNA chunks; one pooled random 80/10/10 split | natural full pass (`atom_sampling.enabled: false`), `max_atoms_per_batch: 6000`, `num_workers: 0`, 100 epochs |
 | `pretraining_config_fast.yaml` (`CONFIG=f`) | same three domains | chunk 0 of each domain, 5k-structure RNA | budgeted epoch (700k atoms, 140 batches), 6,000 atoms, 3 epochs |
 | `pretraining_config_multidomain_1m.yaml` | protein (1M), full RNA corpus, UniMol; COCONUT off | fixed `splits:` for all three (legacy UniMol prefix: list positions 0-197 train, 198 val, 199 test of the name-sorted chunk directories, not chunk numbers); `oversized_graphs: skip` for protein and RNA | budgeted virtual epochs (100M atoms, 6,400 batches, weights 65/15/20), 18,000 atoms, `num_workers: 0`, 100 epochs |
-| `pretraining_config_multidomain_1m_coconut.yaml` (`CONFIG=m`) | **four domains**: protein (1M), RNA, UniMol, COCONUT | as above plus COCONUT chunks 0-494 train, 495 val, 496 test | budgeted virtual epochs (weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs |
-| `pretraining_config_fast_1m_coconut.yaml` | four domains | protein (1M) chunk 0 of each split, RNA train chunks 0-1 (val and test chunk 0), UniMol chunk 0, COCONUT chunks 0-1 (random split) | budgeted (2.4M atoms, 160 batches, weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 3 epochs |
+| `pretraining_config_multidomain_1m_coconut.yaml` (`CONFIG=m`) | **four domains**: protein (1M), RNA, UniMol, COCONUT | as above plus COCONUT from the `coconut_full_{train,val,test}` directories (all train chunks, validation chunk 0, test chunk 0) | budgeted virtual epochs (weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs |
+| `pretraining_config_fast_1m_coconut.yaml` | four domains | protein (1M) chunk 0 of each split, RNA train chunks 0-1 (val and test chunk 0), UniMol chunk 0, COCONUT train chunks 0-1 (validation and test chunk 0) | budgeted (2.4M atoms, 160 batches, weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 3 epochs |
 | `pretraining_config_multidomain_1m_unimol_hidden.yaml`, `pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml` | as `multidomain_1m` (three domains) and `multidomain_1m_coconut` (four domains) | children of those files (`base_config`); the only change is `unimol_masked_geometry_hiding.enabled: true` (masked UniMol atoms keep only bond topology) | as the parent: `num_workers: 0` and 8, 100 epochs |
 | `pretraining_config_multidomain_1m_coconut_both_hidden.yaml` | four domains | child of `..._coconut_unimol_hidden` (`base_config`); the only change is `coconut_masked_geometry_hiding.enabled: true` (masked COCONUT atoms keep only their explicit bonds) | as the parent |
 | `pretraining_config_protein_only.yaml`, `pretraining_config_rna_only.yaml`, `pretraining_config_unimol_only.yaml`, `pretraining_config_coconut_only.yaml` | one domain each; the other three are switched off | children of `multidomain_1m_coconut` (`base_config`): same splits, model (width 256) and masking | one domain with weight 1, 6,400 batches per epoch (100M atoms; 96M for `protein_only`), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs (the Make examples use `EPOCHS=500`). The LBA and QM9 pretraining YAMLs and the `qm9` and `dna` config blocks were removed; the QM9 and LBA adapters remain, but QM9 data is unavailable |
 
 The dataset paths in every YAML are placeholders for the authors' storage layout and must be edited
 (see the [data pipeline](../data/DATA_PIPELINE.md)). The graph-local coordination
-source (see below) is required for every COCONUT-enabled config (the three four-domain files and `coconut_only`).
+source (see below) is required for every COCONUT-enabled config (every four-domain file and `coconut_only`).
 It is covered by the CPU contract tests; COCONUT runs complete on CUDA. A matched
 learning comparison of the old and the graph-local coordination source has not been
 run, so the effect of that change on learning is unmeasured.
@@ -91,8 +91,8 @@ with `CONFIG=pretraining_config_multidomain`) enables PDB, UniMol, and
 natural full pass (`atom_sampling.enabled: false`); the 1M and fast configs set
 `atom_sampling.enabled: true` and run budgeted virtual epochs (a fixed atom budget
 split by `domain_weights` and a fixed batch count), not a pass over the corpus.
-Metabolite (COCONUT) is enabled only in the three four-domain configs and
-`coconut_only`; the other configs keep it off.
+Metabolite (COCONUT) is enabled in every four-domain config (including the
+`pretraining_config_scale_*` files) and in `coconut_only`; the three-domain configs keep it off.
 
 A natural full pass is an intended policy, not proof that every run completed its
 plan: the training loop can cache the initial dataloader batch count while the

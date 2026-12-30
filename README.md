@@ -71,7 +71,7 @@ block / atom masking  →  geometry-neutral graph view  →  molecular encoder
 | Protein | AlphaFold DB representatives (pLDDT-filtered) | 40k structures (32,034 train graphs) | 1,117,868 structures, hash split |
 | RNA | PDB/RNA 3D structures | 8,556 structures (6,833 train graphs) | full corpus, 12,869 structures, split by PDB entry |
 | Small molecules | [Uni-Mol](https://github.com/deepmodeling/Uni-Mol) 209M conformation set | 10 of 200 LMDB-derived chunks (686,908 train graphs) | chunks 0-197 train, 198 validation, 199 test |
-| Metabolites | [COCONUT](https://coconut.naturalproducts.net/) natural products | off | chunks 0-494 train, 495 validation, 496 test |
+| Metabolites | [COCONUT](https://coconut.naturalproducts.net/) natural products | off | full build (`make build-coconut`: 1,119 chunks, 5.56 M graphs, split by molecule into separate train, validation and test chunk directories); all train chunks, one validation and one test chunk |
 | QM9, LBA | adapters only | not used in pretraining | not used in pretraining |
 
 Datasets are **not** distributed with this repository. Download and preprocessing
@@ -195,7 +195,8 @@ these are tracked in Git.
 - The sampler is designed for one full pass over the data per epoch, but a known
   Lightning epoch-length issue can drop a fraction of a percent of the planned batches.
 - Pretraining results come from a single seed and a subset of the available graphs.
-- Metabolite (COCONUT) is enabled only in the three four-domain configs and `coconut_only`. QM9 has an adapter but no
+- Metabolite (COCONUT) is off in the three-domain configs and enabled in every four-domain config (including the
+  `pretraining_config_scale_*` files) and in `coconut_only`. QM9 has an adapter but no
   pretraining config (its data is unavailable).
 
 ## Repository layout
