@@ -157,8 +157,9 @@ Pretrained checkpoints are not published yet.
 ## Downstream evaluation
 
 [downstream/](downstream/README.md) evaluates a MIND checkpoint on frozen-encoder probes
-(linear and MLP heads), with a random-initialization control and ESM-2 / SaProt baselines.
-Tasks: EC, GO (MF, BP, CC), Fold, Reaction, LBA and 15 MoleculeNet tasks.
+(linear and MLP heads) and by fine-tuning, with a random-initialization control and ESM-2 / SaProt baselines.
+Tasks: EC, GO (MF, BP, CC), Fold, Reaction, secondary structure (Q3, Q8), thermostability, LBA, RNA structure
+ranking (RSR), 15 MoleculeNet tasks, 8 NPASS tasks and 2 RNA-ligand tasks.
 Two locations are set outside the code: `MIND_DATA_ROOT` for the downloaded and processed
 task data (default `<repo>/datasets`) and `MIND_RESULTS_ROOT` for the results ledger and reports
 (default `<repo>/results`). Set them, and the other machine-specific values (conda environment, model and Hugging
@@ -194,7 +195,9 @@ these are tracked in Git.
   generator.
 - The sampler is designed for one full pass over the data per epoch, but a known
   Lightning epoch-length issue can drop a fraction of a percent of the planned batches.
-- Pretraining results come from a single seed and a subset of the available graphs.
+- Pretraining epochs are budgeted and do not visit every graph (see
+  [Epochs, batches and steps](Docs/training/TRAINING_GUIDE.md#epochs-batches-and-steps)), and the scaling workflow
+  documents a two-seed series, so results rest on one or two seeds per configuration.
 - Metabolite (COCONUT) is off in the three-domain configs and enabled in every four-domain config (including the
   `pretraining_config_scale_*` files) and in `coconut_only`. QM9 has an adapter but no
   pretraining config (its data is unavailable).
