@@ -149,6 +149,25 @@ class CheckpointRuleTest(GuardCase):
         self.assertEqual(launch_guard.check_launch(self.out)[0], [])
 
 
+class ReadOnlyCheckTest(GuardCase):
+    def test_a_read_only_check_creates_no_lock_file_or_directory_and_still_refuses(self):
+        self.assertEqual(launch_guard.check_launch(self.out, read_only=True)[0], [])
+        self.assertFalse((self.root / "locks").exists())
+        result = self.cli("check", "--output-dir", str(self.out), "--read-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "locks").exists())
+        self.out.mkdir()
+        (self.out / "epoch-005.ckpt").write_bytes(b"x")
+        refused = self.cli("check", "--output-dir", str(self.out), "--read-only")
+        self.assertEqual(refused.returncode, launch_guard.REFUSED_EXIT_CODE)
+        self.assertFalse((self.root / "locks").exists())
+
+    def test_a_read_only_check_sees_a_live_holder(self):
+        self.hold_run_lock(self.out)
+        problems, _ = launch_guard.check_launch(self.out, read_only=True)
+        self.assertEqual(len(problems), 1)
+
+
 class ArmStateTest(GuardCase):
     def final(self):
         return self.out / "epoch-010.ckpt"
