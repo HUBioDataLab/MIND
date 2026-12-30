@@ -221,7 +221,9 @@ Docs/           architecture, data and training documentation
 
 ## Acknowledgements
 
-MIND builds on the ESA (Edge-Set Attention) codebase, uses the PS_300 fragment tokenizer from
+MIND builds on the ESA (Edge-Set Attention) codebase
+([davidbuterez/edge-set-attention](https://github.com/davidbuterez/edge-set-attention), MIT, notice in
+[esa/LICENSE](esa/LICENSE)), uses the PS_300 fragment tokenizer from
 [GET](https://github.com/THUNLP-MT/GET) (MIT, kept in
 [data_loading/ps_tokenizer/](data_loading/ps_tokenizer/)), and takes inspiration for protein graph
 construction from Salad. Training data comes from AlphaFold DB, the PDB, Uni-Mol and COCONUT;

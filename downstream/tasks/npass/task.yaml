@@ -3,9 +3,10 @@
 # directory per task and split tag under <source_root>/<task>/processed/<tag>/<revision>.
 #
 # Source (established from primary sources; see "What is and is not known" below): `regression_data.csv` of the NaFM
-# data release (Figshare 10.6084/m9.figshare.28980254.v1, file 54346484, CC BY 4.0), columns np_id, SMILES, target_id,
-# activity_value; 4,928 rows over 28 target ids. `download` fetches it into <source_root>/raw (a file already there is
-# checked, never fetched again), verifies size, md5 and sha256 and records the run in <source_root>/provenance.json.
+# data release (Figshare 10.6084/m9.figshare.28980254.v1, file 54346484; license not stated by the source,
+# verify before redistribution), columns np_id, SMILES, target_id, activity_value; 4,928 rows over 28 target ids.
+# `download` fetches it into <source_root>/raw (a file already there is checked, never fetched
+# again), verifies size, md5 and sha256 and records the run in <source_root>/provenance.json.
 #
 # Protocol of the reference code (github.com/TomAIDD/NaFM-Official, branch master: gnn/datasets/npc.py,
 # gnn/data.py `_prepare_Regression_dataset`, gnn/utils.py `make_splits`):
