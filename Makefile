@@ -740,7 +740,7 @@ else
 	$(call DS_DETACH,$(call DS_LOG,finetune),$(DS_FINETUNE_CMD))
 endif
 else
-	@echo "ds-finetune PLAN=1: task=$(TASK) model=$(MODEL) GPU=$(RESOLVED_GPU) seeds=$(SEEDS) mode=$(if $(filter 1,$(FOREGROUND)),foreground,detached)"
+	@echo "ds-finetune PLAN=1: GPU=$(RESOLVED_GPU) seeds=$(SEEDS)"
 	@echo "log: $(call DS_LOG,finetune)"
 	@printf '%s\n' 'command: $(DS_FINETUNE_CMD)'
 	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u $(DS_FINETUNE_ARGS) --plan

@@ -1,4 +1,4 @@
-"""`make ds-finetune PLAN=1` prints the plan and launches nothing; without PLAN=1 the worker is started as before.
+"""`make ds-finetune PLAN=1` prints the plan and launches nothing; without PLAN=1 it starts the worker.
 
 The python on PATH is a stub that records every call (arguments and CUDA_VISIBLE_DEVICES) and does nothing else.
 """
@@ -45,7 +45,7 @@ class DsFinetunePlanTest(unittest.TestCase):
     def test_plan_prints_the_plan_runs_only_the_cpu_plan_step_and_creates_nothing(self):
         result = self.make("PLAN=1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ds-finetune PLAN=1: task=ec model=snap GPU=3 seeds=0 1", result.stdout)
+        self.assertIn("ds-finetune PLAN=1: GPU=3 seeds=0 1", result.stdout)
         self.assertIn("command: ", result.stdout)
         self.assertIn("CUDA_VISIBLE_DEVICES=3", result.stdout)  # the command a real run would use is shown
         calls = self.calls()
