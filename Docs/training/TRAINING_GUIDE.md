@@ -38,10 +38,18 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
 | `RUN_NAME` | W&B run name (`--wandb-run-name`), overriding `wandb_run_name` of the YAML; see [Logging and checkpoints](#logging-and-checkpoints) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
+| `PLAN` | `1` prints what the target would do and exits 0 without starting, creating, writing or killing anything (see below) |
 
 A launch into an output directory is refused (nothing starts, nothing is written) while another training process uses it
 (a held lock file under `~/.local/state/mind/launch_locks`, or a live `core.train_pretrain` with that `--output-dir`) and
 when the directory already holds `*.ckpt` files, unless the launch continues that run (`RESUME=1`, or `CKPT` inside the directory).
+
+`PLAN=1` works on every target that launches work, writes data or records, or signals a process: it prints the exact
+command, GPU, inputs and log and output locations, runs only read-only checks (a bad argument or a destination that
+already exists still fails), and exits 0 with no process started, no directory, log, lock or record created and nothing
+killed. `make train PLAN=1` also runs the CPU batch-plan check of `make check-epoch-plan`. A target that neither launches nor
+writes (status, logs, the ledger readers, ...) has no plan mode. `tests/test_make_plan_dry_run.py` fails when a new target
+is not covered.
 
 The Make target chooses and prints the GPU, log path, output directory, config,
 epoch override, and seed, then starts the run in the background. `make status`
