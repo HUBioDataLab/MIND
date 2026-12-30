@@ -51,13 +51,16 @@ conda environment given by `MIND_CONDA_ENV`; override `MIND_CONDA_ENV`,
 
 ## Configuration files
 
-`core/` holds 11 YAML files: 7 multi-domain files (`fast`, `multidomain`,
-`multidomain_1m`, `multidomain_1m_coconut`, `fast_1m_coconut` and the two
-`unimol_hidden` files) and 4 single-domain `*_only` files (`protein_only`, `rna_only`,
-`unimol_only`, `coconut_only`). All of them share one model and task
-setup (6 layers M, S, M, S, M, S without the graph readout `P`, width 256, 16 heads,
+`core/` holds 20 YAML files: 4 three-domain files (`fast`, `multidomain`,
+`multidomain_1m`, `multidomain_1m_unimol_hidden`), 4 four-domain files
+(`multidomain_1m_coconut`, `fast_1m_coconut`, `multidomain_1m_coconut_unimol_hidden`,
+`multidomain_1m_coconut_both_hidden`), 4 single-domain `*_only` files (`protein_only`,
+`rna_only`, `unimol_only`, `coconut_only`) and 8 `scale_*` files (the width series `scale_6m`,
+`scale_15m`, `scale_30m` and five variants of `scale_30m`). All of them share one model and task
+setup (6 layers M, S, M, S, M, S without the graph readout `P`, head dimension 16,
 `pretraining_tasks` long-range distance, short-range distance and MLM,
-`use_bfloat16: true`) and differ in data and sampling.
+`use_bfloat16: true`) and differ in data and sampling; the width is 256 except in `scale_15m` (448)
+and the `scale_30m` files (640).
 The attention backend is `flash_varlen`, the only one supported; it is the code
 default, so the YAMLs no longer set it. A YAML key that no config field or known
 reader accepts is refused at start-up (a typo is an error, not ignored), and the
@@ -74,6 +77,8 @@ edge-free fixed-slot chunks; UniMol and COCONUT chunks store radius-graph edges.
 | `pretraining_config_fast_1m_coconut.yaml` | four domains | protein (1M) chunk 0 of each split, RNA train chunks 0-1 (val and test chunk 0), UniMol chunk 0, COCONUT train chunks 0-1 (validation and test chunk 0) | budgeted (2.4M atoms, 160 batches, weights 55/15/20/10), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 3 epochs |
 | `pretraining_config_multidomain_1m_unimol_hidden.yaml`, `pretraining_config_multidomain_1m_coconut_unimol_hidden.yaml` | as `multidomain_1m` (three domains) and `multidomain_1m_coconut` (four domains) | children of those files (`base_config`); the only change is `unimol_masked_geometry_hiding.enabled: true` (masked UniMol atoms keep only bond topology) | as the parent: `num_workers: 0` and 8, 100 epochs |
 | `pretraining_config_multidomain_1m_coconut_both_hidden.yaml` | four domains | child of `..._coconut_unimol_hidden` (`base_config`); the only change is `coconut_masked_geometry_hiding.enabled: true` (masked COCONUT atoms keep only their explicit bonds) | as the parent |
+| `pretraining_config_scale_6m.yaml`, `pretraining_config_scale_15m.yaml`, `pretraining_config_scale_30m.yaml` | four domains | children of `multidomain_1m_coconut_unimol_hidden` (`base_config`, UniMol hiding on) that change only the width: 256 / 448 / 640 with 16 / 28 / 40 heads (encoder 5,056,730 / 15,180,506 / 30,760,154 parameters, as stated in the YAML headers) | as the parent, with `lr_schedule_interval: step` (warmup and decay per optimizer step), early stopping effectively off and milestone checkpoints; run through `make scale-run` ([SCALING_RUNS](SCALING_RUNS.md)) |
+| `pretraining_config_scale_30m_coconut_hidden.yaml`, `..._coconut_hidden_bonddrop.yaml`, `..._maskrange.yaml`, `..._open_ended.yaml`, `..._unimol_v2.yaml` | four domains | children of `scale_30m` (or of `scale_30m_coconut_hidden`) with one change each: COCONUT masked-geometry hiding level 1; level 2 (`bond_drop_max: 0.5`); protein mask ratio drawn per graph from `[0.15, 0.50]` in training; an open-ended LR schedule and stop rule for continuing a finished cosine checkpoint ([below](#stopping-on-convergence-and-open-ended-lr-schedules)); UniMol read from the `unimol_v2_full_{train,val,test}` build whose graphs carry ids (needed by `CORPUS=clean`) | as `scale_30m` |
 | `pretraining_config_protein_only.yaml`, `pretraining_config_rna_only.yaml`, `pretraining_config_unimol_only.yaml`, `pretraining_config_coconut_only.yaml` | one domain each; the other three are switched off | children of `multidomain_1m_coconut` (`base_config`): same splits, model (width 256) and masking | one domain with weight 1, 6,400 batches per epoch (100M atoms; 96M for `protein_only`), 18,000 atoms, `num_workers: 8`, `esa_packed_rows: true`, 100 epochs (the Make examples use `EPOCHS=500`). The LBA and QM9 pretraining YAMLs and the `qm9` and `dna` config blocks were removed; the QM9 and LBA adapters remain, but QM9 data is unavailable |
 
 The dataset paths in every YAML are placeholders for the authors' storage layout and must be edited
