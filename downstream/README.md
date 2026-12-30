@@ -648,6 +648,29 @@ Std: ledger reports and comparisons use the sample std over run seeds (ddof=1, u
   trained and selected on the full train and validation splits; only the test targets are restricted. The models'
   pretraining plan decides which screen applies.
 
+### Paper tables (`downstream/paper_tables.py`)
+
+`python -m downstream.paper_tables --spec <spec.yaml> --out <dir> [--results-root <root>] [--tables id,id]
+[--allow-gaps] [--require-clean-code]` (CPU only; reads the ledger, the literature file and the compare reports, writes
+only into `--out`) builds paper tables from the ledger so that no number is typed by hand. It reuses the cell logic of
+`ledger_report` (settings, probe-seed statistics, missing-cell categories) and the reports of `ledger_compare`.
+The spec (YAML, names ledger models, kept outside Git; format in the module docstring) lists column groups, one ledger
+model per pretraining seed, and tables of five kinds: `cells` (tasks x groups, frozen probe or fine-tune), `range_rule`
+(candidate against the spread of a reference group: BETTER / INSIDE / WORSE, an ordinal count and not a significance
+test), `compare` (decision counts of the paired-bootstrap reports; a report whose pair has rows newer than the report, or
+a changed catalog or annotation set, is refused as stale), `literature` (best published value beside ours, never a
+like-for-like claim) and `models` (checkpoint inventory).
+
+- A group value is the mean over pretraining seeds of the per-seed means over probe seeds; the spread is the sample std
+  across pretraining seeds and appears only for groups with two or more. The spread over probe seeds alone is never shown as
+  a seed spread (it stays in `<id>_long.csv`).
+- A cell without a complete ledger result (missing, fewer seeds than expected, undefined, rows in different settings,
+  ambiguous settings: pin one with `setting_pins`) is a gap. An undeclared gap stops the run and writes nothing; a gap
+  declared in `known_gaps` is printed as "n/r" with its reason; `--allow-gaps` writes a draft marked incomplete.
+- Every run writes `manifest.json`: code commit (and tag when the commit has one), ledger file hashes and their
+  combined hash, catalog, spec, literature and compare-report hashes, and the hash of each output. Identical inputs give
+  byte-identical files. `--require-clean-code` refuses a dirty checkout; a paper run uses a tagged commit.
+
 ## One command for the data (`make ds-prepare`)
 
 ```bash
