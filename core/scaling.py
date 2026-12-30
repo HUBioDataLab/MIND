@@ -1990,19 +1990,28 @@ class Driver:
             return code
 
     def _terminate_child(self, grace: float = 60.0) -> None:
+        """Stop and reap the trainer this driver started, whatever active.json holds.
+
+        The Popen handle is the proof of ownership: an unreaped child keeps its pid, and ``start_new_session`` makes
+        it the leader of its own process group. A missing or unreadable active.json must not leave it running.
+        """
         process = self.child
         if process is None or process.poll() is not None:
             return
-        record = read_json(self.files.active_json)
-        if check_process(record).kind != "alive":
-            return
-        os.killpg(record["pgid"], signal.SIGTERM)
+        self._signal_group(process, signal.SIGTERM)
         deadline = time.monotonic() + grace
         while process.poll() is None and time.monotonic() < deadline:
             time.sleep(1.0)
-        if process.poll() is None and check_process(record).kind == "alive":
-            os.killpg(record["pgid"], signal.SIGKILL)
+        if process.poll() is None:
+            self._signal_group(process, signal.SIGKILL)
             process.wait()
+
+    @staticmethod
+    def _signal_group(process: subprocess.Popen, sig: int) -> None:
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:                          # the group ended between the check and the signal
+            pass
 
     # -- stages -------------------------------------------------------------------------------------------------
 

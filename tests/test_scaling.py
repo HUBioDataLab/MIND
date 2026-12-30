@@ -658,25 +658,41 @@ def test_a_trained_run_never_starts_afresh(env, monkeypatch):
     assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
 
 
-def test_an_error_right_after_the_trainer_started_keeps_the_attempt(env, monkeypatch):
+@pytest.mark.parametrize("point", ["active_write", "child_record", "manifest_update"])
+def test_an_error_right_after_the_trainer_started_stops_it_and_keeps_the_attempt(env, monkeypatch, point):
     monkeypatch.setenv("FAKE_TRAIN_MODE", "sleep")
-    write = scaling.write_json_atomic
+    write, process_record = scaling.write_json_atomic, scaling.process_record
 
-    def failing(path, record):
-        if path.name == "active.json":
+    def failing_write(path, record):
+        if point == "active_write" and path.name == "active.json":
+            raise OSError("no space left on device")
+        if point == "manifest_update" and path.name == "manifest.json" and record.get("worker"):
             raise OSError("no space left on device")
         write(path, record)
+
+    def failing_record(pid):
+        if point == "child_record" and pid != os.getpid():
+            raise scaling.HostError("the identity of the child cannot be read")
+        return process_record(pid)
     request = env.request(epochs=2, stages="train")
     check = env.preflight(request)
     scaling.create_run(request, check)
-    driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=lambda m: None)
+    messages = []
+    driver = scaling.Driver(request, env.commands, env.host, env.locks, poll=0.05, out=messages.append)
     with monkeypatch.context() as patch:
-        patch.setattr(scaling, "write_json_atomic", failing)
+        patch.setattr(scaling, "write_json_atomic", failing_write)
+        patch.setattr(scaling, "process_record", failing_record)
         try:
-            assert driver.run() == 1
+            code = driver.run()
+            stopped = driver.child.poll()                   # before any manual clean-up: the driver itself stopped it
         finally:
-            driver.child.kill()
-            driver.child.wait()
+            if driver.child is not None and driver.child.poll() is None:
+                driver.child.kill()
+            if driver.child is not None:
+                driver.child.wait()
+    assert code == 1 and stopped is not None, (stopped, messages)
+    assert any("FAILED: OSError" in m or "FAILED: HostError" in m for m in messages), messages   # the cause is reported
+    assert not env.locks.path(UUIDS[1]).exists()            # the GPU reservation is released
     assert request.files.train_dir.exists() and request.files.manifest_json.exists()
     assert "nothing to resume from" in _failed(env.preflight(request), "resume")[0].detail
 
