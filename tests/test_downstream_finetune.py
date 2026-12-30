@@ -456,6 +456,28 @@ def test_main_needs_cuda_and_one_device(capsys):
         finetune.main(["--task", "ec", "--model", "x", "--seeds", "0", "0"])
 
 
+def test_plan_prints_model_seeds_and_results_dirs_and_creates_nothing(monkeypatch, tmp_path, outputs, encoder_calls, capsys):
+    stand_in_task(monkeypatch, tmp_path, "ec", "multilabel")
+    before = sorted(outputs.rglob("*"))
+    assert finetune.main(["--task", "ec", "--model", "snap", "--device", "cuda:0", "--outputs-root", str(outputs),
+                          "--seeds", "0", "1", "--plan"]) == 0
+    text = capsys.readouterr().out
+    assert "task=ec model=snap" in text and "protocol=finetune" in text
+    for seed in (0, 1):
+        assert str(outputs / "downstream" / "ec" / "snap" / "finetune.mean_atoms" / f"seed{seed}") in text
+    assert sorted(outputs.rglob("*")) == before  # no results directory
+    assert encoder_calls == []  # no checkpoint was loaded
+
+
+def test_plan_refuses_finished_seeds_like_a_real_run(monkeypatch, tmp_path, outputs, capsys):
+    stand_in_task(monkeypatch, tmp_path, "ec", "multilabel")
+    done = outputs / "downstream" / "ec" / "snap" / "finetune.mean_atoms" / "seed0"
+    done.mkdir(parents=True)
+    (done / "metrics.json").write_text("{}")
+    with pytest.raises(FileExistsError, match="refusing to overwrite finished seeds"):
+        finetune.main(["--task", "ec", "--model", "snap", "--outputs-root", str(outputs), "--seeds", "0", "--plan"])
+
+
 # ---------------------------------------------------------------------------------------------------------
 # Epoch selection, optimizer, head standardization, target back-transformation, batching, clipping
 # ---------------------------------------------------------------------------------------------------------

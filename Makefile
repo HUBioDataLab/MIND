@@ -582,7 +582,8 @@ endif
 #   make ds-probe TASK=ec MODEL_ID=<id> HEAD=linear|mlp [POOLING=mean_residues] [SEEDS="0 1 2"]
 #     (a random-init control: MODEL_ID=<snapshot>.random_init RANDOM_INIT=1; pair tasks require the flag)
 #   make ds-finetune TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1] [SEEDS="0 1 2"] [OUTPUTS_ROOT=<dir>]
-#        (one GPU; every task kind; settings from the task.yaml finetune block, FT_ARGS="--epochs 2" overrides them)
+#        (one GPU; every task kind; settings from the task.yaml finetune block, FT_ARGS="--epochs 2" overrides them;
+#        PLAN=1 prints the plan and writes nothing)
 #   make ds-report TASK=ec
 # LBA adds SPLIT_TAG=identity30|identity60 and REPRESENTATION=joint|separate to
 # ds-embed and ds-probe (ds-finetune takes SPLIT_TAG only; it is joint-only).
@@ -721,21 +722,28 @@ ds-embed:
 		> $(call DS_LOG,$(patsubst ds-%,%,$@)) 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Log: $(call DS_LOG,$(patsubst ds-%,%,$@))"
 
-# One GPU per fine-tune job (GPU=<one id> or auto).
-DS_FINETUNE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) python -u -m downstream.finetune \
-	--threads $(DS_THREADS) --task $(TASK) --model "$(MODEL)" --device cuda:0 $(DS_RANDOM_INIT_ARGS) --seeds $(SEEDS) \
-	$(DS_SPLIT_TAG_ARGS) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) $(FT_ARGS)
+# One GPU per fine-tune job (GPU=<one id> or auto). PLAN=1 prints the plan on the CPU (no GPU, no directory) and exits 0.
+DS_FINETUNE_ARGS = -m downstream.finetune --threads $(DS_THREADS) --task $(TASK) --model "$(MODEL)" --device cuda:0 \
+	$(DS_RANDOM_INIT_ARGS) --seeds $(SEEDS) $(DS_SPLIT_TAG_ARGS) $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) $(FT_ARGS)
+DS_FINETUNE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) python -u $(DS_FINETUNE_ARGS)
 
 ds-finetune:
 	@test -n "$(MODEL)" || { echo "ERROR: set MODEL (snapshot name or alias)"; exit 1; }
 	@case "$(RESOLVED_GPU)" in NONE) echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1;; \
 		*,*) echo "ERROR: ds-finetune uses one GPU; set GPU=<one id>"; exit 1;; esac
+ifeq ($(filter 1,$(PLAN)),)
 	@mkdir -p $(LOG_MONTH_DIR)
 	@echo "GPU: $(RESOLVED_GPU)"
 ifeq ($(FOREGROUND),1)
 	set -o pipefail; $(DS_FINETUNE_CMD) 2>&1 | tee $(call DS_LOG,finetune)
 else
 	$(call DS_DETACH,$(call DS_LOG,finetune),$(DS_FINETUNE_CMD))
+endif
+else
+	@echo "ds-finetune PLAN=1: task=$(TASK) model=$(MODEL) GPU=$(RESOLVED_GPU) seeds=$(SEEDS) mode=$(if $(filter 1,$(FOREGROUND)),foreground,detached)"
+	@echo "log: $(call DS_LOG,finetune)"
+	@printf '%s\n' 'command: $(DS_FINETUNE_CMD)'
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u $(DS_FINETUNE_ARGS) --plan
 endif
 
 DS_PROBE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.probe --threads $(DS_THREADS) \
@@ -929,7 +937,7 @@ help:
 	@echo "         make ds-embed TASK=npass_ptp1b MODEL=<snapshot> GPU=<id> SPLIT_TAG=seed0   (per-seed split; probe and finetune use SEEDS)"
 	@echo "    make ds-embed TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1]   (GPU)"
 	@echo "    make ds-probe TASK=ec MODEL_ID=<id> HEAD=linear|mlp"
-	@echo "    make ds-finetune TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1]   (one GPU, long; every task)"
+	@echo "    make ds-finetune TASK=ec MODEL=<snapshot> GPU=<id> [RANDOM_INIT=1] [PLAN=1]   (one GPU, long; every task)"
 	@echo "    make ds-report TASK=ec / make test-downstream"
 	@echo "    make ds-ledger-add OUTPUTS_ROOT=<dir> / ds-ledger-report / ds-compare A=<m> B=<m>   (results ledger, CPU)"
 	@echo "    make ds-ledger-annotate SELECT=.. STATUS=.. REASON=..   Mark ledger rows superseded/caveat (CPU)"
