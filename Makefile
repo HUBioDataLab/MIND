@@ -405,7 +405,7 @@ ifeq ($(PLAN_ON),)
 	@ps aux | grep "CUDA_VISIBLE_DEVICES=$(GPU).*train_pretrain" | grep -v grep | awk '{print $$2}' | xargs -r kill
 	@echo "Done."
 else
-	@echo "PLAN=1 stop: would kill these training processes on GPU $(GPU); nothing is signalled"
+	@echo "PLAN=1 stop GPU $(GPU): would kill"
 	@ps aux | grep "CUDA_VISIBLE_DEVICES=$(GPU).*train_pretrain" | grep -v grep | awk '{print "  would kill PID " $$2}'
 endif
 
