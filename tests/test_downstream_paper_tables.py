@@ -119,6 +119,44 @@ def manifest_ledger_sha(out):
     return json.loads((out / "manifest.json").read_text())["ledger"]["sha256"]
 
 
+# -- regression tests for mutations of the generator that earlier passed the suite ---------------------------------
+
+def test_bold_marks_the_best_column_in_the_direction_of_the_metric(tmp_path):
+    root, _ = _build(tmp_path)
+    table = {**PROBE_TABLE, "bold_best": ["base", "big"]}
+    out, _ = _run(tmp_path, [table], root)
+    lines = {l.split(" & ")[0]: l for l in (out / "probe.tex").read_text().splitlines() if " & " in l}
+    ec, lba = lines["ec"].split(" & "), lines["lba"].split(" & ")
+    assert r"\textbf{" not in ec[2] and r"\textbf{0.700}" in ec[3]                  # higher is better: the large model
+    assert r"\textbf{1.100" in lba[2] and r"\textbf{" not in lba[3]                 # lower is better (rmse): the base model
+
+
+def test_a_table_pooling_selects_one_of_several_poolings_of_a_model(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
+        card(outputs, name, sha)
+        for seed in SEEDS:
+            write_probe(outputs, ec_metrics(name, seed, FMAX[name]), sha=sha)
+            if name == "A":
+                write_probe(outputs, ec_metrics(name, seed, 0.10, pooling="max_atoms"), sha=sha)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    table = {**PROBE_TABLE, "tasks": ["ec"]}
+    with pytest.raises(paper_tables.PaperTablesError, match="AMBIGUOUS"):
+        _run(tmp_path, [table], root)
+    out, _ = _run(tmp_path, [{**table, "pooling": "mean_atoms"}], root)
+    assert float(_rows(out / "probe.csv")[0]["base_mean"]) == pytest.approx(0.55)      # mean(0.5, 0.6): the max_atoms rows are not mixed in
+
+
+def test_ledger_caveats_reach_the_long_table_and_the_caveat_register(tmp_path):
+    root, _ = _build(tmp_path)
+    ledger.annotate(root, {"model_key": "C", "task": "lba", "eval_split": "test"}, "caveat", "chains overlap")
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    row = next(r for r in _rows(out / "probe_long.csv") if r["task"] == "lba" and r["member"] == "C")
+    assert row["caveat_flag"] == "ledger" and row["ledger_caveat"]
+    assert [r["text"] for r in _rows(out / "caveats.csv")] == ["chains overlap"]
+    assert paper_tables.TEX_CAVEAT_MARK in (out / "probe.tex").read_text()
+
+
 # -- gaps are loud ---------------------------------------------------------------------------------------------
 
 def test_a_missing_cell_stops_the_run_and_writes_nothing(tmp_path):
@@ -609,6 +647,14 @@ def test_compare_report_survives_rows_of_other_models_but_not_of_its_pair(tmp_pa
     ledger.ingest(root, outputs_root=outputs, command="test")
     with pytest.raises(paper_tables.PaperTablesError, match="STALE compare report"):
         _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+
+
+def test_compare_table_counts_only_the_primary_cell_of_each_task(tmp_path):
+    root, _ = _ec_compare_root(tmp_path)
+    report = list(csv.DictReader(open(root / "reports" / "compare" / "A__vs__C.csv", newline="")))
+    assert {r["metric"] for r in report if r["task"] == "ec"} > {"fmax"}               # the report carries more than the primary metric
+    out, _ = _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+    assert {r["metric"] for r in _rows(out / "cmp_long.csv") if r["task"] == "ec"} == {"fmax"}
 
 
 def test_missing_compare_report_is_a_gap(tmp_path):
