@@ -15,9 +15,11 @@ Spec file (YAML; it names ledger models, so it stays outside Git)::
     groups:                          # one column group = one model configuration
       - {id: base, label: "Base", init: pretrained, members: [<ledger model key>, ...]}   # one key per pretraining seed
     footnotes: {leak: "text"}        # texts a task note can point at
-    task_notes: {<task>: [leak]}
+    task_notes: {<task>: [leak]}     # row notes (all columns of the row)
+    caveat_tasks: {<task>: "text"}   # tasks with a known pretraining overlap: a cell of a model without target exclusion and without
+                                     # a ledger caveat is marked "caveat expected, annotation missing"
     known_gaps:                      # cells that are expected to be empty, with the reason shown in the table
-      - {group: base, task: <task>, reason: "not run"}      # optional keys: table, group, member, task, protocol
+      - {group: base, task: <task>, reason: "not run"}      # optional keys: table, group, member, task, protocol, category
     tables:
       - {id: probe, kind: cells, protocol_family: frozen_probe, columns: [base], tasks: all}
       - {id: scale_range, kind: range_rule, candidate: big, references: base}
@@ -30,7 +32,9 @@ mean of the member cells and the sample std (ddof=1) ACROSS MEMBERS (pretraining
 member shows its value without spread (the spread over probe seeds alone is never presented as a seed spread; it stays in
 the long CSV). A cell is complete only when every member has a defined value from all expected probe seeds. Any other
 cell is a gap: it is listed in ``gaps.csv`` and the run stops with an error unless the spec declares it in ``known_gaps``
-(``--allow-gaps`` writes the tables anyway, marks them incomplete in the manifest and prints a banner).
+(a known gap declares absent cells only, unless it names the ``category`` it covers). ``--allow-gaps`` writes the tables
+anyway as a draft: a visible DRAFT row in every table, ``draft: true`` in the manifest, ``DRAFT_INCOMPLETE.txt`` and a banner.
+The output folder keeps only this run's files (the previous run's files are replaced, foreign files are refused).
 
 Output files per table: ``<id>.csv`` (wide), ``<id>_long.csv`` (one line per member), ``<id>.tex`` (a tabular fragment
 with its notes); run level: ``gaps.csv``, ``caveats.csv``, ``manifest.json`` (code commit, ledger / catalog / literature /

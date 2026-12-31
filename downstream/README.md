@@ -664,12 +664,30 @@ like-for-like claim) and `models` (checkpoint inventory).
 - A group value is the mean over pretraining seeds of the per-seed means over probe seeds; the spread is the sample std
   across pretraining seeds and appears only for groups with two or more. The spread over probe seeds alone is never shown as
   a seed spread (it stays in `<id>_long.csv`).
-- A cell without a complete ledger result (missing, fewer seeds than expected, undefined, rows in different settings,
-  ambiguous settings: pin one with `setting_pins`) is a gap. An undeclared gap stops the run and writes nothing; a gap
-  declared in `known_gaps` is printed as "n/r" with its reason; `--allow-gaps` writes a draft marked incomplete.
+- A cell without a complete ledger result (missing, fewer seeds than expected, a probe seed with an undefined value,
+  rows in different settings, ambiguous settings) is a gap. An undeclared gap stops the run and writes nothing; a gap
+  declared in `known_gaps` is printed as "n/r" with its reason. A known gap declares only a cell that was not run
+  (`MISSING:not-run`, `embedding-only`, `model-not-in-ledger`); to declare a partial, undefined or other cell name it with
+  `category: <prefix or list of prefixes>` (for example `MISSING:seeds`). `--allow-gaps` writes a draft: every table gets a
+  visible DRAFT row, the manifest says `draft: true` and `DRAFT_INCOMPLETE.txt` lists the gaps.
+- All models of one row are read in one setting (data revision, protocol settings hash, evaluated files, pooling) in every
+  table kind that combines rows (`cells`, `range_rule`, `compare`); a row in two settings is a `SETTING-DIFFERS` gap.
+  `setting_pins` (a hash prefix per task, or per task and group) picks one of several settings of a model and the cell
+  names the settings it chose among, with the other values; a column whose model has only another setting is shown with
+  its setting named and is not dropped.
+- Caveats: a ledger caveat on a cell marks it with the double dagger in every table kind (cells, range rule, compare,
+  literature), together with the caveat text. The spec key `caveat_tasks: {<task>: <text>}` names tasks with a known
+  pretraining overlap; a cell of such a task whose model was trained on a corpus without target exclusion and has no ledger
+  caveat gets the mark "caveat expected, annotation missing" (the models and tasks are also listed in the manifest and on
+  stderr). The corpus of a column is derived from the model card (`--corpus-exclusions` in the training arguments); a group
+  label that says "clean" is refused, a column of a target-excluded corpus is labelled "target-excluded-corpus control", and
+  a group that mixes corpora is an error. `task_notes` are row notes for all columns.
+- The output folder: the files of this tool's previous run (listed in its manifest) are removed, any other file in it is
+  refused, and a failed run changes nothing. `--tables` with an unknown id is an error.
 - Every run writes `manifest.json`: code commit (and tag when the commit has one), ledger file hashes and their
-  combined hash, catalog, spec, literature and compare-report hashes, and the hash of each output. Identical inputs give
-  byte-identical files. `--require-clean-code` refuses a dirty checkout; a paper run uses a tagged commit.
+  combined hash, catalog, spec, literature, compare-report, `planned_scope.yaml` and `comparisons.yaml` hashes, and the hash
+  of each output. Identical inputs give byte-identical files. `--require-clean-code` refuses a dirty checkout; a paper run
+  uses a tagged commit.
 
 ## One command for the data (`make ds-prepare`)
 
