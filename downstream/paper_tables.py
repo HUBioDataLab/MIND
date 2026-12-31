@@ -257,13 +257,26 @@ def member_cell(ctx: Context, task: str, model: str, protocol: str, key: tuple, 
     for section in ctx.sections(task):
         if section["protocol_id"] != protocol or (pooling and section["pooling"] != pooling):
             continue
-        if pin and not section["protocol_settings_sha256"].startswith(pin):
-            continue
         rows = [r for r in section["rows"] if r["model_key"] == model and (r["eval_split"], r["subset"], r["metric"]) == key]
         if rows:
             hits.append((section, ledger_report.cell_stats(rows), rows))
+    setting_note, unpinned, pin_missed = "", False, False
+    if pin and hits:
+        pinned = [h for h in hits if h[0]["protocol_settings_sha256"].startswith(pin)]
+        if pinned:   # the pinned setting is used; the values of the other settings stay visible on the cell
+            others = [h for h in hits if h not in pinned]
+            if others:
+                setting_note = (f"setting {pin} chosen among {len(hits)} settings of this model in the ledger; the others: "
+                                + "; ".join(f"{h[0]['protocol_settings_sha256'][:10]} ({_short(h[1]['mean'])})" for h in others))
+            hits = pinned
+        elif len(hits) == 1:   # the model has one setting, and it is not the pinned one: shown, with its setting named
+            unpinned = True
+            setting_note = f"setting {hits[0][0]['protocol_settings_sha256'][:10]}, not the pinned {pin} of the other columns"
+        else:
+            pin_missed = True
     if len(hits) > 1:
-        return {"status": "ambiguous", "category": "AMBIGUOUS: pin one with setting_pins (protocol_settings_sha256 prefix): " + "; ".join(
+        return {"status": "ambiguous", "category": (f"AMBIGUOUS: the pin {pin!r} matches none of the settings of this model; pin one of them" if pin_missed
+                                                    else "AMBIGUOUS: pin one with setting_pins (protocol_settings_sha256 prefix)") + ": " + "; ".join(
             f"{s['protocol_settings_sha256'][:10]} ({s['pooling']}, {s['data_revision']})" for s, _, _ in hits)}
     if not hits:
         found = ledger_report.lookup(ctx.state, task, model, protocol, {"eval_split": key[0], "subset": key[1], "metric": key[2]})
@@ -277,7 +290,7 @@ def member_cell(ctx: Context, task: str, model: str, protocol: str, key: tuple, 
             "expected_seeds": stats["expected"], "n_samples": stats["n_samples"][0] if stats["n_samples"] else None,
             "caveats": stats["caveats"], "missing_provenance": stats["missing_provenance"],
             "setting": (section["data_revision"], section["protocol_settings_sha256"], section["data_fingerprint"], section["pooling"]),
-            "unit": rows[0]["unit"], "category": ""}
+            "unit": rows[0]["unit"], "category": "", "setting_note": setting_note, "unpinned": unpinned}
     if stats["unavailable"]:
         return {**cell, "status": "unavailable", "category": "UNAVAILABLE:mixed-init-weights"}
     if stats["mean"] is None:
@@ -286,6 +299,10 @@ def member_cell(ctx: Context, task: str, model: str, protocol: str, key: tuple, 
     if problem:
         return {**cell, "status": "partial", "category": problem}
     return {**cell, "status": "complete"}
+
+
+def _short(value) -> str:
+    return "undefined" if value is None else f"{value:.4g}"
 
 
 def seed_problem(stats: dict) -> Optional[str]:
@@ -336,6 +353,7 @@ def group_cell(ctx: Context, table: dict, task: str, gid: str, key: tuple) -> di
             "std_pretrain": statistics.stdev(values) if len(values) >= 2 else None,
             "caveats": sorted({c for m in usable for c in m["caveats"]}),
             "flags": [f for f in CAVEAT_FLAGS if any(f in m["flags"] for m in usable)],
+            "setting_notes": sorted({m["setting_note"] for m in usable if m.get("setting_note")}),
             "settings": {m["setting"] for m in usable}, "unit": next((m["unit"] for m in usable), None)}
 
 
@@ -344,7 +362,7 @@ def check_settings(ctx: Context, table_id: str, task: str, cells: dict) -> None:
     by_setting = defaultdict(list)
     for gid, cell in cells.items():
         for member in cell["members"]:
-            if "setting" in member and member["status"] in ("complete", "partial"):
+            if "setting" in member and member["status"] in ("complete", "partial") and not member.get("unpinned"):
                 by_setting[member["setting"][:4]].append(member["model"])
     if len(by_setting) > 1:
         detail = "; ".join(f"{len(models)} model(s) in setting {i}" for i, (_, models) in enumerate(sorted(by_setting.items(), key=str)))
@@ -419,10 +437,10 @@ def build_cells(ctx: Context, table: dict) -> dict:
     _require(set(table.get("setting_pins") or {}) <= set(ctx.tasks(table)), f"table {table['id']!r}: setting_pins names a task that is not in the table")
     wide_header = ["domain", "task", "protocol_id", "metric", "eval_split", "subset", "direction", "unit", "notes"]
     for gid in columns:
-        wide_header += [f"{gid}_mean", f"{gid}_std_pretrain", f"{gid}_n_pretrain", f"{gid}_status", f"{gid}_caveat"]
+        wide_header += [f"{gid}_mean", f"{gid}_std_pretrain", f"{gid}_n_pretrain", f"{gid}_status", f"{gid}_caveat", f"{gid}_setting_note"]
     long_header = ["table", "domain", "task", "protocol_id", "pooling", "eval_split", "subset", "metric", "direction", "unit", "group",
                    "member", "pretrain_seed", "status", "mean_probe_seeds", "std_probe_seeds", "n_probe_seeds", "expected_probe_seeds",
-                   "n_samples", "ledger_caveat", "caveat_flag", "missing_provenance", "category"]
+                   "n_samples", "ledger_caveat", "caveat_flag", "setting_note", "missing_provenance", "category"]
     last_domain, used_caveats = None, []
     for task in ctx.tasks(table):
         domain, key = ctx.domain(task), ctx.primary(task)
@@ -443,7 +461,8 @@ def build_cells(ctx: Context, table: dict) -> dict:
         tex_cells = []
         for gid in columns:
             cell = cells[gid]
-            wide += [num(cell["mean"]), num(cell["std_pretrain"]), cell["n_pretrain"], cell["status"], "+".join(cell["flags"])]
+            wide += [num(cell["mean"]), num(cell["std_pretrain"]), cell["n_pretrain"], cell["status"], "+".join(cell["flags"]),
+                     " | ".join(cell["setting_notes"])]
             tex_cells.append(tex_cell(ctx, table, task, gid, cell, places, notes, best == gid))
             for member in cell["members"]:
                 long_rows.append([table["id"], domain, task, member["protocol"], (member.get("setting") or [None] * 4)[3] or "", key[0], key[1], key[2],
@@ -452,7 +471,7 @@ def build_cells(ctx: Context, table: dict) -> dict:
                                   num(member.get("std_probe")), member.get("n_probe_seeds", ""), member.get("expected_seeds", ""),
                                   member.get("n_samples") if member.get("n_samples") is not None else "",
                                   " | ".join(caveat_ids(ctx, task, member.get("caveats", []), member.get("flags", []), used_caveats)), "+".join(member.get("flags", [])),
-                                  ",".join(member.get("missing_provenance", [])), member.get("category", "")])
+                                  member.get("setting_note", ""), ",".join(member.get("missing_provenance", [])), member.get("category", "")])
         wide_rows.append(wide)
         arrow = "$\\uparrow$" if direction == "higher" else "$\\downarrow$"
         label = tex_escape(task) + "".join(f"\\textsuperscript{{{notes.mark(t)}}}" for t in row_notes)
@@ -542,6 +561,7 @@ def tex_cell(ctx, table, task, gid, cell, places, notes, bold) -> str:
         text += TEX_CAVEAT_MARK
     if "expected-missing" in cell["flags"]:
         text += TEX_EXPECTED_MARK
+    text += "".join(f"\\textsuperscript{{{notes.mark(note)}}}" for note in cell["setting_notes"])
     if status == "partial":
         text += TEX_PARTIAL_MARK
         reason = next((ctx.declared_reason(table["id"], gid, m["model"], task, m["protocol"]) for m in cell["members"]

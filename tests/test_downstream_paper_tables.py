@@ -337,6 +337,59 @@ def test_caveat_tasks_must_be_catalog_tasks(tmp_path):
         paper_tables.run(spec, tmp_path / "out", root=root)
 
 
+# -- fine-tune settings and pins ----------------------------------------------------------------------------------
+
+def _finetune_ledger(tmp_path):
+    """Model A fine-tuned in three settings (selection unrecorded), its random-init control in a fourth one."""
+    from ledger_helpers import write_finetune
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "A", SHA_A)
+    for epochs, value in ((50, 0.537), (60, 0.589), (70, 0.637)):
+        for seed in SEEDS:
+            out = write_finetune(outputs, ec_metrics("A", seed, value, protocol="finetune"))
+            config = json.loads((out / "config.json").read_text())
+            config["finetune"]["epochs"] = epochs
+            (out / "config.json").write_text(json.dumps(config))
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    for seed in SEEDS:
+        out = write_finetune(outputs, ec_metrics("A.random_init", seed, 0.140, protocol="finetune"), random_init=True, init_fingerprint="9" * 64)
+        config = json.loads((out / "config.json").read_text())
+        config["finetune"]["epochs"] = 80
+        (out / "config.json").write_text(json.dumps(config))
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    hashes = {}
+    for row in ledger.read_records(root, "measurements"):
+        if row["protocol_family"] == "finetune" and row["task"] == "ec" and row["metric"] == "fmax" and row["eval_split"] == "test":
+            hashes[(row["model_key"], row["value"])] = row["protocol_settings_sha256"]
+    return root, hashes
+
+
+FT_GROUPS = [{"id": "ft", "label": "Fine-tuned", "members": ["A"]},
+             {"id": "ri", "label": "Random init", "init": "random_init", "members": ["A.random_init"]}]
+
+
+def test_a_setting_pin_labels_the_cell_and_does_not_drop_a_column_in_another_setting(tmp_path):
+    root, hashes = _finetune_ledger(tmp_path)
+    pin = hashes[("A", 0.637)][:10]
+    table = {"id": "ft", "kind": "cells", "protocol_family": "finetune", "columns": ["ft", "ri"], "tasks": ["ec"], "setting_pins": {"ec": pin}}
+    out, manifest = _run(tmp_path, [table], root, groups=FT_GROUPS)
+    row = _rows(out / "ft.csv")[0]
+    assert float(row["ft_mean"]) == pytest.approx(0.637) and row["ft_status"] == "complete"
+    assert pin in row["ft_setting_note"] and hashes[("A", 0.537)][:10] in row["ft_setting_note"] and hashes[("A", 0.589)][:10] in row["ft_setting_note"]
+    assert "0.537" in row["ft_setting_note"] and "0.589" in row["ft_setting_note"]      # the other settings are shown, not hidden
+    assert float(row["ri_mean"]) == pytest.approx(0.140) and row["ri_status"] == "complete"
+    assert hashes[("A.random_init", 0.14)][:10] in row["ri_setting_note"] and pin in row["ri_setting_note"]
+    assert manifest["n_gaps"] == 0 and "other-pooling" not in (out / "gaps.csv").read_text()
+    assert hashes[("A.random_init", 0.14)][:10] in (out / "ft.tex").read_text()
+
+
+def test_a_pin_that_matches_nothing_of_a_model_with_several_settings_names_the_real_reason(tmp_path):
+    root, hashes = _finetune_ledger(tmp_path)
+    table = {"id": "ft", "kind": "cells", "protocol_family": "finetune", "columns": ["ft"], "tasks": ["ec"], "setting_pins": {"ec": "ffffffffff"}}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"AMBIGUOUS"):
+        _run(tmp_path, [table], root, groups=FT_GROUPS)
+
+
 # -- provenance, determinism, read-only ------------------------------------------------------------------------
 
 def test_outputs_are_byte_identical_for_identical_inputs_and_the_ledger_is_untouched(tmp_path):
