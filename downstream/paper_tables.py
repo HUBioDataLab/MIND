@@ -307,7 +307,7 @@ def check_settings(ctx: Context, table_id: str, task: str, cells: dict) -> None:
     for gid, cell in cells.items():
         for member in cell["members"]:
             if "setting" in member and member["status"] in ("complete", "partial"):
-                by_setting[member["setting"][:3]].append(member["model"])
+                by_setting[member["setting"][:4]].append(member["model"])
     if len(by_setting) > 1:
         detail = "; ".join(f"{len(models)} model(s) in setting {i}" for i, (_, models) in enumerate(sorted(by_setting.items(), key=str)))
         for gid, cell in cells.items():
@@ -476,8 +476,14 @@ def tex_cell(ctx, table, task, gid, cell, places, notes, bold) -> str:
 # Table kind: range_rule
 # ---------------------------------------------------------------------------------------------------------
 
+def _norm_setting(values) -> tuple:
+    return tuple("" if v is None else str(v) for v in values)
+
+
 def primary_cells(ctx: Context, models: list, eval_split_only: Optional[str] = None) -> dict:
-    """Primary frozen-probe cells of the catalog tasks, keyed by (task, protocol id), with the per-model cell mean."""
+    """Primary frozen-probe cells of the catalog tasks, keyed by (task, protocol id), with the cell of every model: mean,
+    ``problem`` (None when the cell is a complete mean over all expected defined probe seeds), ledger caveats and the setting
+    tuple (data revision, protocol settings hash, data fingerprint, pooling)."""
     cells = defaultdict(dict)
     for task in ledger_report.summary_tasks(ctx.catalog):
         key = ctx.primary(task)
@@ -493,11 +499,21 @@ def primary_cells(ctx: Context, models: list, eval_split_only: Optional[str] = N
                 stats = ledger_report.cell_stats(rows)
                 if stats["mean"] is None or stats["unavailable"]:
                     continue
-                complete = seed_problem(stats) is None
                 if model in cells[(task, section["protocol_id"])]:
                     raise PaperTablesError(f"{task} {section['protocol_id']}: model {model!r} has the primary cell in two settings")
-                cells[(task, section["protocol_id"])][model] = (stats["mean"], complete, section["pooling"])
+                cells[(task, section["protocol_id"])][model] = {
+                    "mean": stats["mean"], "problem": seed_problem(stats), "pooling": section["pooling"], "caveats": stats["caveats"],
+                    "setting": _norm_setting((section["data_revision"], section["protocol_settings_sha256"], section["data_fingerprint"],
+                                              section["pooling"]))}
     return cells
+
+
+def settings_differ(settings) -> Optional[str]:
+    """None when all ``settings`` (data revision, protocol settings hash, data fingerprint, pooling) are equal, else a description."""
+    distinct = sorted(set(settings))
+    if len(distinct) < 2:
+        return None
+    return "SETTING-DIFFERS: " + " vs ".join(f"[revision {r}, protocol settings {h[:10]}, files {f[:10]}, pooling {p}]" for r, h, f, p in distinct)
 
 
 def verdict_of(candidate: float, references: list, direction: str) -> str:
@@ -517,18 +533,26 @@ def build_range_rule(ctx: Context, table: dict) -> dict:
     for (task, protocol), by_model in sorted(cells.items()):
         domain, metric = ctx.domain(task), ctx.primary(task)[2]
         direction = ctx.direction(metric)
-        missing = [m for m in models if m not in by_model or not by_model[m][1]]
+        missing = [m for m in models if m not in by_model or by_model[m]["problem"]]
         if not any(m in by_model for m in candidate["members"]) and not any(m in by_model for m in references["members"]):
+            continue
+        differ = settings_differ(info["setting"] for info in by_model.values())
+        if differ:
+            for model in by_model:
+                gid = table["candidate"] if model in candidate["members"] else table["references"]
+                ctx.add_gap(table["id"], gid, model, task, protocol, differ)
+            long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap"])
+            tally[domain]["GAP"] += 1
             continue
         if missing:
             for model in missing:
                 gid = table["candidate"] if model in candidate["members"] else table["references"]
-                ctx.add_gap(table["id"], gid, model, task, protocol, "MISSING:cell for range rule")
+                ctx.add_gap(table["id"], gid, model, task, protocol, "MISSING:cell for range rule" + (f" ({by_model[model]['problem']})" if model in by_model and by_model[model]["problem"] else ""))
             long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap"])
             tally[domain]["GAP"] += 1
             continue
-        ref_values = [by_model[m][0] for m in references["members"]]
-        cand_values = [by_model[m][0] for m in candidate["members"]]
+        ref_values = [by_model[m]["mean"] for m in references["members"]]
+        cand_values = [by_model[m]["mean"] for m in candidate["members"]]
         cand_mean = statistics.fmean(cand_values)
         verdict = verdict_of(cand_mean, ref_values, direction)
         member_verdicts = "/".join(verdict_of(v, ref_values, direction) for v in cand_values)
@@ -606,6 +630,12 @@ def build_compare(ctx: Context, table: dict) -> dict:
                    "metric", "direction", "mean_reference", "mean_candidate", "diff_candidate_better", "ci_low", "ci_high", "n_boot",
                    "rng_seed", "common_seeds", "decision", "ci_reason"]
     long_rows, counts, boot_info = [], defaultdict(lambda: defaultdict(int)), set()
+    table_models = sorted({m for pair in table["pairs"] for g in (pair["reference"], pair["candidate"]) for m in ctx.spec["groups"][g]["members"]})
+    ledger_cells = primary_cells(ctx, table_models)
+    gid_of = {m: g for pair in table["pairs"] for g in (pair["reference"], pair["candidate"]) for m in ctx.spec["groups"][g]["members"]}
+    entries, settings_of = [], defaultdict(set)
+    for (task, protocol), by_model in ledger_cells.items():
+        settings_of[(task, protocol)] |= {info["setting"] for info in by_model.values()}
     for pair in table["pairs"]:
         for ref in ctx.spec["groups"][pair["reference"]]["members"]:
             for cand in ctx.spec["groups"][pair["candidate"]]["members"]:
@@ -619,13 +649,24 @@ def build_compare(ctx: Context, table: dict) -> dict:
                     task = row["task"]
                     if task not in ctx.catalog["tasks"]:
                         continue
-                    decision = row["decision"] if row["decision"] in DECISIONS else "no decision"
-                    domain = ctx.domain(task)
-                    boot_info.add((row["n_boot"], row["rng_seed"]))
-                    counts[(pair["reference"], ref, pair["candidate"], cand)][(domain, decision)] += 1
-                    long_rows.append([table["id"], pair["reference"], ref, pair["candidate"], cand, domain, task, row["protocol_id"], row["metric"],
-                                      row["direction"], row["mean_a"], row["mean_b"], row["diff_b_better"], row["ci_low"], row["ci_high"],
-                                      row["n_boot"], row["rng_seed"], row["common_seeds"], decision, row["ci_reason"]])
+                    settings_of[(task, row["protocol_id"])].add(_norm_setting((row["data_revision"], row["protocol_settings_sha256"],
+                                                                               row["data_fingerprint"], row["pooling"])))
+                    entries.append((pair, ref, cand, row))
+    differing = {cell: settings_differ(found) for cell, found in settings_of.items() if settings_differ(found)}
+    for cell, why in sorted(differing.items()):   # one gap per model that has the cell; the cell is not compared
+        for model in sorted(ledger_cells.get(cell, {})):
+            ctx.add_gap(table["id"], gid_of[model], model, cell[0], cell[1], why)
+    for pair, ref, cand, row in entries:
+        task = row["task"]
+        if (task, row["protocol_id"]) in differing:
+            continue
+        decision = row["decision"] if row["decision"] in DECISIONS else "no decision"
+        domain = ctx.domain(task)
+        boot_info.add((row["n_boot"], row["rng_seed"]))
+        counts[(pair["reference"], ref, pair["candidate"], cand)][(domain, decision)] += 1
+        long_rows.append([table["id"], pair["reference"], ref, pair["candidate"], cand, domain, task, row["protocol_id"], row["metric"],
+                          row["direction"], row["mean_a"], row["mean_b"], row["diff_b_better"], row["ci_low"], row["ci_high"],
+                          row["n_boot"], row["rng_seed"], row["common_seeds"], decision, row["ci_reason"]])
     wide_header = ["reference_group", "reference_member", "candidate_group", "candidate_member", "domain", "cells"] + list(DECISIONS) + ["no decision"]
     wide_rows, tex_body = [], []
     for (rg, rm, cg, cm), by in sorted(counts.items()):

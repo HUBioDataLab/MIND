@@ -196,6 +196,47 @@ def test_range_rule_does_not_count_a_cell_with_an_undefined_probe_seed(tmp_path,
         _run(tmp_path, [table], root)
 
 
+def _build_with_c_pooling(tmp_path, pooling):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
+        card(outputs, name, sha)
+        for seed in SEEDS:
+            write_probe(outputs, ec_metrics(name, seed, FMAX[name], **({"pooling": pooling} if name == "C" else {})), sha=sha)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    return root
+
+
+def test_range_rule_refuses_models_read_in_different_settings(tmp_path):
+    root, _ = _build(tmp_path, revision_c="rev_v3")        # the candidate's EC rows come from another data revision
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base", "protocol_family": "frozen_probe"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [table], root)
+
+
+def test_range_rule_and_cells_refuse_models_read_with_different_poolings(tmp_path):
+    root = _build_with_c_pooling(tmp_path, "max_atoms")
+    range_table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [range_table], root)
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [{**PROBE_TABLE, "tasks": ["ec"]}], root)
+
+
+def test_a_range_cell_in_two_settings_is_a_gap_row_not_a_verdict(tmp_path):
+    root, _ = _build(tmp_path, revision_c="rev_v3")
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    out, manifest = _run(tmp_path, [table], root, allow_gaps=True)
+    rows = {(r["task"], r["protocol_id"]): r for r in _rows(out / "range_long.csv")}
+    assert rows[("ec", "mlp_probe")]["status"] == "gap" and rows[("ec", "mlp_probe")]["verdict"] == ""
+    assert manifest["n_undeclared_gaps"] >= 1
+
+
+def test_compare_table_refuses_a_pair_whose_models_were_read_in_different_settings(tmp_path):
+    root, _ = _ec_compare_root(tmp_path, revision_c="rev_v3")    # the report has no EC pair: ledger_compare drops the cell
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+
+
 # -- provenance, determinism, read-only ------------------------------------------------------------------------
 
 def test_outputs_are_byte_identical_for_identical_inputs_and_the_ledger_is_untouched(tmp_path):
@@ -262,7 +303,7 @@ def test_verdict_ties_count_as_inside():
 
 # -- compare reports -------------------------------------------------------------------------------------------
 
-def _ec_compare_root(tmp_path):
+def _ec_compare_root(tmp_path, revision_c=None):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     card(outputs, "A", SHA_A)
     card(outputs, "C", SHA_C)
@@ -274,7 +315,7 @@ def _ec_compare_root(tmp_path):
             metrics = ec_metrics(name, seed, 0.5)
             block = evaluate(predictions["test_labels"], predictions["test_scores"])
             metrics["test"], metrics["val"] = {"all": block}, block
-            write_probe(outputs, metrics, sha=sha, predictions=predictions)
+            write_probe(outputs, metrics, sha=sha, predictions=predictions, **({"revision": revision_c} if name == "C" and revision_c else {}))
     ledger.ingest(root, outputs_root=outputs, command="test")
     ledger_compare.write_compare(root, "A", "C", n_boot=100)
     return root, outputs
