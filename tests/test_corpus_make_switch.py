@@ -67,7 +67,7 @@ def test_current_is_the_default_and_adds_nothing(target):
 @no_local_mk
 def test_current_train_arguments_keep_the_extra_flag_slot_after_train_args():
     text = _plan("train", "GPU=0", "CONFIG=m", "TRAIN_ARGS=--lr 0.1")
-    assert "\t--lr 0.1 \\\n\t--output-dir" in text
+    assert "--lr 0.1 --output-dir" in " ".join(text.split())  # the recipe line layout is not part of the contract
 
 
 @no_local_mk
@@ -105,7 +105,7 @@ def test_a_pin_without_the_clean_switch_is_refused(manifest):
 @no_local_mk
 def test_clean_flag_follows_train_args(manifest):
     text = _plan("train", "GPU=0", "CONFIG=m", "TRAIN_ARGS=--lr 0.1", "CORPUS=clean", f"CORPUS_MANIFEST={manifest}")
-    assert f'--lr 0.1 --corpus-exclusions "{manifest}" \\\n\t--output-dir' in text
+    assert f'--lr 0.1 --corpus-exclusions "{manifest}" --output-dir' in " ".join(text.split())
 
 
 @no_local_mk

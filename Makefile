@@ -169,6 +169,21 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 	if [ -z "$$best" ]; then echo "NONE"; else echo "$$best"; fi; \
 	else echo "$(GPU)"; fi)
 
+# PLAN=1 on any target that launches work, writes data or records, or signals a process: print what it would do and
+# exit 0 without starting, creating, writing or killing anything (read-only checks still run, a bad argument still fails).
+# PLAN_ON is non-empty under PLAN=1. PLAN_SH quotes a command for printf; PLAN_ECHO prints a line in plan mode only;
+# RUN_OR_PLAN runs $(1) or, in plan mode, prints it; MKLOG makes the log directory outside plan mode.
+PLAN_ON := $(filter 1,$(PLAN))
+PLAN_SH = $(subst ','\'',$(1))
+PLAN_ECHO = $(if $(PLAN_ON),@printf '%s\n' '$(call PLAN_SH,$(1))',)
+RUN_OR_PLAN = $(if $(PLAN_ON),@printf '%s\n' 'PLAN=1 $@: would run: $(call PLAN_SH,$(1))',$(1))
+MKLOG = $(if $(PLAN_ON),,@mkdir -p $(LOG_MONTH_DIR))
+# Detached launch (DS_DETACH below): $(1) = log, $(2) = command; plan mode prints both. Plan-only read-only lines: the
+# entries already under a destination prefix $(1), and the size of the inputs $(1).
+DS_LAUNCH = $(if $(PLAN_ON),@printf '%s\n' 'PLAN=1 $@: log $(1)' 'would run: $(call PLAN_SH,$(2))',$(call DS_DETACH,$(1),$(2)))
+PLAN_DEST = $(if $(PLAN_ON),@printf 'PLAN=1 %s: %s existing entries under %s_*\n' "$@" "$$(ls -d "$(1)"_* 2>/dev/null | wc -l)" "$(1)",)
+PLAN_SIZE = $(if $(PLAN_ON),@du -shL $(1) 2>/dev/null | sed 's|^|PLAN=1 $@: input size |',)
+
 # ===================================================================
 # Data Processing
 # ===================================================================
@@ -246,8 +261,24 @@ verify-data:
 # OUT=<new dir> (required); CONFIG, SEED, EPOCHS as for train; SEEN_ARGS="--every 10 --mol-ids". Summary: <OUT>/summary.json.
 seen-counts:
 	@test -n "$(OUT)" || { echo "ERROR: set OUT=<new dir>"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	@$(call DS_DETACH,$(LOG_MONTH_DIR)/seen_counts_$(CONFIG_TAG)_$(_LOG_DATETIME).log,$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 10 python -u -m core.seen_counts --config-yaml-path $(CONFIG_FILE) $(TRAIN_SEED_ARGS) $(TRAIN_EPOCH_ARGS) --out-dir "$(OUT)" $(SEEN_ARGS))
+	$(if $(PLAN_ON),@test -z "$$(ls -A "$(OUT)" 2>/dev/null)" || { echo "ERROR: OUT is not empty: $(OUT) (use a new directory)"; exit 1; },)
+	$(MKLOG)
+	@$(call DS_LAUNCH,$(LOG_MONTH_DIR)/seen_counts_$(CONFIG_TAG)_$(_LOG_DATETIME).log,$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 10 python -u -m core.seen_counts --config-yaml-path $(CONFIG_FILE) $(TRAIN_SEED_ARGS) $(TRAIN_EPOCH_ARGS) --out-dir "$(OUT)" $(SEEN_ARGS))
+
+# The worker command of train (the redirect to the log follows in the recipe); PLAN=1 prints it instead of starting it.
+define TRAIN_WORKER
+CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -m core.train_pretrain \
+	--config-yaml-path $(CONFIG_FILE) \
+	$(TRAIN_EXISTING_ARGS) $(TRAIN_RESUME_ARGS) \
+	$(TRAIN_EPOCH_ARGS) \
+	$(TRAIN_SEED_ARGS) \
+	$(TRAIN_CKPT_ARGS) \
+	$(TRAIN_MAX_ATOMS_ARGS) \
+	$(TRAIN_RUN_NAME_ARGS) \
+	$(TRAIN_ARGS)$(CORPUS_ARGS) \
+	--output-dir "$(OUTPUT_DIR)"
+endef
+TRAIN_CMD = $(CONDA_RUN) $(TRAIN_WORKER)
 
 train:
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then \
@@ -268,32 +299,34 @@ train:
 	@echo "  Log:    $(LOG_FILE)"
 	@echo "  Output: $(OUTPUT_DIR)"
 	@echo "====================="
-	@mkdir -p $(LOG_MONTH_DIR)
+	$(MKLOG)
 	@case "$(strip $(RESUME))" in ""|0|no|1) ;; *) echo "ERROR: make train takes RESUME=1 only (got '$(RESUME)')"; exit 1;; esac
 	@test -z "$(TRAIN_RESUME_ARGS)" -o -z "$(strip $(CKPT)$(TRAIN_EXISTING_ARGS))" || { echo "ERROR: RESUME=1 replaces CKPT and ALLOW_EXISTING_OUTPUT; give only one"; exit 1; }
 	@$(CONDA_RUN) CUDA_VISIBLE_DEVICES="" python -I core/launch_guard.py check --output-dir "$(OUTPUT_DIR)" \
-		$(if $(strip $(CKPT)),--ckpt-path "$(CKPT)",) $(if $(TRAIN_EXISTING_ARGS),--allow-existing,) $(if $(TRAIN_RESUME_ARGS),--resume,)
-	$(CONDA_RUN) { CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -m core.train_pretrain \
-		--config-yaml-path $(CONFIG_FILE) \
-		$(TRAIN_EXISTING_ARGS) $(TRAIN_RESUME_ARGS) \
-		$(TRAIN_EPOCH_ARGS) \
-		$(TRAIN_SEED_ARGS) \
-		$(TRAIN_CKPT_ARGS) \
-		$(TRAIN_MAX_ATOMS_ARGS) \
-		$(TRAIN_RUN_NAME_ARGS) \
-		$(TRAIN_ARGS)$(CORPUS_ARGS) \
-		--output-dir "$(OUTPUT_DIR)" \
+		$(if $(strip $(CKPT)),--ckpt-path "$(CKPT)",) $(if $(TRAIN_EXISTING_ARGS),--allow-existing,) $(if $(TRAIN_RESUME_ARGS),--resume,)$(if $(PLAN_ON), --read-only,)
+ifeq ($(PLAN_ON),)
+	$(CONDA_RUN) { $(TRAIN_WORKER) \
 		> $(LOG_FILE) 2>&1 & } && echo "PID: $$!"
 	@echo "Follow: tail -f $(LOG_FILE)"
+else
+	@test -f "$(CONFIG_FILE)" || { echo "ERROR: config file not found: $(CONFIG_FILE)"; exit 1; }
+	@printf '%s\n' 'PLAN=1 train: nothing is started; run name: $(call PLAN_SH,$(or $(strip $(RUN_NAME)),YAML default))' 'would run: $(call PLAN_SH,$(TRAIN_CMD)) > $(LOG_FILE) 2>&1 &'
+	@out=$$($(CONDA_RUN) CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled nice -n 19 python -m core.check_epoch_plan \
+		--config-yaml-path $(CONFIG_FILE) --epochs $(PLAN_EPOCHS) $(TRAIN_SEED_ARGS)$(CORPUS_ARGS) 2>&1); rc=$$?; \
+	printf '%s\n' "$$out" | grep -E '^PLAN_SUMMARY: '; if [ $$rc -ne 0 ]; then printf '%s\n' "$$out" | tail -n 20 >&2; fi; exit $$rc
+endif
 
 # Step-time and memory benchmark of a config on one GPU (detached); REPORT and OUT must be new paths.
 #   make bench-steps GPU=<id> CONFIG=pretraining_config_scale_30m [STEPS=100] REPORT=<new json> OUT=<new dir>
+BENCH_CMD = $(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(GPU) setsid nohup python -u -m core.benchmark_pretraining_steps \
+	--config $(CONFIG_FILE) --steps $(or $(strip $(STEPS)),100) --output-dir "$(OUT)" --report "$(REPORT)" \
+	> $(LOG_MONTH_DIR)/bench_steps_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
 bench-steps:
 	@test -n "$(GPU)" -a -n "$(REPORT)" -a -n "$(OUT)" || { echo "ERROR: set GPU, REPORT and OUT (new paths)"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) CUDA_VISIBLE_DEVICES=$(GPU) setsid nohup python -u -m core.benchmark_pretraining_steps \
-		--config $(CONFIG_FILE) --steps $(or $(strip $(STEPS)),100) --output-dir "$(OUT)" --report "$(REPORT)" \
-		> $(LOG_MONTH_DIR)/bench_steps_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+	$(if $(PLAN_ON),@test -f "$(CONFIG_FILE)" -a ! -e "$(REPORT)" -a ! -e "$(OUT)" || { echo "ERROR: CONFIG_FILE must exist and REPORT and OUT must be new paths"; exit 1; },)
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(BENCH_CMD))
 
 # Table of finished or running pretraining runs from their CSV metrics (CPU, read-only): RUNS="<output dir> ...".
 pilot-summary:
@@ -354,7 +387,7 @@ scale-status:
 # Re-verifies the recorded process groups right before every signal; refuses stale or ambiguous records.
 scale-stop:
 	@test -n "$(RUN)" || { echo "ERROR: set RUN=<run id>"; exit 1; }
-	$(SCALE_CMD) stop --run "$(RUN)" $(SCALE_COMMON)
+	$(SCALE_CMD) stop --run "$(RUN)" $(SCALE_COMMON)$(if $(PLAN_ON), --plan,)
 
 scale-pilot:
 	@test -n "$(SIZE)" -a -n "$(SEED)" -a -n "$(EPOCHS)" -a -n "$(strip $(LRS))" -a -n "$(strip $(GPUS))" || \
@@ -399,6 +432,12 @@ status:
 		printf "  GPU %-2s | %-14s | PID %-8s |%s\n" "$${gpuidx:-?}" "$${usr:-?}" "$$pid" "$$mem"; \
 	done 2>/dev/null || true
 
+BUILD_EF_CMD = $(CONDA_RUN) setsid nohup python -u -m data_loading.build_edge_free_chunks \
+	--domain $(DOMAIN) --manifest "$(MANIFEST)" --raw-dir "$(RAW_DIR)" \
+	--dest-prefix "$(DEST_PREFIX)" --chunk-size $(CHUNK_SIZE) --workers $(WORKERS) \
+	--split-group $(SPLIT_GROUP) $(BUILD_ARGS) \
+	> $(LOG_MONTH_DIR)/build_$(DOMAIN)_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
 build-edge-free:
 	@test -n "$(DOMAIN)" -a -n "$(MANIFEST)" -a -n "$(RAW_DIR)" -a -n "$(DEST_PREFIX)" -a -n "$(CHUNK_SIZE)" || { \
 		echo "ERROR: set DOMAIN (protein|rna), MANIFEST, RAW_DIR, DEST_PREFIX and CHUNK_SIZE"; exit 1; }
@@ -407,13 +446,12 @@ build-edge-free:
 	@echo "  Raw:    $(RAW_DIR)"
 	@echo "  Dest:   $(DEST_PREFIX)_*   Chunk size: $(CHUNK_SIZE)   Workers: $(WORKERS)"
 	@echo "  Log:    $(LOG_MONTH_DIR)/build_$(DOMAIN)_$(_LOG_DATETIME).log"
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) setsid nohup python -u -m data_loading.build_edge_free_chunks \
-		--domain $(DOMAIN) --manifest "$(MANIFEST)" --raw-dir "$(RAW_DIR)" \
-		--dest-prefix "$(DEST_PREFIX)" --chunk-size $(CHUNK_SIZE) --workers $(WORKERS) \
-		--split-group $(SPLIT_GROUP) $(BUILD_ARGS) \
-		> $(LOG_MONTH_DIR)/build_$(DOMAIN)_$(_LOG_DATETIME).log 2>&1 < /dev/null &
-	@echo "Follow: tail -f $(LOG_MONTH_DIR)/build_$(DOMAIN)_$(_LOG_DATETIME).log"
+	$(if $(PLAN_ON),@test -f "$(MANIFEST)" -a -d "$(RAW_DIR)" || { echo "ERROR: MANIFEST must be a file and RAW_DIR a directory"; exit 1; },)
+	$(if $(PLAN_ON),@printf 'PLAN=1 %s: manifest rows %s\n' "$@" "$$(wc -l < "$(MANIFEST)")",)
+	$(call PLAN_DEST,$(DEST_PREFIX))
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(BUILD_EF_CMD))
+	$(if $(PLAN_ON),,@echo "Follow: tail -f $(LOG_MONTH_DIR)/build_$(DOMAIN)_$(_LOG_DATETIME).log")
 
 # RNA3DB release -> <DEST>/raw_structures + manifest_rna.csv (download, extract, manifest; CPU, detached).
 # DEST must be new; RESUME=1 continues an interrupted run of the same RELEASE and re-verifies a finished one
@@ -422,33 +460,47 @@ build-edge-free:
 # Then chunk it (not chained):
 #   make build-edge-free DOMAIN=rna MANIFEST=<DEST>/manifest_rna.csv RAW_DIR=<DEST>/raw_structures \
 #        DEST_PREFIX=<new prefix> CHUNK_SIZE=200 SPLIT_GROUP=pdb-entry WORKERS=24
+RNA_PREPARE_CMD = $(CONDA_RUN) python -u data/rna/download_rna3db.py --release $(RELEASE) --out-dir "$(DEST)" $(if $(filter 1,$(RESUME)),--resume,) && python -u data/rna/create_rna_manifest.py --prepared-dir "$(DEST)" --workers $(WORKERS) $(if $(filter 1,$(RESUME)),--verify-existing,)
 rna-prepare:
 	@test -n "$(RELEASE)" -a -n "$(DEST)" || { echo "ERROR: set RELEASE (2024-01|2024-04|2024-12|2025-10|2026-01) and DEST (new directory)"; exit 1; }
 	@test "$(RESUME)" = 1 -o ! -e "$(DEST)" || { echo "ERROR: $(DEST) exists; use a new DEST, or RESUME=1 to continue an earlier run"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(call DS_DETACH,$(LOG_MONTH_DIR)/rna_prepare_$(_LOG_DATETIME).log,$(CONDA_RUN) python -u data/rna/download_rna3db.py --release $(RELEASE) --out-dir "$(DEST)" $(if $(filter 1,$(RESUME)),--resume,) && python -u data/rna/create_rna_manifest.py --prepared-dir "$(DEST)" --workers $(WORKERS) $(if $(filter 1,$(RESUME)),--verify-existing,))
+	$(MKLOG)
+	$(call DS_LAUNCH,$(LOG_MONTH_DIR)/rna_prepare_$(_LOG_DATETIME).log,$(RNA_PREPARE_CMD))
+
+BUILD_COCONUT_CMD = $(CONDA_RUN) setsid nohup python -u -m data_loading.build_coconut \
+	--input "$(INPUT)" --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
+	> $(LOG_MONTH_DIR)/build_coconut_$(_LOG_DATETIME).log 2>&1 < /dev/null &
 
 build-coconut:
 	@test -n "$(INPUT)" -a -n "$(DEST_PREFIX)" || { echo "ERROR: set INPUT (SDF or zip) and DEST_PREFIX"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) setsid nohup python -u -m data_loading.build_coconut \
-		--input "$(INPUT)" --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
-		> $(LOG_MONTH_DIR)/build_coconut_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+	$(if $(PLAN_ON),@test -f "$(INPUT)" || { echo "ERROR: INPUT is not a file: $(INPUT)"; exit 1; },)
+	$(call PLAN_SIZE,"$(INPUT)")
+	$(call PLAN_DEST,$(DEST_PREFIX))
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(BUILD_COCONUT_CMD))
+
+BUILD_UNIMOL_CMD = $(CONDA_RUN) setsid nohup python -u -m data_loading.build_unimol \
+	--input $(INPUT) --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
+	> $(LOG_MONTH_DIR)/build_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
 
 build-unimol:
 	@test -n "$(INPUT)" -a -n "$(DEST_PREFIX)" || { echo "ERROR: set INPUT (LMDB shards) and DEST_PREFIX"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) setsid nohup python -u -m data_loading.build_unimol \
-		--input $(INPUT) --dest-prefix "$(DEST_PREFIX)" --workers $(WORKERS) $(BUILD_ARGS) \
-		> $(LOG_MONTH_DIR)/build_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+	$(if $(PLAN_ON),@for f in $(INPUT); do test -e "$$f" || { echo "ERROR: INPUT does not exist: $$f"; exit 1; }; done,)
+	$(call PLAN_SIZE,$(INPUT))
+	$(call PLAN_DEST,$(DEST_PREFIX))
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(BUILD_UNIMOL_CMD))
 
 NUM ?= 100
+COMPARE_UNIMOL_CMD = $(CONDA_RUN) setsid nohup python -u -m data_loading.compare_unimol_chunks \
+	--input $(INPUT) --chunk-dir $(CHUNKS) --num-molecules $(NUM) --report "$(REPORT)" \
+	> $(LOG_MONTH_DIR)/compare_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+
 compare-unimol:
 	@test -n "$(INPUT)" -a -n "$(CHUNKS)" -a -n "$(REPORT)" || { echo "ERROR: set INPUT, CHUNKS and REPORT (new json)"; exit 1; }
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) setsid nohup python -u -m data_loading.compare_unimol_chunks \
-		--input $(INPUT) --chunk-dir $(CHUNKS) --num-molecules $(NUM) --report "$(REPORT)" \
-		> $(LOG_MONTH_DIR)/compare_unimol_$(_LOG_DATETIME).log 2>&1 < /dev/null &
+	$(if $(PLAN_ON),@for f in $(INPUT) $(CHUNKS); do test -e "$$f" || { echo "ERROR: path does not exist: $$f"; exit 1; }; done; test ! -e "$(REPORT)" || { echo "ERROR: REPORT exists: $(REPORT) (use a new file)"; exit 1; },)
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(COMPARE_UNIMOL_CMD))
 
 # Offline evaluation of a frozen checkpoint (GPU workload, user-started). Masks and the batch
 # plan depend only on the data selection, split and seed, so checkpoints evaluated with the same
@@ -464,18 +516,26 @@ compare-unimol:
 EVAL_HIDING_ARGS = $(if $(strip $(HIDING)),--unimol-geometry-hiding $(HIDING),) \
 	$(if $(strip $(BOND_THRESHOLD)),--unimol-bond-threshold $(BOND_THRESHOLD),) \
 	$(if $(strip $(COCONUT_HIDING)),--coconut-geometry-hiding $(COCONUT_HIDING),)
+# PLAN=1 runs the evaluator's own CPU plan (checkpoint layout, output path, data plan) and starts no GPU job.
+EVAL_PRETRAIN_ARGS = --threads $(DS_THREADS) \
+	--ckpt "$(CKPT)" --split $(SPLIT) --seed $(or $(SEED),0) --output-dir "$(OUT)" --device cuda:0 \
+	$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
+	$(if $(strip $(DOMAINS)),--domains $(DOMAINS),) $(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) \
+	$(if $(strip $(COUNTERFACTUAL)),--counterfactual $(COUNTERFACTUAL),) \
+	$(if $(strip $(CF_SIGMA)),--counterfactual-sigma $(CF_SIGMA),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS)
+EVAL_PRETRAIN_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -u -m core.evaluate_pretrain $(EVAL_PRETRAIN_ARGS)
 eval-pretrain:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT)" || { echo "ERROR: set CKPT, SPLIT and OUT"; exit 1; }
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
+ifeq ($(PLAN_ON),)
 	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -u -m core.evaluate_pretrain --threads $(DS_THREADS) \
-		--ckpt "$(CKPT)" --split $(SPLIT) --seed $(or $(SEED),0) --output-dir "$(OUT)" --device cuda:0 \
-		$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
-		$(if $(strip $(DOMAINS)),--domains $(DOMAINS),) $(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) \
-		$(if $(strip $(COUNTERFACTUAL)),--counterfactual $(COUNTERFACTUAL),) \
-		$(if $(strip $(CF_SIGMA)),--counterfactual-sigma $(CF_SIGMA),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS) \
+	$(EVAL_PRETRAIN_CMD) \
 		> $(LOG_MONTH_DIR)/eval_pretrain_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Log: $(LOG_MONTH_DIR)/eval_pretrain_$(SPLIT)_$(_LOG_DATETIME).log"
+else
+	@printf '%s\n' 'PLAN=1 eval-pretrain: GPU=$(RESOLVED_GPU) log $(LOG_MONTH_DIR)/eval_pretrain_$(SPLIT)_$(_LOG_DATETIME).log' 'would run: $(call PLAN_SH,$(EVAL_PRETRAIN_CMD))'
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m core.evaluate_pretrain $(EVAL_PRETRAIN_ARGS) --plan
+endif
 
 # UniMol counterfactual sweep on one frozen checkpoint (GPU workload, user-started).
 # Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/
@@ -488,20 +548,28 @@ CF_MODES ?= none masked_pos_noise masked_pos_random masked_dist_shuffle esa_edge
 CF_OUT_RESERVE = mkdir -p "$$(dirname "$(OUT_ROOT)")" && { mkdir "$(OUT_ROOT)" 2>/dev/null || \
 	{ echo "ERROR: OUT_ROOT exists or cannot be created: $(OUT_ROOT) (use a new directory)"; exit 1; }; }
 CF_OUT_CHECK = test ! -e "$(OUT_ROOT)" || { echo "ERROR: OUT_ROOT exists: $(OUT_ROOT) (use a new directory)"; exit 1; }
+# $(1) = extra evaluate_pretrain flags (PLAN=1 adds --plan and runs the loop on the CPU).
+CF_UNIMOL_LOOP = set -e; for mode in $(CF_MODES); do \
+	echo "=== counterfactual $$mode ==="; \
+	python -u -m core.evaluate_pretrain --threads $(DS_THREADS) --ckpt "$(CKPT)" --split $(SPLIT) \
+		--seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 \
+		--domains $(or $(DOMAINS),unimol) --counterfactual $$mode \
+		$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
+		$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS)$(1); \
+	done
 eval-counterfactual:
 	@test -n "$(CKPT)" -a -n "$(SPLIT)" -a -n "$(OUT_ROOT)" || { echo "ERROR: set CKPT, SPLIT and OUT_ROOT"; exit 1; }
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
+ifeq ($(PLAN_ON),)
 	@$(CF_OUT_RESERVE)
 	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup bash -c 'set -e; for mode in $(CF_MODES); do \
-		echo "=== counterfactual $$mode ==="; \
-		python -u -m core.evaluate_pretrain --threads $(DS_THREADS) --ckpt "$(CKPT)" --split $(SPLIT) \
-			--seed $(or $(SEED),0) --output-dir "$(OUT_ROOT)/$$mode" --device cuda:0 \
-			--domains $(or $(DOMAINS),unimol) --counterfactual $$mode \
-			$(if $(strip $(EVAL_CONFIG)),--config-yaml-path core/$(EVAL_CONFIG).yaml,) \
-			$(if $(strip $(MAX_BATCHES)),--max-batches $(MAX_BATCHES),) $(EVAL_HIDING_ARGS)$(CORPUS_ARGS); \
-		done' > $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup bash -c '$(CF_UNIMOL_LOOP)' > $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log 2>&1 &
 	@echo "GPU: $(RESOLVED_GPU)   Modes: $(CF_MODES)   Log: $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log"
+else
+	@$(CF_OUT_CHECK)
+	@printf '%s\n' 'PLAN=1 eval-counterfactual: GPU=$(RESOLVED_GPU) modes $(CF_MODES) log $(LOG_MONTH_DIR)/eval_counterfactual_$(SPLIT)_$(_LOG_DATETIME).log'
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" bash -c '$(call CF_UNIMOL_LOOP, --plan)'
+endif
 
 # COCONUT counterfactual sweep on one frozen checkpoint (GPU workload, user-started; core/coconut_counterfactual.py).
 # Runs the modes one after another in one detached shell on one GPU; each writes OUT_ROOT/<mode>/ (OUT_ROOT must not exist),
@@ -668,10 +736,14 @@ DS_DOWNLOAD_ARGS = $(if $(filter mn_% npass_% rnalig_%,$(TASK)),$(DS_MOLNET_ARGS
 	ds-ledger-add ds-ledger-annotate ds-ledger-report ds-summary ds-missing ds-compare ds-ledger-verify ds-ledger-recompute \
 	ds-run ds-ecfp ds-probe-sweep ds-status
 
+DS_SNAPSHOT_CMD = $(CONDA_RUN) python -m downstream.common.registry snapshot "$(CKPT)" "$(NAME)"
+DS_ALIAS_CMD = $(CONDA_RUN) python -m downstream.common.registry alias "$(ALIAS)" "$(NAME)" --repoint
+
 ds-snapshot:
 	@test -n "$(CKPT)" -a -n "$(NAME)" || { echo "ERROR: set CKPT and NAME"; exit 1; }
-	$(CONDA_RUN) python -m downstream.common.registry snapshot "$(CKPT)" "$(NAME)"
-	$(if $(strip $(ALIAS)),$(CONDA_RUN) python -m downstream.common.registry alias "$(ALIAS)" "$(NAME)" --repoint,)
+	$(if $(PLAN_ON),@test -f "$(CKPT)" || { echo "ERROR: CKPT is not a file: $(CKPT)"; exit 1; },)
+	$(call RUN_OR_PLAN,$(DS_SNAPSHOT_CMD))
+	$(if $(strip $(ALIAS)),$(call RUN_OR_PLAN,$(DS_ALIAS_CMD)),)
 
 # `set -o pipefail`: without it the pipeline exit status is tee's (always 0) and a failed prepare/probe looks like success.
 # The plan runs in the terminal first (a problem stops make); the run itself is detached like ds-run.
@@ -689,15 +761,24 @@ else
 endif
 endif
 
+# PLAN=1 prints the step command and runs downstream.prepare_all --plan for TASK (sizes, disk need, problems; writes nothing).
+DS_PREPARE_STEP_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.tasks.$(DS_PREPARE_MODULE).prepare $(patsubst ds-%,%,$@) \
+	$(if $(filter ds-process,$@),$(DS_PROCESS_ARGS),$(DS_DOWNLOAD_ARGS))
 ds-download ds-process:
+ifeq ($(PLAN_ON),)
 	@mkdir -p $(LOG_MONTH_DIR)
-	set -o pipefail; $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.tasks.$(DS_PREPARE_MODULE).prepare $(patsubst ds-%,%,$@) \
-		$(if $(filter ds-process,$@),$(DS_PROCESS_ARGS),$(DS_DOWNLOAD_ARGS)) 2>&1 | tee $(call DS_LOG,$(patsubst ds-%,%,$@))
+	set -o pipefail; $(DS_PREPARE_STEP_CMD) 2>&1 | tee $(call DS_LOG,$(patsubst ds-%,%,$@))
+else
+	@printf '%s\n' 'PLAN=1 $@: log $(call DS_LOG,$(patsubst ds-%,%,$@))' 'would run: $(call PLAN_SH,$(DS_PREPARE_STEP_CMD))'
+	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.prepare_all --tasks "$(TASK)" --plan
+endif
 
 # Downloads the pinned baseline models of downstream/baselines/registry.yaml (network; writes under MIND_MODELS_ROOT).
+DS_FETCH_CMD = $(CONDA_RUN) python -u -m downstream.baselines.fetch_models --root "$(MIND_MODELS_ROOT)" $(if $(filter all,$(BASELINES)),--all,--models $(BASELINES))
 ds-fetch-models:
 	@test -n "$(strip $(BASELINES))" || { echo "ERROR: set BASELINES=\"<name> ...\" (names in downstream/baselines/registry.yaml) or BASELINES=all"; exit 1; }
-	$(CONDA_RUN) python -u -m downstream.baselines.fetch_models --root "$(MIND_MODELS_ROOT)" $(if $(filter all,$(BASELINES)),--all,--models $(BASELINES))
+	$(call PLAN_ECHO,PLAN=1 $@: network download into $(MIND_MODELS_ROOT); sizes are listed in downstream/baselines/registry.yaml)
+	$(call RUN_OR_PLAN,$(DS_FETCH_CMD))
 
 # Read-only: re-checks labels and split lists against task.yaml (go, fold, reaction).
 ds-validate:
@@ -705,21 +786,24 @@ ds-validate:
 
 # Leakage registry: compares task split ids with a pretraining reference (CPU, read-only on the references;
 # appends a record to the task's provenance.json and writes a per-id TSV next to it).
+DS_LEAKAGE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.common.leakage --task "$(LEAK_TASK)" \
+	--reference "$(REFERENCE)" --query-namespace "$(NAMESPACE)" --provenance "$(PROVENANCE)" \
+	$(foreach q,$(QUERIES),--query $(q)) $(if $(strip $(ID_MAP)),--id-map $(ID_MAP),)
 ds-leakage:
 	@test -n "$(LEAK_TASK)" -a -n "$(REFERENCE)" -a -n "$(NAMESPACE)" -a -n "$(PROVENANCE)" -a -n "$(QUERIES)" || \
 		{ echo "ERROR: set LEAK_TASK, REFERENCE, NAMESPACE, PROVENANCE and QUERIES"; exit 1; }
-	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downstream.common.leakage --task "$(LEAK_TASK)" \
-		--reference "$(REFERENCE)" --query-namespace "$(NAMESPACE)" --provenance "$(PROVENANCE)" \
-		$(foreach q,$(QUERIES),--query $(q)) $(if $(strip $(ID_MAP)),--id-map $(ID_MAP),)
+	$(call PLAN_ECHO,PLAN=1 $@: would append a record to $(PROVENANCE) and write a per-id TSV next to it)
+	$(call RUN_OR_PLAN,$(DS_LEAKAGE_CMD))
 
+DS_EMBED_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -u -m downstream.$(patsubst ds-%,%,$@) \
+	--threads $(DS_THREADS) --task $(TASK) --model "$(MODEL)" --device cuda:0 $(DS_RANDOM_INIT_ARGS) \
+	$(DS_HF_ARGS) $(DS_LBA_ARGS) \
+	> $(call DS_LOG,$(patsubst ds-%,%,$@)) 2>&1 &
 ds-embed:
 	@test -n "$(MODEL)" || { echo "ERROR: set MODEL (snapshot name, alias or ESM-2 name)"; exit 1; }
 	@if [ "$(RESOLVED_GPU)" = "NONE" ]; then echo "ERROR: No GPU with >= $(MIN_VRAM_MB) MB free VRAM found."; exit 1; fi
-	@mkdir -p $(LOG_MONTH_DIR)
-	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES=$(RESOLVED_GPU) nohup python -u -m downstream.$(patsubst ds-%,%,$@) \
-		--threads $(DS_THREADS) --task $(TASK) --model "$(MODEL)" --device cuda:0 $(DS_RANDOM_INIT_ARGS) \
-		$(DS_HF_ARGS) $(DS_LBA_ARGS) \
-		> $(call DS_LOG,$(patsubst ds-%,%,$@)) 2>&1 &
+	$(MKLOG)
+	$(call RUN_OR_PLAN,$(DS_EMBED_CMD))
 	@echo "GPU: $(RESOLVED_GPU)   Log: $(call DS_LOG,$(patsubst ds-%,%,$@))"
 
 # One GPU per fine-tune job (GPU=<one id> or auto). PLAN=1 prints the plan on the CPU (no GPU, no directory) and exits 0.
@@ -752,40 +836,47 @@ DS_PROBE_CMD = $(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u -m downs
 
 ds-probe:
 	@test -n "$(MODEL_ID)" || { echo "ERROR: set MODEL_ID (snapshot, <snapshot>.random_init or ESM-2 name)"; exit 1; }
+ifeq ($(PLAN_ON),)
 	@mkdir -p $(LOG_MONTH_DIR)
 ifeq ($(FOREGROUND),1)
 	set -o pipefail; $(DS_PROBE_CMD) 2>&1 | tee $(call DS_LOG,probe_$(HEAD))
 else
 	$(call DS_DETACH,$(call DS_LOG,probe_$(HEAD)),$(DS_PROBE_CMD))
 endif
+else
+	@printf '%s\n' 'PLAN=1 ds-probe: head=$(HEAD) seeds=$(SEEDS) log $(call DS_LOG,probe_$(HEAD))' 'would run: $(call PLAN_SH,$(DS_PROBE_CMD))'
+endif
 
 ds-report:
-	$(CONDA_RUN) python -m downstream.report --task $(TASK)
+	$(call RUN_OR_PLAN,$(CONDA_RUN) python -m downstream.report --task $(TASK))
 
 BOOTSTRAP ?= 1000
 LEDGER_ENV = MIND_RESULTS_ROOT="$(MIND_RESULTS_ROOT)" CUDA_VISIBLE_DEVICES="" $(DS_ENV)
 LEDGER_MODELS_ARGS = $(if $(strip $(MODELS)),--models $(MODELS),)
+# PLAN=1 on a ledger writer: every check runs and the record that would be appended is printed; nothing is written.
+LEDGER_PLAN_ARG = $(if $(PLAN_ON), --plan,)
 
 ds-ledger-add:
 	@test -n "$(strip $(OUTPUTS_ROOT)$(EVAL_DIRS))" || { echo "ERROR: set OUTPUTS_ROOT=<outputs root> and/or EVAL_DIRS=\"<eval dir> ...\""; exit 1; }
 	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger add $(if $(strip $(OUTPUTS_ROOT)),--outputs-root "$(OUTPUTS_ROOT)",) \
-		$(foreach d,$(EVAL_DIRS),--eval-dir "$(d)")
+		$(foreach d,$(EVAL_DIRS),--eval-dir "$(d)")$(LEDGER_PLAN_ARG)
 
 ds-ledger-annotate:
 	@test -n "$(SELECT)" -a -n "$(STATUS)" -a -n "$(REASON)" || { echo "ERROR: set SELECT, STATUS and REASON"; exit 1; }
 	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger annotate --select "$(SELECT)" --status $(STATUS) --reason "$(REASON)" \
-		$(if $(strip $(REPLACED_BY)),--replaced-by "$(REPLACED_BY)",)
+		$(if $(strip $(REPLACED_BY)),--replaced-by "$(REPLACED_BY)",)$(LEDGER_PLAN_ARG)
 
 ds-ledger-report:
-	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_report report $(LEDGER_MODELS_ARGS)
+	$(call RUN_OR_PLAN,$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_report report $(LEDGER_MODELS_ARGS))
 
 ds-summary ds-missing:
-	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_report $(patsubst ds-%,%,$@) $(LEDGER_MODELS_ARGS)
+	$(call RUN_OR_PLAN,$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_report $(patsubst ds-%,%,$@) $(LEDGER_MODELS_ARGS))
 
+DS_COMPARE_CMD = $(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_compare --a "$(A)" --b "$(B)" --bootstrap $(BOOTSTRAP) \
+	$(if $(strip $(COMPARE_WORKERS)),--workers $(COMPARE_WORKERS),) $(if $(strip $(TASKS)),--tasks $(TASKS),)
 ds-compare:
 	@test -n "$(A)" -a -n "$(B)" || { echo "ERROR: set A and B (model keys as in the ledger)"; exit 1; }
-	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger_compare --a "$(A)" --b "$(B)" --bootstrap $(BOOTSTRAP) \
-		$(if $(strip $(COMPARE_WORKERS)),--workers $(COMPARE_WORKERS),) $(if $(strip $(TASKS)),--tasks $(TASKS),)
+	$(call RUN_OR_PLAN,$(DS_COMPARE_CMD))
 
 ds-ledger-verify:
 	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger verify
@@ -794,7 +885,7 @@ ds-ledger-recompute:
 	@test -n "$(MODEL)" -a -n "$(CONTROL)" -a -n "$(DATA_REVISION)" || { echo "ERROR: set MODEL, CONTROL and DATA_REVISION"; exit 1; }
 	$(CONDA_RUN) $(LEDGER_ENV) python -m downstream.ledger recompute-macro-aupr --task $(TASK) --model "$(MODEL)" \
 		--control "$(CONTROL)" --data-revision "$(DATA_REVISION)" $(if $(strip $(POOLING)),--pooling $(POOLING),) \
-		$(if $(filter 1,$(DRY_RUN)),--dry-run,)
+		$(if $(filter 1,$(DRY_RUN) $(PLAN)),--dry-run,)
 
 HEADS ?= linear,mlp
 PER_GPU ?= 1
@@ -887,6 +978,7 @@ logs:
 
 help:
 	@echo "MIND Commands:"
+	@echo "  PLAN=1 on any launching, writing or killing target prints what it would do and exits 0; nothing is started or written."
 	@echo ""
 	@echo "  Training:"
 	@echo "    make train CONFIG=m LOG=run1         Four-domain training (multidomain_1m_coconut)"

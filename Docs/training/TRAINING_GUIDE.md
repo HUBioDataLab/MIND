@@ -38,6 +38,7 @@ Optional variables (see the header of the [Makefile](../../Makefile)):
 | `MAX_ATOMS` | overrides `max_atoms_per_batch` (`--max-atoms-per-batch`) |
 | `RUN_NAME` | W&B run name (`--wandb-run-name`), overriding `wandb_run_name` of the YAML; see [Logging and checkpoints](#logging-and-checkpoints) |
 | `OUTPUT_DIR` | checkpoint directory; default `outputs/<LOG>_<datetime>`, unique per run |
+| `PLAN` | `1` prints what the target would do and exits 0 (except `make stop`, see below) without starting, creating, writing or killing anything |
 
 A launch into an output directory is refused (nothing starts, nothing is written) while another training process uses it
 (a held lock file under `~/.local/state/mind/launch_locks`, or a live `core.train_pretrain` with that `--output-dir`) and
@@ -45,6 +46,14 @@ when the directory already holds `*.ckpt` files, unless the launch continues tha
 
 `make stop GPU=<n>` sends SIGTERM to your own training processes that were launched with exactly this `GPU` value (`GPU=1` does
 not match `1,2` or `10`), waits up to 120 s and fails when none matches or one is still alive; `PLAN=1` only lists them.
+
+`PLAN=1` works on every target that launches work, writes data or records, or signals a process: it prints the exact
+command, GPU, inputs and log and output locations, runs only read-only checks (a bad argument or a destination that
+already exists still fails), and exits 0 with no process started, no directory, log, lock or record created and nothing
+killed. The one exception to "exits 0" is `make stop PLAN=1`: it signals nothing in either case, and its exit code is that
+of `make stop` (0 when a training of yours matches the `GPU` value, 1 when none matches). `make train PLAN=1` also runs the CPU
+batch-plan check of `make check-epoch-plan`. A target that neither launches nor writes (status, logs, the ledger readers, ...) has no plan mode. `tests/test_make_plan_dry_run.py` fails when a new target
+is not covered.
 
 The Make target chooses and prints the GPU, log path, output directory, config,
 epoch override, and seed, then starts the run in the background. `make status`

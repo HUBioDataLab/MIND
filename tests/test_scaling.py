@@ -874,6 +874,25 @@ def test_stop_terminates_only_a_verified_group(env, tmp_path):
             process.wait()
 
 
+def test_a_stop_plan_names_the_verified_group_and_signals_nothing(env, tmp_path):
+    process, log = _sleeper(tmp_path)
+    try:
+        request, record = _running_run(env, process, log)
+        messages = []
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append, plan=True) == 0
+        assert process.poll() is None
+        assert any(m.startswith("PLAN: would send SIGTERM to active process") for m in messages)
+        assert not any(m.startswith("SIGTERM ->") for m in messages)
+        scaling.write_json_atomic(request.files.active_json, {**record, "argv": ["python", "something-else"]})
+        messages.clear()
+        assert scaling.stop_run(env.layout, request.params.run, env.host, out=messages.append, plan=True) == 2
+        assert messages[-1].startswith("REFUSED") and process.poll() is None  # the plan refuses what a real stop refuses
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 def test_stop_escalates_to_kill_for_a_group_that_ignores_term(env, tmp_path):
     log = tmp_path / "stubborn.log"
     with open(log, "w") as handle:

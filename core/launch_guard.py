@@ -469,9 +469,10 @@ def checkpoint_problem(output_dir, ckpt_path=None, allow_existing=False):
 
 
 def check_launch(output_dir, ckpt_path=None, allow_existing=False, holding_launch_lock=False, scan=True, ignore=(),
-                 own_run_lock=False):
+                 own_run_lock=False, read_only=False):
     """(problems, notes) for starting a training into ``output_dir``; no problem means the launch may go ahead.
-    ``own_run_lock``: the caller holds the current run lock itself (a worker checking after it took the lock)."""
+    ``own_run_lock``: the caller holds the current run lock itself (a worker checking after it took the lock).
+    ``read_only``: probe the lock files that exist and create none (a plan that must leave no file behind)."""
     problems, notes = [], []
     holding_launch_lock = holding_launch_lock or os.environ.get(HELD_ENV) == str(lock_path(output_dir, "launch"))
     for kind in KINDS:
@@ -480,7 +481,7 @@ def check_launch(output_dir, ckpt_path=None, allow_existing=False, holding_launc
         for path, current in lock_files(output_dir, kind):
             if kind == "run" and current and own_run_lock:
                 continue
-            if lock_is_free(path, create=current):
+            if lock_is_free(path, create=current and not read_only):
                 note = read_note(path)
                 if note and note.get("pid") and note_state(note) != "alive":
                     notes.append(f"stale {kind} lock note ignored: {path} names pid {note['pid']} "
@@ -568,6 +569,7 @@ def _main(argv=None) -> int:
     check.add_argument("--resume", action="store_true", help="the launch continues the newest intact checkpoint of --output-dir (RESUME=1)")
     check.add_argument("--repo", default=None, help="checkout whose core.resume_checkpoint picks the checkpoint (default: this file's)")
     check.add_argument("--holding-launch-lock", action="store_true", help="the caller already holds the launch lock")
+    check.add_argument("--read-only", action="store_true", help="create no lock file or directory (make train PLAN=1)")
     check.add_argument("--ignore-pid", type=int, action="append", default=[])
     state = sub.add_parser("arm-state", help="print RUNNING|DONE|PARTIAL|EMPTY and the busy tokens of --output-dir")
     state.add_argument("--output-dir", required=True)
@@ -633,7 +635,7 @@ def _main(argv=None) -> int:
             ckpt_path = str(picked[1])
             print(f"LAUNCH GUARD NOTE: RESUME=1 continues from {ckpt_path} (completed epochs {picked[0]})", file=sys.stderr)
         problems, notes = check_launch(args.output_dir, ckpt_path, args.allow_existing,
-                                       args.holding_launch_lock, ignore=tuple(args.ignore_pid))
+                                       args.holding_launch_lock, ignore=tuple(args.ignore_pid), read_only=args.read_only)
         for note in notes:
             print(f"LAUNCH GUARD NOTE: {note}", file=sys.stderr)
         for problem in problems:

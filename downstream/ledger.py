@@ -195,8 +195,20 @@ def ledger_dir(root: Path) -> Path:
 
 
 @contextmanager
-def _locked(root: Path, *, exclusive: bool = True):
+def _locked(root: Path, *, exclusive: bool = True, read_only: bool = False):
     directory = ledger_dir(root)
+    if read_only:  # a plan: share the lock file when it exists, create no directory and no file
+        lock = directory / ".lock"
+        if not lock.exists():
+            yield
+            return
+        with open(lock, "r") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        return
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / ".lock", "a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
@@ -895,13 +907,15 @@ def _embedding_sets(outputs_root: Path) -> list:
 
 
 def ingest(root: Optional[Path] = None, *, outputs_root: Optional[Path] = None, eval_dirs: Iterable[Path] = (),
-           command: Optional[str] = None, catalog: Optional[dict] = None) -> dict:
+           command: Optional[str] = None, catalog: Optional[dict] = None, plan: bool = False) -> dict:
     """Add every new result file under ``outputs_root`` and each evaluation directory; re-running is safe.
 
     The outputs root is shared by every checkout, so it can hold results of a task this checkout's catalog does not
     know (a task added on another branch). Those files are not ingested and not lost: they are listed in the ingest
     record (``files_unknown_task``) and by the command line, and a later ingest with a catalog that knows the task
     adds them. Every other problem with a file stays an error.
+
+    ``plan``: run every check and return the record that would be appended, writing and creating nothing.
     """
     root = results_root(root)
     catalog = catalog or load_catalog()
@@ -913,7 +927,7 @@ def ingest(root: Optional[Path] = None, *, outputs_root: Optional[Path] = None, 
     metric_files = [path for path in metric_files if path.parents[3].name in catalog["tasks"]]
     if outputs_root is not None and not Path(outputs_root).is_dir():
         raise LedgerError(f"outputs root {outputs_root} does not exist")
-    with _locked(root):
+    with _locked(root, exclusive=not plan, read_only=plan):
         existing = _read_locked(root, "measurements")
         models = _read_locked(root, "models")
         known = {(row["source_metrics_sha256"], row["source_config_sha256"]) for row in existing}
@@ -946,6 +960,8 @@ def ingest(root: Optional[Path] = None, *, outputs_root: Optional[Path] = None, 
                   "files_unknown_task": [str(path) for path in unknown_task_files],
                   "embedding_sets": _embedding_sets(outputs_root) if outputs_root else [],
                   "catalog_sha256": catalog["sha256"]}
+        if plan:
+            return record
         _append_locked(root, "measurements", new_rows)
         _append_locked(root, "models", list(new_models.values()))
         _append_locked(root, "ingests", [record])
@@ -1098,7 +1114,8 @@ def matches(row: dict, selector: dict) -> bool:
 
 
 def annotate(root: Optional[Path], selector: dict, status: str, reason: str, *, replaced_by: Optional[str] = None,
-             author: Optional[str] = None) -> dict:
+             author: Optional[str] = None, plan: bool = False) -> dict:
+    """Append an annotation record; ``plan`` runs every check and returns the record without writing or creating anything."""
     root = results_root(root)
     if status not in STATUSES:
         raise LedgerError(f"status {status!r} is not one of {STATUSES}")
@@ -1106,7 +1123,7 @@ def annotate(root: Optional[Path], selector: dict, status: str, reason: str, *, 
         raise LedgerError("empty selector: an annotation must name at least one row field")
     if not reason:
         raise LedgerError("an annotation needs a reason")
-    with _locked(root):
+    with _locked(root, exclusive=not plan, read_only=plan):
         rows = _read_locked(root, "measurements")
         fields = set().union(*(row.keys() for row in rows)) if rows else set()
         unknown = sorted(set(selector) - fields)
@@ -1118,7 +1135,8 @@ def annotate(root: Optional[Path], selector: dict, status: str, reason: str, *, 
         record = {"annotation_id": str(uuid.uuid4()), "created_utc": now_utc(), "selector": selector,
                   "status": status, "reason": reason, "replaced_by": replaced_by, "author": author,
                   "rows_matched_at_creation": matched}
-        _append_locked(root, "annotations", [record])
+        if not plan:
+            _append_locked(root, "annotations", [record])
     return record
 
 
@@ -1183,12 +1201,14 @@ def main(argv=None) -> int:
     add = commands.add_parser("add")
     add.add_argument("--outputs-root", type=Path, default=None)
     add.add_argument("--eval-dir", type=Path, action="append", default=[])
+    add.add_argument("--plan", action="store_true", help="check and print the record that would be appended; write nothing")
     note = commands.add_parser("annotate")
     note.add_argument("--select", required=True, help='"field=value field=value"')
     note.add_argument("--status", required=True, choices=STATUSES)
     note.add_argument("--reason", required=True)
     note.add_argument("--replaced-by", default=None)
     note.add_argument("--author", default=None)
+    note.add_argument("--plan", action="store_true", help="check and print the record that would be appended; write nothing")
     commands.add_parser("verify")
     recompute = commands.add_parser("recompute-macro-aupr",
                                     help="add a missing macro AUPR from saved predictions.npz (see recompute_macro_aupr)")
@@ -1210,16 +1230,18 @@ def main(argv=None) -> int:
         if args.outputs_root is None and not args.eval_dir:
             parser.error("add needs --outputs-root and/or --eval-dir")
         result = ingest(args.results_root, outputs_root=args.outputs_root, eval_dirs=args.eval_dir,
-                        command=" ".join(sys.argv))
+                        command=" ".join(sys.argv), plan=args.plan)
         for path in result["files_unknown_task"]:
             print(f"WARNING: not ingested, its task is not in the ledger catalog {CATALOG_PATH}: {path}", file=sys.stderr)
         result = {k: v for k, v in result.items() if k != "embedding_sets"} | {
             "embedding_sets": len(result["embedding_sets"])}
     elif args.command == "annotate":
         result = annotate(args.results_root, parse_selector(args.select), args.status, args.reason,
-                          replaced_by=args.replaced_by, author=args.author)
+                          replaced_by=args.replaced_by, author=args.author, plan=args.plan)
     else:
         result = verify(args.results_root)
+    if getattr(args, "plan", False):
+        print("PLAN: nothing was written; this is the record a real run would append", file=sys.stderr)
     print(json.dumps(result, indent=1))
     return 0
 

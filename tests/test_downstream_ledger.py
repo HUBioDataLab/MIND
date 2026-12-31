@@ -612,3 +612,39 @@ def test_the_pretraining_seed_comes_from_the_saved_config_before_the_logged_comm
     assert ledger._train_seed({}, folder / "card.json") == 43                     # scaling snapshots log no command
     (folder / "hparams.json").write_text(json.dumps({"lr": 1}))
     assert ledger._train_seed({}, folder / "card.json") is None
+
+
+# -- PLAN=1: the checks run, the record is returned, nothing is created or written ---------------------------------
+
+def _files(path):
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*")) if path.exists() else None
+
+
+def test_an_ingest_plan_returns_the_record_and_writes_nothing(tmp_path):
+    outputs = _tree(tmp_path)
+    root = tmp_path / "results"
+    planned = ledger.ingest(root, outputs_root=outputs, command="test", plan=True)
+    assert planned["rows_added"] > 0 and planned["files_seen"] > 0
+    assert not root.exists()  # no ledger directory, no lock file
+    real = ledger.ingest(root, outputs_root=outputs, command="test")
+    assert real["rows_added"] == planned["rows_added"] and real["models_added"] == planned["models_added"]
+    before = _files(root)
+    again = ledger.ingest(root, outputs_root=outputs, command="test", plan=True)
+    assert again["rows_added"] == 0 and _files(root) == before
+
+
+def test_an_annotation_plan_checks_and_returns_the_record_without_appending(tmp_path):
+    outputs = _tree(tmp_path)
+    root = tmp_path / "results"
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    before = {name: len(ledger.read_records(root, name)) for name in ledger.LEDGER_FILES}
+    files = _files(root)
+    record = ledger.annotate(root, {"task": "ec"}, "superseded", "plan only", plan=True)
+    assert record["status"] == "superseded" and record["rows_matched_at_creation"] > 0
+    assert {name: len(ledger.read_records(root, name)) for name in ledger.LEDGER_FILES} == before
+    assert _files(root) == files
+    with pytest.raises(ledger.LedgerError, match="matches no measurement"):
+        ledger.annotate(root, {"task": "no_such_task"}, "superseded", "plan only", plan=True)
+    with pytest.raises(ledger.LedgerError, match="unknown selector field"):
+        ledger.annotate(tmp_path / "empty", {"task": "ec"}, "superseded", "plan only", plan=True)
+    assert not (tmp_path / "empty").exists()

@@ -2600,8 +2600,10 @@ def remaining_text(step: int, planned: int, start_utc: Optional[str], bench: Opt
 
 
 def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_TIMEOUT_SECONDS,
-             poll: float = 2.0, out=print) -> int:
-    """TERM the verified active process group and the driver, then KILL what is still verified after ``timeout``."""
+             poll: float = 2.0, out=print, plan: bool = False) -> int:
+    """TERM the verified active process group and the driver, then KILL what is still verified after ``timeout``.
+
+    ``plan``: the same read-only verification, then name the groups that would be signalled and signal nothing."""
     files = RunFiles(layout.find_run(run))
     targets = []
     for label, record in (("active process", read_json(files.active_json)), ("driver", read_json(files.driver_json))):
@@ -2626,6 +2628,11 @@ def stop_run(layout: Layout, run: str, host: GpuHost, *, timeout: float = STOP_T
         targets.append((label, record))
     if not targets:
         out(f"Run {run}: nothing to stop (verified).")
+        return 0
+    if plan:
+        for label, record in targets:
+            out(f"PLAN: would send SIGTERM to {label} process group {record['pgid']} (pid {record['pid']}), then "
+                f"SIGKILL if still running after {timeout:g} s; nothing was signalled")
         return 0
     for label, record in targets:
         if check_process(record).kind == "alive":
@@ -2845,6 +2852,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop = commands.add_parser("stop")
     stop.add_argument("--run", required=True)
     stop.add_argument("--timeout", type=float, default=STOP_TIMEOUT_SECONDS)
+    stop.add_argument("--plan", action="store_true", help="verify and name the process groups that would be signalled; signal nothing")
     _add_common(stop)
     pilot = commands.add_parser("pilot", help="one training-only run per learning rate, one GPU each")
     pilot.add_argument("--size", required=True, choices=SIZES)
@@ -2983,7 +2991,7 @@ def main(argv=None, *, commands: Optional[Commands] = None, spawn=spawn_driver) 
             print(text)
             return 0
         if args.command == "stop":
-            return stop_run(layout, args.run, host, timeout=args.timeout)
+            return stop_run(layout, args.run, host, timeout=args.timeout, plan=args.plan)
         return pilot_pick(layout, args.size, args.seed)
     except ScalingError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

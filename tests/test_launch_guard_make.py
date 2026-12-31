@@ -45,15 +45,22 @@ class MakeTrainGuardTest(unittest.TestCase):
                                f"OUTPUT_DIR={self.out}", *extra], cwd=REPO, env=self.env, capture_output=True, text=True)
 
     def worker_argv(self):
+        """The worker command line recorded so far, or None; for the tests that expect NO worker."""
         return self.record.read_text().splitlines() if self.record.exists() else None
 
     def started_worker_argv(self, seconds=10.0):
-        """The recorded worker command line; make returns before its background worker has written it."""
+        """The recorded worker command line; make returns before its background worker has written it.
+
+        Polls until a complete record is on disk and fails loudly if none appears."""
         deadline = time.monotonic() + seconds
-        while not self.record.exists() and time.monotonic() < deadline:
+        while True:
+            text = self.record.read_text() if self.record.exists() else ""
+            if text.endswith("\n"):
+                return text.splitlines()
+            if time.monotonic() >= deadline:
+                self.fail(f"no complete worker record in {self.record} within {seconds:g} s (content so far: {text!r}); "
+                          "make did not start the worker or it is very slow")
             time.sleep(0.02)
-        self.assertTrue(self.record.exists(), f"no worker was recorded within {seconds:g} s")
-        return self.worker_argv()
 
     def add_pair(self, epochs, payload=b"state"):
         ckpt = self.out / f"resume-epoch-{epochs:03d}.ckpt"
