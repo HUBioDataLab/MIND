@@ -68,8 +68,14 @@ VERDICTS = ("BETTER", "INSIDE", "WORSE")
 SEED_NOTE = ("Group value = mean over pretraining seeds of the per-seed means over probe seeds; the spread is the sample std "
              "(ddof=1) across pretraining seeds and is shown only for groups with at least two pretraining seeds.")
 CAVEAT_MARK = "\u2021"      # CSV / plain text marks
+EXPECTED_MARK = "\u2021?"   # a caveat is expected for this cell, the ledger has no annotation
 PARTIAL_MARK = "*"
+CAVEAT_FLAGS = ("ledger", "expected-missing")
+CORPUS_TEXT = {"current": "current corpus (no exclusion of downstream targets)",
+               "target-excluded": "target-excluded corpus (downstream targets removed from pretraining)",
+               "none": "no pretraining", "unknown": "corpus not recorded in the model card"}
 TEX_CAVEAT_MARK = r"\ensuremath{^{\ddagger}}"
+TEX_EXPECTED_MARK = r"\ensuremath{^{\ddagger?}}"
 TEX_PARTIAL_MARK = r"\ensuremath{^{*}}"
 
 
@@ -96,7 +102,7 @@ def load_spec(path: Path) -> dict:
     _require(isinstance(spec, dict), f"{path}: the spec must be a mapping")
     _require(spec.get("schema_version") == SPEC_SCHEMA_VERSION,
              f"{path}: schema_version must be {SPEC_SCHEMA_VERSION}, got {spec.get('schema_version')!r}")
-    unknown = set(spec) - {"schema_version", "groups", "footnotes", "task_notes", "known_gaps", "tables"}
+    unknown = set(spec) - {"schema_version", "groups", "footnotes", "task_notes", "caveat_tasks", "known_gaps", "tables"}
     _require(not unknown, f"{path}: unknown top-level keys {sorted(unknown)}")
     groups = {}
     for entry in spec.get("groups") or []:
@@ -113,6 +119,10 @@ def load_spec(path: Path) -> dict:
     for task, keys in spec["task_notes"].items():
         for key in keys:
             _require(key in spec["footnotes"], f"{path}: task_notes of {task!r} names footnote {key!r} that is not defined")
+    caveat_tasks = spec.get("caveat_tasks") or {}
+    _require(isinstance(caveat_tasks, dict) and all(isinstance(k, str) and isinstance(v, str) and v for k, v in caveat_tasks.items()),
+             f"{path}: caveat_tasks must map a task id to the text of its known pretraining-overlap caveat")
+    spec["caveat_tasks"] = dict(caveat_tasks)
     spec["known_gaps"] = list(spec.get("known_gaps") or [])
     for gap in spec["known_gaps"]:
         _require(isinstance(gap, dict) and gap.get("reason") and set(gap) <= {"table", "group", "member", "task", "protocol", "reason"}
@@ -160,6 +170,10 @@ class Context:
         self.models = {m["model_key"]: m for m in state["models"]}
         self.used_gaps: set = set()
         self.compare_modes: dict = {}
+        self.init_of = {m: g["init"] for g in spec["groups"].values() for m in g["members"]}
+        self.expected_missing: dict = {}   # (model, task) -> caveat id: known caveat task, no ledger annotation
+        for task in spec["caveat_tasks"]:
+            _require(task in self.catalog["tasks"], f"caveat_tasks names task {task!r} that is not in the catalog")
 
     def sections(self, task: str) -> list:
         if task not in self._sections:
@@ -184,6 +198,27 @@ class Context:
 
     def direction(self, metric: str) -> str:
         return self.catalog["metrics"][metric]["direction"]
+
+    def corpus_of(self, model: str) -> str:
+        """Pretraining corpus of a model, derived from its ledger model card (never typed in the spec): ``target-excluded`` when
+        the training arguments name a corpus exclusion list, ``current`` when the card records arguments without one, ``none`` for
+        random-init and baseline groups, ``unknown`` without a card."""
+        if self.init_of.get(model) in ("random_init", "baseline"):
+            return "none"
+        args = (self.models.get(model) or {}).get("train_args") or []
+        if not args:
+            return "unknown"
+        return "target-excluded" if "--corpus-exclusions" in args else "current"
+
+    def flags(self, model: str, task: str, caveats: list) -> list:
+        """Caveat flags of one model cell: ``ledger`` (the ledger carries a caveat for the cell) or ``expected-missing`` (a known
+        pretraining-overlap task of the spec, a model trained on a corpus without target exclusion, and no ledger caveat)."""
+        if caveats:
+            return ["ledger"]
+        if task in self.spec["caveat_tasks"] and self.corpus_of(model) in ("current", "unknown"):
+            self.expected_missing[(model, task)] = register_expected_missing(self, task)
+            return ["expected-missing"]
+        return []
 
     def add_gap(self, table: str, group: str, member: str, task: str, protocol: str, category: str) -> dict:
         reason = self.declared_reason(table, group, member, task, protocol)
@@ -283,6 +318,8 @@ def group_cell(ctx: Context, table: dict, task: str, gid: str, key: tuple) -> di
             ctx.add_gap(table["id"], gid, model, task, protocol, cell["category"])
         members.append(cell)
     usable = [m for m in members if m["status"] in ("complete", "partial")]
+    for member in usable:
+        member["flags"] = ctx.flags(member["model"], task, member["caveats"])
     values = [m["mean"] for m in usable]
     state = "complete" if all(m["status"] == "complete" for m in members) else None
     if state is None:
@@ -298,6 +335,7 @@ def group_cell(ctx: Context, table: dict, task: str, gid: str, key: tuple) -> di
             "mean": statistics.fmean(values) if values else None,
             "std_pretrain": statistics.stdev(values) if len(values) >= 2 else None,
             "caveats": sorted({c for m in usable for c in m["caveats"]}),
+            "flags": [f for f in CAVEAT_FLAGS if any(f in m["flags"] for m in usable)],
             "settings": {m["setting"] for m in usable}, "unit": next((m["unit"] for m in usable), None)}
 
 
@@ -381,11 +419,11 @@ def build_cells(ctx: Context, table: dict) -> dict:
     _require(set(table.get("setting_pins") or {}) <= set(ctx.tasks(table)), f"table {table['id']!r}: setting_pins names a task that is not in the table")
     wide_header = ["domain", "task", "protocol_id", "metric", "eval_split", "subset", "direction", "unit", "notes"]
     for gid in columns:
-        wide_header += [f"{gid}_mean", f"{gid}_std_pretrain", f"{gid}_n_pretrain", f"{gid}_status"]
+        wide_header += [f"{gid}_mean", f"{gid}_std_pretrain", f"{gid}_n_pretrain", f"{gid}_status", f"{gid}_caveat"]
     long_header = ["table", "domain", "task", "protocol_id", "pooling", "eval_split", "subset", "metric", "direction", "unit", "group",
                    "member", "pretrain_seed", "status", "mean_probe_seeds", "std_probe_seeds", "n_probe_seeds", "expected_probe_seeds",
-                   "n_samples", "ledger_caveat", "missing_provenance", "category"]
-    last_domain = None
+                   "n_samples", "ledger_caveat", "caveat_flag", "missing_provenance", "category"]
+    last_domain, used_caveats = None, []
     for task in ctx.tasks(table):
         domain, key = ctx.domain(task), ctx.primary(task)
         cells = {gid: group_cell(ctx, table, task, gid, key) for gid in columns}
@@ -394,10 +432,7 @@ def build_cells(ctx: Context, table: dict) -> dict:
         protocols = sorted({m["protocol"] for c in cells.values() for m in c["members"]})
         values = [c["mean"] for c in cells.values()] + [c["std_pretrain"] for c in cells.values()]
         places = decimals_for(values)
-        row_notes = [ctx.spec["footnotes"][k] for k in ctx.spec["task_notes"].get(task, [])]
-        primary_note = ctx.catalog["tasks"][task]["primary"].get("note")
-        if primary_note:
-            row_notes.append(primary_note)
+        row_notes = row_notes_of(ctx, task)
         best = None
         if table.get("bold_best"):
             pool = [(cells[g]["mean"], g) for g in table["bold_best"] if g in cells and cells[g]["mean"] is not None]
@@ -408,7 +443,7 @@ def build_cells(ctx: Context, table: dict) -> dict:
         tex_cells = []
         for gid in columns:
             cell = cells[gid]
-            wide += [num(cell["mean"]), num(cell["std_pretrain"]), cell["n_pretrain"], cell["status"]]
+            wide += [num(cell["mean"]), num(cell["std_pretrain"]), cell["n_pretrain"], cell["status"], "+".join(cell["flags"])]
             tex_cells.append(tex_cell(ctx, table, task, gid, cell, places, notes, best == gid))
             for member in cell["members"]:
                 long_rows.append([table["id"], domain, task, member["protocol"], (member.get("setting") or [None] * 4)[3] or "", key[0], key[1], key[2],
@@ -416,7 +451,7 @@ def build_cells(ctx: Context, table: dict) -> dict:
                                   (ctx.models.get(member["model"]) or {}).get("train_seed", ""), member["status"], num(member.get("mean")),
                                   num(member.get("std_probe")), member.get("n_probe_seeds", ""), member.get("expected_seeds", ""),
                                   member.get("n_samples") if member.get("n_samples") is not None else "",
-                                  " | ".join(register_caveats(ctx, member.get("caveats", []))),
+                                  " | ".join(caveat_ids(ctx, task, member.get("caveats", []), member.get("flags", []), used_caveats)), "+".join(member.get("flags", [])),
                                   ",".join(member.get("missing_provenance", [])), member.get("category", "")])
         wide_rows.append(wide)
         arrow = "$\\uparrow$" if direction == "higher" else "$\\downarrow$"
@@ -427,14 +462,56 @@ def build_cells(ctx: Context, table: dict) -> dict:
             last_domain = domain
         tex_body.append([label, tex_escape(key[2]) + " " + arrow] + tex_cells)
     plain = [rf"{tex_escape(SEED_NOTE)} $n$ = number of pretraining seeds of the column.\\",
-             rf"{TEX_CAVEAT_MARK} the ledger carries a caveat for this cell (caveats.csv).\\",
-             rf"{TEX_PARTIAL_MARK} fewer pretraining or probe seeds than expected (listed in gaps.csv).\\",
+             rf"{TEX_CAVEAT_MARK} the ledger carries a caveat for this cell.\\",
+             rf"{TEX_EXPECTED_MARK} a pretraining-overlap caveat is expected for this task and model, but the ledger has no annotation.\\",
+             rf"{TEX_PARTIAL_MARK} fewer pretraining or probe seeds than expected, or undefined probe seeds (listed in gaps.csv).\\",
              r"n/r = no ledger result (reason in the notes or in gaps.csv); n/a = not applicable.\\"]
+    plain += caveat_lines(used_caveats) + corpus_lines(ctx, columns)
     return {"wide": [wide_header] + wide_rows, "long": [long_header] + long_rows,
             "tex": tex_table("ll" + "r" * len(columns), ["Task", "Metric"] + [tex_escape(x) + f" ($n{{=}}{len(ctx.spec['groups'][g]['members'])}$)"
                                                                          for x, g in zip(labels, columns)],
                              [r for r in tex_body if r != ""], notes.tex() + plain, []),
             "n_cells": len(wide_rows) * len(columns)}
+
+
+def expected_missing_text(ctx: Context, task: str) -> str:
+    return (f"CAVEAT EXPECTED, ANNOTATION MISSING in the ledger ({task}): {ctx.spec['caveat_tasks'][task]} "
+            "The ledger has no caveat annotation for this model and task; add one with `ledger annotate` or read the cell as caveated.")
+
+
+def register_expected_missing(ctx: Context, task: str) -> str:
+    return register_caveats(ctx, [expected_missing_text(ctx, task)])[0]
+
+
+def caveat_ids(ctx: Context, task: str, caveats: list, flags: list, used: list) -> list:
+    """Caveat ids of one model cell (ledger caveat texts, and the expected-but-unannotated caveat of a known caveat task);
+    the texts are appended to ``used`` for the caveat lines of the table."""
+    texts = list(caveats)
+    if "expected-missing" in flags:
+        texts.append(expected_missing_text(ctx, task))
+    used += [t for t in texts if t not in used]
+    return register_caveats(ctx, texts)
+
+
+def caveat_lines(used: list) -> list:
+    """LaTeX note lines carrying the caveat texts themselves, so a table fragment is readable without caveats.csv."""
+    return [rf"{TEX_CAVEAT_MARK if not t.startswith('CAVEAT EXPECTED') else TEX_EXPECTED_MARK} {tex_escape(t)}\\" for t in used]
+
+
+def corpus_lines(ctx: Context, columns: list) -> list:
+    """One note line naming the pretraining corpus of every column, derived from the model cards."""
+    parts = []
+    for gid in columns:
+        corpora = sorted({ctx.corpus_of(m) for m in ctx.spec["groups"][gid]["members"]})
+        parts.append(f"{ctx.spec['groups'][gid]['label']}: " + "/".join(CORPUS_TEXT[c] for c in corpora))
+    return [rf"Pretraining corpus per column (from the model cards): {tex_escape('; '.join(parts))}.\\"]
+
+
+def row_notes_of(ctx: Context, task: str) -> list:
+    """Footnote texts of a task row: the spec's task notes, then the catalog note of the primary cell."""
+    notes = [ctx.spec["footnotes"][k] for k in ctx.spec["task_notes"].get(task, [])]
+    primary_note = ctx.catalog["tasks"][task]["primary"].get("note")
+    return notes + ([primary_note] if primary_note else [])
 
 
 def register_caveats(ctx: Context, texts: list) -> list:
@@ -461,8 +538,10 @@ def tex_cell(ctx, table, task, gid, cell, places, notes, bold) -> str:
         text += f" $\\pm$ {fmt(cell['std_pretrain'], places)}"
     if bold:
         text = f"\\textbf{{{text}}}"
-    if cell["caveats"]:
+    if "ledger" in cell["flags"]:
         text += TEX_CAVEAT_MARK
+    if "expected-missing" in cell["flags"]:
+        text += TEX_EXPECTED_MARK
     if status == "partial":
         text += TEX_PARTIAL_MARK
         reason = next((ctx.declared_reason(table["id"], gid, m["model"], task, m["protocol"]) for m in cell["members"]
@@ -528,8 +607,8 @@ def build_range_rule(ctx: Context, table: dict) -> dict:
     models = candidate["members"] + references["members"]
     cells = primary_cells(ctx, models, table.get("eval_split_only"))
     long_header = ["table", "domain", "task", "protocol_id", "metric", "direction", "candidate_mean", "reference_min_best_side",
-                   "reference_max_best_side", "verdict", "member_verdicts", "status"]
-    long_rows, tally = [], defaultdict(lambda: defaultdict(int))
+                   "reference_max_best_side", "verdict", "member_verdicts", "status", "caveat_cell", "caveat_models"]
+    long_rows, tally, used_caveats = [], defaultdict(lambda: defaultdict(int)), []
     for (task, protocol), by_model in sorted(cells.items()):
         domain, metric = ctx.domain(task), ctx.primary(task)[2]
         direction = ctx.direction(metric)
@@ -541,14 +620,14 @@ def build_range_rule(ctx: Context, table: dict) -> dict:
             for model in by_model:
                 gid = table["candidate"] if model in candidate["members"] else table["references"]
                 ctx.add_gap(table["id"], gid, model, task, protocol, differ)
-            long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap"])
+            long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap", "", ""])
             tally[domain]["GAP"] += 1
             continue
         if missing:
             for model in missing:
                 gid = table["candidate"] if model in candidate["members"] else table["references"]
                 ctx.add_gap(table["id"], gid, model, task, protocol, "MISSING:cell for range rule" + (f" ({by_model[model]['problem']})" if model in by_model and by_model[model]["problem"] else ""))
-            long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap"])
+            long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap", "", ""])
             tally[domain]["GAP"] += 1
             continue
         ref_values = [by_model[m]["mean"] for m in references["members"]]
@@ -556,28 +635,40 @@ def build_range_rule(ctx: Context, table: dict) -> dict:
         cand_mean = statistics.fmean(cand_values)
         verdict = verdict_of(cand_mean, ref_values, direction)
         member_verdicts = "/".join(verdict_of(v, ref_values, direction) for v in cand_values)
+        flagged = {m: ctx.flags(m, task, by_model[m]["caveats"]) for m in models}
+        kinds = [k for k in CAVEAT_FLAGS if any(k in f for f in flagged.values())]
+        for model, found in flagged.items():
+            caveat_ids(ctx, task, by_model[model]["caveats"], found, used_caveats)
         long_rows.append([table["id"], domain, task, protocol, metric, direction, num(cand_mean), num(min(ref_values)), num(max(ref_values)),
-                          verdict, member_verdicts, "ok"])
+                          verdict, member_verdicts, "ok", "+".join(kinds), " | ".join(f"{m}:{'+'.join(f)}" for m, f in flagged.items() if f)])
         tally[domain][verdict] += 1
-    wide_header = ["domain", "cells", "BETTER", "INSIDE", "WORSE", "gap"]
+        tally[domain]["CAV_LEDGER"] += "ledger" in kinds
+        tally[domain]["CAV_EXPECTED"] += "expected-missing" in kinds
+    wide_header = ["domain", "cells", "BETTER", "INSIDE", "WORSE", "gap", "cells_with_ledger_caveat", "cells_caveat_expected_annotation_missing"]
     wide_rows, tex_body = [], []
     total = defaultdict(int)
     for domain in DOMAIN_ORDER + ("all",):
-        counts = tally[domain] if domain != "all" else {k: sum(tally[d][k] for d in DOMAIN_ORDER) for k in VERDICTS + ("GAP",)}
+        counts = tally[domain] if domain != "all" else {k: sum(tally[d][k] for d in DOMAIN_ORDER) for k in VERDICTS + ("GAP", "CAV_LEDGER", "CAV_EXPECTED")}
         if domain != "all" and not counts:
             continue
         n_cells = sum(counts.get(v, 0) for v in VERDICTS)
-        wide_rows.append([domain, n_cells + counts.get("GAP", 0)] + [counts.get(v, 0) for v in VERDICTS] + [counts.get("GAP", 0)])
-        tex_body.append([DOMAIN_LABEL.get(domain, "All"), str(n_cells + counts.get("GAP", 0))] + [str(counts.get(v, 0)) for v in VERDICTS] + [str(counts.get("GAP", 0))])
+        extra = [counts.get("CAV_LEDGER", 0), counts.get("CAV_EXPECTED", 0)]
+        wide_rows.append([domain, n_cells + counts.get("GAP", 0)] + [counts.get(v, 0) for v in VERDICTS] + [counts.get("GAP", 0)] + extra)
+        tex_body.append([DOMAIN_LABEL.get(domain, "All"), str(n_cells + counts.get("GAP", 0))] + [str(counts.get(v, 0)) for v in VERDICTS]
+                        + [str(counts.get("GAP", 0))] + [str(x) for x in extra])
     notes = [rf"{tex_escape(text)}\\" for text in (
         "BETTER = the candidate mean is better than every reference model; WORSE = worse than every reference model; INSIDE = between them "
         "(direction-adjusted; equality counts as INSIDE). Cells are the primary cells of every frozen-probe protocol of the catalog"
         + (f", restricted to those whose evaluation split is {table['eval_split_only']!r}." if table.get("eval_split_only") else "."),
         "This is an ordinal count, not a significance test: with no real difference about one third of the cells fall in each class by chance, "
         "and neighbouring cells of one task (linear and MLP head, split variants) are not independent.",
-        "Pretraining-seed noise enters only through the spread of the reference models; the candidate group mean is used when it has several members.")]
+        "Pretraining-seed noise enters only through the spread of the reference models; the candidate group mean is used when it has several members.",
+        "Caveat columns count the cells in which at least one model has a ledger caveat (pretraining overlap), or in which a caveat is expected "
+        "for the task and the model's corpus but the ledger has no annotation (the flagged models are in the long CSV).")]
+    notes += caveat_lines(used_caveats) + corpus_lines(ctx, [table["candidate"], table["references"]])
     return {"wide": [wide_header] + wide_rows, "long": [long_header] + long_rows,
-            "tex": tex_table("lrrrrr", ["Domain", "Cells", "BETTER", "INSIDE", "WORSE", "Gap"], tex_body, notes, []),
+            "tex": tex_table("lrrrrrrr", ["Domain", "Cells", "BETTER", "INSIDE", "WORSE", "Gap", "Caveat", r"Caveat expected, annotation missing"],
+                             tex_body, notes, []),
             "n_cells": len(long_rows)}
 
 
@@ -628,8 +719,8 @@ def read_compare(ctx: Context, reference: str, candidate: str) -> tuple:
 def build_compare(ctx: Context, table: dict) -> dict:
     long_header = ["table", "reference_group", "reference_member", "candidate_group", "candidate_member", "domain", "task", "protocol_id",
                    "metric", "direction", "mean_reference", "mean_candidate", "diff_candidate_better", "ci_low", "ci_high", "n_boot",
-                   "rng_seed", "common_seeds", "decision", "ci_reason"]
-    long_rows, counts, boot_info = [], defaultdict(lambda: defaultdict(int)), set()
+                   "rng_seed", "common_seeds", "reference_caveat", "candidate_caveat", "decision", "ci_reason"]
+    long_rows, counts, boot_info, flag_counts, used_caveats = [], defaultdict(lambda: defaultdict(int)), set(), defaultdict(lambda: defaultdict(int)), []
     table_models = sorted({m for pair in table["pairs"] for g in (pair["reference"], pair["candidate"]) for m in ctx.spec["groups"][g]["members"]})
     ledger_cells = primary_cells(ctx, table_models)
     gid_of = {m: g for pair in table["pairs"] for g in (pair["reference"], pair["candidate"]) for m in ctx.spec["groups"][g]["members"]}
@@ -663,21 +754,35 @@ def build_compare(ctx: Context, table: dict) -> dict:
         decision = row["decision"] if row["decision"] in DECISIONS else "no decision"
         domain = ctx.domain(task)
         boot_info.add((row["n_boot"], row["rng_seed"]))
-        counts[(pair["reference"], ref, pair["candidate"], cand)][(domain, decision)] += 1
+        found = {}
+        for role, model in (("reference", ref), ("candidate", cand)):
+            info = ledger_cells.get((task, row["protocol_id"]), {}).get(model)
+            found[role] = ctx.flags(model, task, info["caveats"]) if info else []
+            if info:
+                caveat_ids(ctx, task, info["caveats"], found[role], used_caveats)
+        pair_key = (pair["reference"], ref, pair["candidate"], cand)
+        counts[pair_key][(domain, decision)] += 1
+        for kind in CAVEAT_FLAGS:
+            flag_counts[pair_key][(domain, kind)] += any(kind in f for f in found.values())
         long_rows.append([table["id"], pair["reference"], ref, pair["candidate"], cand, domain, task, row["protocol_id"], row["metric"],
                           row["direction"], row["mean_a"], row["mean_b"], row["diff_b_better"], row["ci_low"], row["ci_high"],
-                          row["n_boot"], row["rng_seed"], row["common_seeds"], decision, row["ci_reason"]])
-    wide_header = ["reference_group", "reference_member", "candidate_group", "candidate_member", "domain", "cells"] + list(DECISIONS) + ["no decision"]
+                          row["n_boot"], row["rng_seed"], row["common_seeds"], "+".join(found["reference"]), "+".join(found["candidate"]),
+                          decision, row["ci_reason"]])
+    wide_header = ["reference_group", "reference_member", "candidate_group", "candidate_member", "domain", "cells"] + list(DECISIONS) + ["no decision"] + [
+        "cells_with_ledger_caveat", "cells_caveat_expected_annotation_missing"]
     wide_rows, tex_body = [], []
     for (rg, rm, cg, cm), by in sorted(counts.items()):
         for domain in DOMAIN_ORDER + ("all",):
             sel = {d: sum(v for (dom, dec), v in by.items() if dec == d and (domain == "all" or dom == domain)) for d in DECISIONS + ("no decision",)}
             if not sum(sel.values()):
                 continue
-            wide_rows.append([rg, rm, cg, cm, domain, sum(sel.values())] + [sel[d] for d in DECISIONS + ("no decision",)])
+            flagged = [sum(v for (dom, kind_), v in flag_counts[(rg, rm, cg, cm)].items() if kind_ == kind and (domain == "all" or dom == domain))
+                       for kind in CAVEAT_FLAGS]
+            wide_rows.append([rg, rm, cg, cm, domain, sum(sel.values())] + [sel[d] for d in DECISIONS + ("no decision",)] + flagged)
             name = (f"{ctx.spec['groups'][cg]['label']} (seed {ctx.models.get(cm, {}).get('train_seed', '?')}) vs "
                     f"{ctx.spec['groups'][rg]['label']} (seed {ctx.models.get(rm, {}).get('train_seed', '?')})")
-            tex_body.append([tex_escape(name), DOMAIN_LABEL.get(domain, "All"), str(sum(sel.values()))] + [str(sel[d]) for d in DECISIONS + ("no decision",)])
+            tex_body.append([tex_escape(name), DOMAIN_LABEL.get(domain, "All"), str(sum(sel.values()))] + [str(sel[d]) for d in DECISIONS + ("no decision",)]
+                            + [str(x) for x in flagged])
     boot = "; ".join(f"{n} resamples, RNG seed {s}" for n, s in sorted(boot_info))
     reasons = defaultdict(int)
     for row in long_rows:
@@ -691,9 +796,13 @@ def build_compare(ctx: Context, table: dict) -> dict:
         "of one configuration; each line compares two single pretraining runs.",
         "Metrics without a bootstrap definition (for example macro or coverage variants) are counted under no decision; many cells are tested, so some "
         "intervals exclude zero by chance.",
-        f"Reasons for no decision, summed over the lines above: {reason_note}.")]
+        f"Reasons for no decision, summed over the lines above: {reason_note}.",
+        "Caveat columns count the cells in which at least one of the two models has a ledger caveat (pretraining overlap), or in which a caveat is expected "
+        "for the task and the model's corpus but the ledger has no annotation.")]
+    notes += caveat_lines(used_caveats) + corpus_lines(ctx, sorted({g for pair in table["pairs"] for g in (pair["reference"], pair["candidate"])}))
     return {"wide": [wide_header] + wide_rows, "long": [long_header] + long_rows,
-            "tex": tex_table("llrrrrr", ["Comparison", "Domain", "Cells"] + [tex_escape(d) for d in DECISIONS + ("no decision",)], tex_body, notes, []),
+            "tex": tex_table("llrrrrrrr", ["Comparison", "Domain", "Cells"] + [tex_escape(d) for d in DECISIONS + ("no decision",)]
+                             + ["Caveat", "Caveat expected, annotation missing"], tex_body, notes, []),
             "n_cells": len(long_rows)}
 
 
@@ -708,8 +817,8 @@ def build_literature(ctx: Context, table: dict) -> dict:
     ctx.inputs["literature/literature.csv"] = sha256_file(path)
     gid = table["ours"]
     wide_header = ["domain", "task", "metric", "direction", "ours_unit", "ours_mean", "ours_std_pretrain", "ours_n_pretrain", "literature_model",
-                   "literature_paper", "literature_value", "literature_unit", "literature_protocol", "literature_n_seeds", "literature_source", "unit_matches"]
-    wide_rows, tex_body, notes = [], [], Notes()
+                   "literature_paper", "literature_value", "literature_unit", "literature_protocol", "literature_n_seeds", "literature_source", "unit_matches", "ours_caveat", "notes"]
+    wide_rows, tex_body, notes, used_caveats = [], [], Notes(), []
     for task in ctx.tasks(table):
         key, domain = ctx.primary(task), ctx.domain(task)
         direction = ctx.direction(key[2])
@@ -722,16 +831,21 @@ def build_literature(ctx: Context, table: dict) -> dict:
         wide_rows.append([domain, task, key[2], direction, cell["unit"] or "", num(cell["mean"]), num(cell["std_pretrain"]), cell["n_pretrain"],
                           best["model"] if best else "", best["paper"] if best else "", best["value"] if best else "", best["unit"] if best else "",
                           best["protocol"] if best else "", best["n_seeds"] if best else "",
-                          f"{best['pdf']} p.{best['page']} {best['table']}" if best else "", unit_ok])
+                          f"{best['pdf']} p.{best['page']} {best['table']}" if best else "", unit_ok, "+".join(cell["flags"]),
+                          " / ".join(row_notes_of(ctx, task))])
+        for member in cell["members"]:
+            caveat_ids(ctx, task, member.get("caveats", []), member.get("flags", []), used_caveats)
         ours = tex_cell(ctx, table, task, gid, cell, places, notes, False)
         theirs = "none" if best is None else f"{fmt(best['value_float'], places)}" + (
             "" if unit_ok != "False" else f" ({tex_escape(best['unit'])}, unit differs)")
         source = "" if best is None else tex_escape(f"{best['model']}, {best['paper']}; {best['protocol']}")
-        tex_body.append([tex_escape(task), tex_escape(key[2]), ours, theirs, source])
+        label = tex_escape(task) + "".join(f"\\textsuperscript{{{notes.mark(t)}}}" for t in row_notes_of(ctx, task))
+        tex_body.append([label, tex_escape(key[2]), ours, theirs, source])
     notes_tex = [rf"{tex_escape(t)}\\" for t in (
         "The literature column is the best value reported for the same task, split and metric; its protocol (usually full fine-tuning or a "
         "different head) differs from the frozen probe, so it marks a position and is not a like-for-like comparison.",
-        SEED_NOTE)] + notes.tex()
+        SEED_NOTE, f"{CAVEAT_MARK} a ledger caveat applies to the cell; {EXPECTED_MARK} a pretraining-overlap caveat is expected, the ledger has no annotation.")
+                 ] + notes.tex() + caveat_lines(used_caveats) + corpus_lines(ctx, [gid])
     return {"wide": [wide_header] + wide_rows, "long": None,
             "tex": tex_table("llrrl", ["Task", "Metric", "Ours", "Literature best", "Literature source and protocol"], tex_body, notes_tex, []),
             "n_cells": len(wide_rows)}
@@ -851,12 +965,15 @@ def run(spec_path: Path, out_dir: Path, *, root: Optional[Path] = None, only: Op
         shown = "\n".join(f"  {g['table']} {g['group']} {g['member']} {g['task']} {g['protocol_id']}: {g['category']}" for g in undeclared[:40])
         raise PaperTablesError(f"{len(undeclared)} cell(s) have no complete ledger result and are not declared in known_gaps (nothing written):\n"
                                f"{shown}{chr(10) + '  ...' if len(undeclared) > 40 else ''}\nDeclare the expected gaps in the spec, complete the ledger, or use --allow-gaps for a draft.")
+    expected_missing = sorted(f"{model} | {task}" for model, task in ctx.expected_missing)
+    for entry in expected_missing:
+        print(f"WARNING: caveat expected but not annotated in the ledger: {entry}", file=sys.stderr)
     identity = {"code": code, "ledger": ledger_identity(root), "incomplete": bool(undeclared)}
     hashes = write_outputs(ctx, built, Path(out_dir), identity)
     manifest = {"tool": "downstream.paper_tables", "schema_version": SPEC_SCHEMA_VERSION, "code": code, "ledger": identity["ledger"],
                 "catalog_sha256": state["catalog"]["sha256"], "spec_sha256": sha256_file(spec_path),
                 "inputs": dict(sorted(ctx.inputs.items())), "compare_report_modes": dict(sorted(ctx.compare_modes.items())), "complete": not undeclared,
-                "n_gaps": len(ctx.gaps), "n_undeclared_gaps": len(undeclared),
+                "n_gaps": len(ctx.gaps), "n_undeclared_gaps": len(undeclared), "caveat_expected_annotation_missing": expected_missing,
                 "tables": {tid: {"kind": spec["tables"][tid]["kind"], "n_cells": built[tid]["n_cells"]} for tid in built},
                 "outputs": dict(sorted(hashes.items())), "results_root_literature_rows": len(state["literature"] or [])}
     (Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")

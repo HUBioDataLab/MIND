@@ -21,10 +21,18 @@ ROC = {"A": 0.50, "B": 0.60, "C": 0.55}
 RMSE = {"A": 1.0, "B": 1.2, "C": 1.5}
 
 
-def _build(tmp_path, *, with_roc_for_c=True, revision_c=None):
+def _exclude_corpus(card_path):
+    record = json.loads(card_path.read_text())
+    record["wandb_runs"]["x"]["args"] += ["--corpus-exclusions", "/lists/clean_v3.json"]
+    card_path.write_text(json.dumps(record))
+
+
+def _build(tmp_path, *, with_roc_for_c=True, revision_c=None, target_excluded=()):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
-        card(outputs, name, sha)
+        path = card(outputs, name, sha)
+        if name in target_excluded:
+            _exclude_corpus(path)
     for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
         for seed in SEEDS:
             kwargs = {"revision": revision_c} if (name == "C" and revision_c) else {}
@@ -235,6 +243,98 @@ def test_compare_table_refuses_a_pair_whose_models_were_read_in_different_settin
     root, _ = _ec_compare_root(tmp_path, revision_c="rev_v3")    # the report has no EC pair: ledger_compare drops the cell
     with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
         _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+
+
+# -- caveats and leak flags in every table kind -----------------------------------------------------------------
+
+CAVEAT_TASKS = {"ec": "EC test chains overlap the pretraining corpus.", "lba": "LBA chains overlap the pretraining corpus."}
+
+
+def _caveat_root(tmp_path, **kwargs):
+    root, outputs = _build(tmp_path, **kwargs)
+    ledger.annotate(root, {"model_key": "A", "task": "ec", "eval_split": "test"}, "caveat", "pretraining overlap (annotated for A)")
+    return root
+
+
+def _run_with_caveat_tasks(tmp_path, tables, root, **kwargs):
+    spec = _spec(tmp_path, tables, **{k: kwargs.pop(k) for k in ("groups", "known_gaps", "footnotes", "task_notes") if k in kwargs})
+    data = yaml.safe_load(spec.read_text())
+    data["caveat_tasks"] = CAVEAT_TASKS
+    spec.write_text(yaml.safe_dump(data))
+    out = tmp_path / "out"
+    return out, paper_tables.run(spec, out, root=root, **kwargs)
+
+
+def test_cells_table_marks_ledger_caveats_and_expected_missing_annotations(tmp_path):
+    root = _caveat_root(tmp_path)
+    out, manifest = _run_with_caveat_tasks(tmp_path, [PROBE_TABLE], root)
+    rows = {r["task"]: r for r in _rows(out / "probe.csv")}
+    assert rows["ec"]["base_caveat"] == "ledger+expected-missing"    # A is annotated, B is not
+    assert rows["ec"]["big_caveat"] == "expected-missing"            # C: known caveat task, current corpus, no annotation
+    assert rows["lba"]["base_caveat"] == "expected-missing" and rows["mn_bace"]["base_caveat"] == ""
+    tex = (out / "probe.tex").read_text()
+    assert paper_tables.TEX_CAVEAT_MARK in tex and paper_tables.TEX_EXPECTED_MARK in tex
+    assert "pretraining overlap (annotated for A)" in tex and "CAVEAT EXPECTED, ANNOTATION MISSING" in tex   # the texts are in the fragment
+    assert any("CAVEAT EXPECTED, ANNOTATION MISSING" in r["text"] for r in _rows(out / "caveats.csv"))
+    assert manifest["caveat_expected_annotation_missing"]
+    long = [r for r in _rows(out / "probe_long.csv") if r["task"] == "ec" and r["member"] == "C"]
+    assert long[0]["caveat_flag"] == "expected-missing" and long[0]["ledger_caveat"]
+
+
+def test_target_excluded_corpus_expects_no_caveat_but_shows_a_ledger_caveat(tmp_path):
+    root = _caveat_root(tmp_path, target_excluded=("C",))
+    out, _ = _run_with_caveat_tasks(tmp_path, [PROBE_TABLE], root)
+    rows = {r["task"]: r for r in _rows(out / "probe.csv")}
+    assert rows["ec"]["big_caveat"] == "" and rows["lba"]["big_caveat"] == ""     # C is target-excluded: nothing expected
+    assert rows["ec"]["base_caveat"] == "ledger+expected-missing"
+    assert "target-excluded corpus" in (out / "probe.tex").read_text()
+
+
+def test_range_rule_carries_the_caveat_flags(tmp_path):
+    root = _caveat_root(tmp_path)
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    out, _ = _run_with_caveat_tasks(tmp_path, [table], root)
+    rows = {r["task"]: r for r in _rows(out / "range_long.csv")}
+    assert rows["ec"]["caveat_cell"] == "ledger+expected-missing" and "A:ledger" in rows["ec"]["caveat_models"]
+    assert rows["mn_bace"]["caveat_cell"] == ""
+    summary = {r["domain"]: r for r in _rows(out / "range.csv")}
+    assert summary["all"]["cells_with_ledger_caveat"] == "1" and summary["all"]["cells_caveat_expected_annotation_missing"] == "2"
+    tex = (out / "range.tex").read_text()
+    assert "Caveat" in tex and "pretraining overlap (annotated for A)" in tex
+
+
+def test_compare_table_carries_the_caveat_flags(tmp_path):
+    root, _ = _ec_compare_root(tmp_path)
+    ledger.annotate(root, {"model_key": "A", "task": "ec", "eval_split": "test"}, "caveat", "pretraining overlap (annotated for A)")
+    ledger_compare.write_compare(root, "A", "C", n_boot=100)
+    out, _ = _run_with_caveat_tasks(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+    rows = [r for r in _rows(out / "cmp_long.csv") if r["task"] == "ec"]
+    assert rows and all(r["reference_caveat"] == "ledger" and r["candidate_caveat"] == "expected-missing" for r in rows)
+    summary = next(r for r in _rows(out / "cmp.csv") if r["domain"] == "protein")
+    assert int(summary["cells_with_ledger_caveat"]) == len(rows) and int(summary["cells_caveat_expected_annotation_missing"]) == len(rows)
+    assert "pretraining overlap (annotated for A)" in (out / "cmp.tex").read_text()
+
+
+def test_literature_table_carries_task_notes_and_caveat_flags(tmp_path):
+    root = _caveat_root(tmp_path)
+    (root / "literature").mkdir()
+    (root / "literature" / "literature.csv").write_text(LITERATURE_HEADER + "ec,Paper A,M1,fmax,test,all,0.80,,fraction,fine-tune,,,a.pdf,1,Table 1\n")
+    table = {"id": "lit", "kind": "literature", "ours": "base", "tasks": ["ec", "lba"]}
+    out, _ = _run_with_caveat_tasks(tmp_path, [table], root, footnotes={"lba": "LBA overlap note."}, task_notes={"lba": ["lba"]})
+    rows = {r["task"]: r for r in _rows(out / "lit.csv")}
+    assert rows["ec"]["ours_caveat"] == "ledger+expected-missing" and rows["lba"]["notes"] == "LBA overlap note."
+    tex = (out / "lit.tex").read_text()
+    assert "LBA overlap note." in tex and paper_tables.TEX_CAVEAT_MARK in tex
+
+
+def test_caveat_tasks_must_be_catalog_tasks(tmp_path):
+    root = _caveat_root(tmp_path)
+    spec = _spec(tmp_path, [PROBE_TABLE])
+    data = yaml.safe_load(spec.read_text())
+    data["caveat_tasks"] = {"no_such_task": "x"}
+    spec.write_text(yaml.safe_dump(data))
+    with pytest.raises(paper_tables.PaperTablesError, match="no_such_task"):
+        paper_tables.run(spec, tmp_path / "out", root=root)
 
 
 # -- provenance, determinism, read-only ------------------------------------------------------------------------
