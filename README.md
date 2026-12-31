@@ -46,8 +46,9 @@ block / atom masking  →  geometry-neutral graph view  →  molecular encoder
   codebase (Buterez et al.) and applied to atom nodes. `M` layers
   attend over graph edges within one molecule, `S` layers attend globally within a
   molecule; an optional terminal `P` (attention pooling) is not built by default because no
-  loss reads it. Default: 6 layers, width 256, 16 heads, **5.4 M parameters**,
-  FlashAttention variable-length kernels, bf16.
+  loss reads it. Default: 6 layers, width 256, 16 heads, **5.4 M parameters**
+  (5.06 M in the encoder that downstream tasks use, the rest in the three pretraining heads; the
+  `pretraining_config_scale_*` files widen the encoder to 15 M and 30 M), FlashAttention variable-length kernels, bf16.
 - **Shared fixed-slot layout.** Protein and RNA are padded to a fixed number of atom
   slots per block; padding is a dedicated virtual type `V`, so every block is a
   constant-size prediction target. Details: [data representation](Docs/data/DATA_REPRESENTATION.md).
@@ -71,7 +72,7 @@ block / atom masking  →  geometry-neutral graph view  →  molecular encoder
 | Protein | AlphaFold DB representatives (pLDDT-filtered) | 40k structures (32,034 train graphs) | 1,117,868 structures, hash split |
 | RNA | PDB/RNA 3D structures | 8,556 structures (6,833 train graphs) | full corpus, 12,869 structures, split by PDB entry |
 | Small molecules | [Uni-Mol](https://github.com/deepmodeling/Uni-Mol) 209M conformation set | 10 of 200 LMDB-derived chunks (686,908 train graphs) | chunks 0-197 train, 198 validation, 199 test |
-| Metabolites | [COCONUT](https://coconut.naturalproducts.net/) natural products | off | chunks 0-494 train, 495 validation, 496 test |
+| Metabolites | [COCONUT](https://coconut.naturalproducts.net/) natural products | off | full build (`make build-coconut`: 1,119 chunks, 5.56 M graphs, split by molecule into separate train, validation and test chunk directories); all train chunks, one validation and one test chunk |
 | QM9, LBA | adapters only | not used in pretraining | not used in pretraining |
 
 Datasets are **not** distributed with this repository. Download and preprocessing
@@ -157,8 +158,9 @@ Pretrained checkpoints are not published yet.
 ## Downstream evaluation
 
 [downstream/](downstream/README.md) evaluates a MIND checkpoint on frozen-encoder probes
-(linear and MLP heads), with a random-initialization control and ESM-2 / SaProt baselines.
-Tasks: EC, GO (MF, BP, CC), Fold, Reaction, LBA and 15 MoleculeNet tasks.
+(linear and MLP heads) and by fine-tuning, with a random-initialization control and ESM-2 / SaProt baselines.
+Tasks: EC, GO (MF, BP, CC), Fold, Reaction, secondary structure (Q3, Q8), thermostability, LBA, RNA structure
+ranking (RSR), 15 MoleculeNet tasks, 8 NPASS tasks and 2 RNA-ligand tasks.
 Two locations are set outside the code: `MIND_DATA_ROOT` for the downloaded and processed
 task data (default `<repo>/datasets`) and `MIND_RESULTS_ROOT` for the results ledger and reports
 (default `<repo>/results`). Set them, and the other machine-specific values (conda environment, model and Hugging
@@ -194,8 +196,11 @@ these are tracked in Git.
   generator.
 - The sampler is designed for one full pass over the data per epoch, but a known
   Lightning epoch-length issue can drop a fraction of a percent of the planned batches.
-- Pretraining results come from a single seed and a subset of the available graphs.
-- Metabolite (COCONUT) is enabled only in the three four-domain configs and `coconut_only`. QM9 has an adapter but no
+- Pretraining epochs are budgeted and do not visit every graph (see
+  [Epochs, batches and steps](Docs/training/TRAINING_GUIDE.md#epochs-batches-and-steps)), and the scaling workflow
+  documents a two-seed series, so results rest on one or two seeds per configuration.
+- Metabolite (COCONUT) is off in the three-domain configs and enabled in every four-domain config (including the
+  `pretraining_config_scale_*` files) and in `coconut_only`. QM9 has an adapter but no
   pretraining config (its data is unavailable).
 
 ## Repository layout
