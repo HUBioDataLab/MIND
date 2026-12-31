@@ -179,7 +179,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 #        DEST_PREFIX=<new prefix> CHUNK_SIZE=4000 WORKERS=32
 #   Optional: SPLIT_GROUP=pdb-entry (RNA), BUILD_ARGS="--no-split --chunks 0"
 #
-# Raw COCONUT 3D SDF (or the official zip) -> recorded, resumable stored-edge chunks
+# Raw COCONUT 3D SDF (or a zip that contains it) -> recorded, resumable stored-edge chunks
 # (data_loading/build_coconut.py): filters with per-reason counts, molecule-level
 # train/val/test, failures with ids, manifest, final completeness check. DEST_PREFIX must be
 # new (an interrupted run with identical settings resumes). Check later with
