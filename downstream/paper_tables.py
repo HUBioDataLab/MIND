@@ -529,8 +529,9 @@ def build_cells(ctx: Context, table: dict) -> dict:
 
 
 def expected_missing_text(ctx: Context, task: str) -> str:
-    return (f"CAVEAT EXPECTED, ANNOTATION MISSING in the ledger ({task}): {ctx.spec['caveat_tasks'][task]} "
-            "The ledger has no caveat annotation for this model and task; add one with `ledger annotate` or read the cell as caveated.")
+    """Caveat text of a known caveat task without a ledger annotation (tasks with the same description share one text)."""
+    return (f"CAVEAT EXPECTED, ANNOTATION MISSING in the ledger: {ctx.spec['caveat_tasks'][task]} "
+            "The ledger has no caveat annotation for the cell of this model; add one with `ledger annotate` or read the cell as caveated.")
 
 
 def register_expected_missing(ctx: Context, task: str) -> str:
