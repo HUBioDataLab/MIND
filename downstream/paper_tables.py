@@ -555,7 +555,7 @@ def caveat_lines(used: list) -> list:
 
 def corpus_lines(ctx: Context, columns: list) -> list:
     """One note line naming the pretraining corpus of every column, derived from the model cards."""
-    parts = [f"{ctx.spec['groups'][gid]['label']}: {CORPUS_TEXT[ctx.group_corpus(gid)]}" for gid in columns]
+    parts = [f"{ctx.label(gid)}: {CORPUS_TEXT[ctx.group_corpus(gid)]}" for gid in columns]
     return [rf"Pretraining corpus per column (from the model cards): {tex_escape('; '.join(parts))}.\\"]
 
 
