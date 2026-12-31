@@ -74,6 +74,7 @@ CAVEAT_FLAGS = ("ledger", "expected-missing")
 CORPUS_TEXT = {"current": "current corpus (no exclusion of downstream targets)",
                "target-excluded": "target-excluded corpus (downstream targets removed from pretraining)",
                "none": "no pretraining", "unknown": "corpus not recorded in the model card"}
+CORPUS_SHORT = {"current": "current", "target-excluded": "target-excluded", "none": "none", "unknown": "not recorded"}
 TEX_CAVEAT_MARK = r"\ensuremath{^{\ddagger}}"
 TEX_EXPECTED_MARK = r"\ensuremath{^{\ddagger?}}"
 TEX_PARTIAL_MARK = r"\ensuremath{^{*}}"
@@ -111,6 +112,9 @@ def load_spec(path: Path) -> dict:
         _require(isinstance(entry["members"], list) and entry["members"] and all(isinstance(m, str) for m in entry["members"]),
                  f"{path}: group {entry['id']!r}: members must be a non-empty list of ledger model keys")
         _require(len(set(entry["members"])) == len(entry["members"]), f"{path}: group {entry['id']!r} repeats a member")
+        _require(not re.search(r"\bclean\b", str(entry["label"]), re.IGNORECASE),
+                 f"{path}: group {entry['id']!r}: the label {entry['label']!r} says 'clean'; the corpus of a column is derived from the model cards "
+                 "(a target-excluded corpus is labelled 'target-excluded-corpus control', a current-corpus model is never called clean)")
         groups[entry["id"]] = {"init": "pretrained", **entry}
     _require(groups, f"{path}: no groups")
     spec["groups"] = groups
@@ -179,6 +183,8 @@ class Context:
         self.expected_missing: dict = {}   # (model, task) -> caveat id: known caveat task, no ledger annotation
         for task in spec["caveat_tasks"]:
             _require(task in self.catalog["tasks"], f"caveat_tasks names task {task!r} that is not in the catalog")
+        for gid in spec["groups"]:
+            self.group_corpus(gid)
 
     def sections(self, task: str) -> list:
         if task not in self._sections:
@@ -214,6 +220,19 @@ class Context:
         if not args:
             return "unknown"
         return "target-excluded" if "--corpus-exclusions" in args else "current"
+
+    def group_corpus(self, gid: str) -> str:
+        """Corpus of a column group; a group whose pretraining seeds were trained on different corpora cannot be averaged."""
+        corpora = sorted({self.corpus_of(m) for m in self.spec["groups"][gid]["members"]} - {"unknown"})   # a member without a card is a gap
+        _require(len(corpora) <= 1, f"group {gid!r} mixes corpora ({', '.join(corpora)}): the members cannot be averaged into one column")
+        return corpora[0] if corpora else "unknown"
+
+    def label(self, gid: str) -> str:
+        """Column label: the spec label, plus the derived tag of a target-excluded corpus."""
+        label = self.spec["groups"][gid]["label"]
+        if self.group_corpus(gid) == "target-excluded" and "target-excluded" not in label:
+            label += " (target-excluded-corpus control)"
+        return label
 
     def flags(self, model: str, task: str, caveats: list) -> list:
         """Caveat flags of one model cell: ``ledger`` (the ledger carries a caveat for the cell) or ``expected-missing`` (a known
@@ -445,7 +464,7 @@ def tex_table(columns: str, header: list, body: list, notes: list, footer: list)
 def build_cells(ctx: Context, table: dict) -> dict:
     notes, long_rows, wide_rows, tex_body = Notes(), [], [], []
     columns = table["columns"]
-    labels = [ctx.spec["groups"][g]["label"] for g in columns]
+    labels = [ctx.label(g) for g in columns]
     _require(set(table.get("setting_pins") or {}) <= set(ctx.tasks(table)), f"table {table['id']!r}: setting_pins names a task that is not in the table")
     wide_header = ["domain", "task", "protocol_id", "metric", "eval_split", "subset", "direction", "unit", "notes"]
     for gid in columns:
@@ -531,10 +550,7 @@ def caveat_lines(used: list) -> list:
 
 def corpus_lines(ctx: Context, columns: list) -> list:
     """One note line naming the pretraining corpus of every column, derived from the model cards."""
-    parts = []
-    for gid in columns:
-        corpora = sorted({ctx.corpus_of(m) for m in ctx.spec["groups"][gid]["members"]})
-        parts.append(f"{ctx.spec['groups'][gid]['label']}: " + "/".join(CORPUS_TEXT[c] for c in corpora))
+    parts = [f"{ctx.spec['groups'][gid]['label']}: {CORPUS_TEXT[ctx.group_corpus(gid)]}" for gid in columns]
     return [rf"Pretraining corpus per column (from the model cards): {tex_escape('; '.join(parts))}.\\"]
 
 
@@ -810,8 +826,8 @@ def build_compare(ctx: Context, table: dict) -> dict:
             flagged = [sum(v for (dom, kind_), v in flag_counts[(rg, rm, cg, cm)].items() if kind_ == kind and (domain == "all" or dom == domain))
                        for kind in CAVEAT_FLAGS]
             wide_rows.append([rg, rm, cg, cm, domain, sum(sel.values())] + [sel[d] for d in DECISIONS + ("no decision",)] + flagged)
-            name = (f"{ctx.spec['groups'][cg]['label']} (seed {ctx.models.get(cm, {}).get('train_seed', '?')}) vs "
-                    f"{ctx.spec['groups'][rg]['label']} (seed {ctx.models.get(rm, {}).get('train_seed', '?')})")
+            name = (f"{ctx.label(cg)} (seed {ctx.models.get(cm, {}).get('train_seed', '?')}) vs "
+                    f"{ctx.label(rg)} (seed {ctx.models.get(rm, {}).get('train_seed', '?')})")
             tex_body.append([tex_escape(name), DOMAIN_LABEL.get(domain, "All"), str(sum(sel.values()))] + [str(sel[d]) for d in DECISIONS + ("no decision",)]
                             + [str(x) for x in flagged])
     boot = "; ".join(f"{n} resamples, RNG seed {s}" for n, s in sorted(boot_info))
@@ -893,7 +909,7 @@ def peak_lr(record: dict) -> str:
 
 def build_models(ctx: Context, table: dict) -> dict:
     header = ["group", "label", "init", "model_key", "pretrain_seed", "encoder_params", "epoch", "global_step", "peak_lr", "domains",
-              "selection_rule", "train_commit", "sha256"]
+              "corpus", "selection_rule", "train_commit", "sha256"]
     rows, tex_body = [], []
     for gid in table["columns"]:
         group = ctx.spec["groups"][gid]
@@ -901,21 +917,23 @@ def build_models(ctx: Context, table: dict) -> dict:
             record = ctx.models.get(model) or ctx.models.get(model.removesuffix(ledger.RANDOM_INIT_ID_SUFFIX) if group["init"] == "random_init" else "")
             if record is None:
                 ctx.add_gap(table["id"], gid, model, "*", "model card", "MISSING:model-not-in-ledger (no model card in models.jsonl)")
-                rows.append([gid, group["label"], group["init"], model] + [""] * 9)
+                rows.append([gid, ctx.label(gid), group["init"], model] + [""] * 10)
                 continue
             counts = record.get("param_counts") or {}
             commits = record.get("train_git_commits") or []
-            rows.append([gid, group["label"], group["init"], model, record.get("train_seed", ""), counts.get("downstream_encoder", ""),
+            rows.append([gid, ctx.label(gid), group["init"], model, record.get("train_seed", ""), counts.get("downstream_encoder", ""),
                          record.get("epoch", ""), record.get("global_step", ""), peak_lr(record), "+".join(record.get("domains") or []),
-                         record.get("selection_rule", ""), commits[0] if commits else "", record["sha256"]])
+                         ctx.corpus_of(model), record.get("selection_rule", ""), commits[0] if commits else "", record["sha256"]])
             params = counts.get("downstream_encoder")
-            tex_body.append([tex_escape(group["label"]), tex_escape(group["init"]), str(record.get("train_seed", "")),
-                             f"{params / 1e6:.1f}M" if params else "", str((record.get("epoch") or 0) + 1), tex_escape(peak_lr(record))])
+            tex_body.append([tex_escape(ctx.label(gid)), tex_escape(group["init"]), str(record.get("train_seed", "")),
+                             f"{params / 1e6:.1f}M" if params else "", str((record.get("epoch") or 0) + 1), tex_escape(peak_lr(record)),
+                             tex_escape(CORPUS_SHORT[ctx.corpus_of(model)])])
     notes = [rf"{tex_escape(t)}\\" for t in (
         "Epochs = completed epochs of the evaluated checkpoint; peak learning rate as recorded in the training arguments of the model card. "
         "Configurations may differ in more than size (learning rate, width); this table lists what the cards record.",)]
     return {"wide": [header] + rows, "long": None,
-            "tex": tex_table("llrrrr", ["Model", "Init", "Seed", "Encoder params", "Epochs", "Peak LR"], tex_body, notes, []), "n_cells": len(rows)}
+            "tex": tex_table("llrrrrl", ["Model", "Init", "Seed", "Encoder params", "Epochs", "Peak LR", "Corpus"], tex_body, notes, []),
+            "n_cells": len(rows)}
 
 
 BUILDERS = {"cells": build_cells, "range_rule": build_range_rule, "compare": build_compare, "literature": build_literature, "models": build_models}

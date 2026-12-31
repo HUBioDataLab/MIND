@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 
 import numpy as np
 import pytest
@@ -348,6 +349,37 @@ def test_caveat_tasks_must_be_catalog_tasks(tmp_path):
     spec.write_text(yaml.safe_dump(data))
     with pytest.raises(paper_tables.PaperTablesError, match="no_such_task"):
         paper_tables.run(spec, tmp_path / "out", root=root)
+
+
+# -- corpus labels are derived from the model cards ---------------------------------------------------------------
+
+def _all_output_text(out):
+    return "\n".join(path.read_text() for path in sorted(out.iterdir()) if path.is_file())
+
+
+def test_the_corpus_of_a_column_comes_from_the_model_cards_and_the_word_clean_is_never_written(tmp_path):
+    root, _ = _build(tmp_path, target_excluded=("C",))
+    models = {"id": "models", "kind": "models", "columns": ["base", "big"]}
+    out, _ = _run(tmp_path, [PROBE_TABLE, models], root)
+    corpus = {r["model_key"]: r["corpus"] for r in _rows(out / "models.csv")}
+    assert corpus == {"A": "current", "B": "current", "C": "target-excluded"}
+    header = [l for l in (out / "probe.tex").read_text().splitlines() if l.startswith("Task")][0]
+    assert "target-excluded-corpus control" in header and "Base" in header
+    assert "target-excluded-corpus control" not in header.split("&")[2]            # the current-corpus column carries no such tag
+    assert not re.search(r"\bclean\b", _all_output_text(out), re.IGNORECASE)
+
+
+def test_a_group_label_that_says_clean_is_refused(tmp_path):
+    root, _ = _build(tmp_path)
+    groups = [{"id": "base", "label": "Base", "members": ["A", "B"]}, {"id": "big", "label": "Big clean corpus", "members": ["C"]}]
+    with pytest.raises(paper_tables.PaperTablesError, match="clean"):
+        _run(tmp_path, [PROBE_TABLE], root, groups=groups)
+
+
+def test_a_group_must_not_mix_corpora(tmp_path):
+    root, _ = _build(tmp_path, target_excluded=("B",))
+    with pytest.raises(paper_tables.PaperTablesError, match="mixes corpora"):
+        _run(tmp_path, [PROBE_TABLE], root)
 
 
 # -- fine-tune settings and pins ----------------------------------------------------------------------------------
