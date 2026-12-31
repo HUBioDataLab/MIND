@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 
 import numpy as np
 import pytest
@@ -21,10 +22,18 @@ ROC = {"A": 0.50, "B": 0.60, "C": 0.55}
 RMSE = {"A": 1.0, "B": 1.2, "C": 1.5}
 
 
-def _build(tmp_path, *, with_roc_for_c=True, revision_c=None):
+def _exclude_corpus(card_path):
+    record = json.loads(card_path.read_text())
+    record["wandb_runs"]["x"]["args"] += ["--corpus-exclusions", "/lists/clean_v3.json"]
+    card_path.write_text(json.dumps(record))
+
+
+def _build(tmp_path, *, with_roc_for_c=True, revision_c=None, target_excluded=()):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
-        card(outputs, name, sha)
+        path = card(outputs, name, sha)
+        if name in target_excluded:
+            _exclude_corpus(path)
     for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
         for seed in SEEDS:
             kwargs = {"revision": revision_c} if (name == "C" and revision_c) else {}
@@ -44,6 +53,17 @@ def _spec(tmp_path, tables, *, groups=None, known_gaps=None, footnotes=None, tas
     path = tmp_path / "spec.yaml"
     path.write_text(yaml.safe_dump(spec))
     return path
+
+
+def _patch_state(monkeypatch, mutate):
+    """Run ``mutate(state)`` on the ledger state every time the generator loads it (the ledger files stay untouched)."""
+    real = ledger_report.load_state
+
+    def load(root):
+        state = real(root)
+        mutate(state)
+        return state
+    monkeypatch.setattr(ledger_report, "load_state", load)
 
 
 def _rows(path):
@@ -97,6 +117,44 @@ def test_latex_table_marks_single_seed_columns_and_notes(tmp_path):
 
 def manifest_ledger_sha(out):
     return json.loads((out / "manifest.json").read_text())["ledger"]["sha256"]
+
+
+# -- regression tests for mutations of the generator that earlier passed the suite ---------------------------------
+
+def test_bold_marks_the_best_column_in_the_direction_of_the_metric(tmp_path):
+    root, _ = _build(tmp_path)
+    table = {**PROBE_TABLE, "bold_best": ["base", "big"]}
+    out, _ = _run(tmp_path, [table], root)
+    lines = {l.split(" & ")[0]: l for l in (out / "probe.tex").read_text().splitlines() if " & " in l}
+    ec, lba = lines["ec"].split(" & "), lines["lba"].split(" & ")
+    assert r"\textbf{" not in ec[2] and r"\textbf{0.700}" in ec[3]                  # higher is better: the large model
+    assert r"\textbf{1.100" in lba[2] and r"\textbf{" not in lba[3]                 # lower is better (rmse): the base model
+
+
+def test_a_table_pooling_selects_one_of_several_poolings_of_a_model(tmp_path):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
+        card(outputs, name, sha)
+        for seed in SEEDS:
+            write_probe(outputs, ec_metrics(name, seed, FMAX[name]), sha=sha)
+            if name == "A":
+                write_probe(outputs, ec_metrics(name, seed, 0.10, pooling="max_atoms"), sha=sha)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    table = {**PROBE_TABLE, "tasks": ["ec"]}
+    with pytest.raises(paper_tables.PaperTablesError, match="AMBIGUOUS"):
+        _run(tmp_path, [table], root)
+    out, _ = _run(tmp_path, [{**table, "pooling": "mean_atoms"}], root)
+    assert float(_rows(out / "probe.csv")[0]["base_mean"]) == pytest.approx(0.55)      # mean(0.5, 0.6): the max_atoms rows are not mixed in
+
+
+def test_ledger_caveats_reach_the_long_table_and_the_caveat_register(tmp_path):
+    root, _ = _build(tmp_path)
+    ledger.annotate(root, {"model_key": "C", "task": "lba", "eval_split": "test"}, "caveat", "chains overlap")
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    row = next(r for r in _rows(out / "probe_long.csv") if r["task"] == "lba" and r["member"] == "C")
+    assert row["caveat_flag"] == "ledger" and row["ledger_caveat"]
+    assert [r["text"] for r in _rows(out / "caveats.csv")] == ["chains overlap"]
+    assert paper_tables.TEX_CAVEAT_MARK in (out / "probe.tex").read_text()
 
 
 # -- gaps are loud ---------------------------------------------------------------------------------------------
@@ -153,6 +211,327 @@ def test_rows_read_in_different_settings_are_not_put_side_by_side(tmp_path):
     root, _ = _build(tmp_path, revision_c="rev_v3")
     with pytest.raises(paper_tables.PaperTablesError, match="SETTING-DIFFERS"):
         _run(tmp_path, [PROBE_TABLE], root)
+
+
+def _undefine_probe_seeds(model, task, seeds=(1, 2)):
+    def mutate(state):
+        for row in state["rows"]:
+            if (row["model_key"], row["task"]) == (model, task) and row["run_seed"] in seeds and row["metric"] == "fmax" \
+                    and row["eval_split"] == "test":
+                row["value"], row["undefined_reason"] = None, "undefined in this seed"
+    return mutate
+
+
+def test_a_cell_with_an_undefined_probe_seed_is_a_gap_not_a_complete_mean(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    with pytest.raises(paper_tables.PaperTablesError, match=r"ec.*UNDEFINED-SEEDS"):
+        _run(tmp_path, [PROBE_TABLE], root)
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, allow_gaps=True)
+    ec = next(r for r in _rows(out / "probe.csv") if r["task"] == "ec")
+    assert ec["big_status"] == "partial"                      # the mean of the one defined seed is marked, never "complete"
+    assert (out / "probe.tex").read_text().count(r"\ensuremath{^{*}}") >= 1
+    assert any("UNDEFINED-SEEDS" in g["category"] for g in _rows(out / "gaps.csv"))
+    assert manifest["complete"] is False
+
+
+def test_a_known_gap_declares_an_absent_cell_only_not_a_partial_or_undefined_one(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    gap = {"group": "big", "task": "ec", "reason": "Not run for the large model."}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"UNDEFINED-SEEDS"):
+        _run(tmp_path, [PROBE_TABLE], root, known_gaps=[gap])     # the declared reason says "not run", the cell has data: still an error
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, known_gaps=[{**gap, "reason": "Two of three probe seeds undefined.", "category": "UNDEFINED-SEEDS"}])
+    assert manifest["complete"] is True
+    gaps = _rows(out / "gaps.csv")
+    assert gaps[0]["declared"] == "True" and gaps[0]["reason"] == "Two of three probe seeds undefined."
+    assert "Two of three probe seeds undefined." in (out / "probe.tex").read_text() and "Not run" not in (out / "probe.tex").read_text()
+
+
+def test_range_rule_does_not_count_a_cell_with_an_undefined_probe_seed(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"ec.*range rule"):
+        _run(tmp_path, [table], root)
+
+
+def _build_with_c_pooling(tmp_path, pooling):
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    for name, sha in (("A", SHA_A), ("B", SHA_B), ("C", SHA_C)):
+        card(outputs, name, sha)
+        for seed in SEEDS:
+            write_probe(outputs, ec_metrics(name, seed, FMAX[name], **({"pooling": pooling} if name == "C" else {})), sha=sha)
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    return root
+
+
+def test_range_rule_refuses_models_read_in_different_settings(tmp_path):
+    root, _ = _build(tmp_path, revision_c="rev_v3")        # the candidate's EC rows come from another data revision
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base", "protocol_family": "frozen_probe"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [table], root)
+
+
+def test_range_rule_and_cells_refuse_models_read_with_different_poolings(tmp_path):
+    root = _build_with_c_pooling(tmp_path, "max_atoms")
+    range_table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [range_table], root)
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [{**PROBE_TABLE, "tasks": ["ec"]}], root)
+
+
+def test_a_range_cell_in_two_settings_is_a_gap_row_not_a_verdict(tmp_path):
+    root, _ = _build(tmp_path, revision_c="rev_v3")
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    out, manifest = _run(tmp_path, [table], root, allow_gaps=True)
+    rows = {(r["task"], r["protocol_id"]): r for r in _rows(out / "range_long.csv")}
+    assert rows[("ec", "mlp_probe")]["status"] == "gap" and rows[("ec", "mlp_probe")]["verdict"] == ""
+    assert manifest["n_undeclared_gaps"] >= 1
+
+
+def test_compare_table_refuses_a_pair_whose_models_were_read_in_different_settings(tmp_path):
+    root, _ = _ec_compare_root(tmp_path, revision_c="rev_v3")    # the report has no EC pair: ledger_compare drops the cell
+    with pytest.raises(paper_tables.PaperTablesError, match=r"SETTING-DIFFERS"):
+        _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+
+
+# -- caveats and leak flags in every table kind -----------------------------------------------------------------
+
+CAVEAT_TASKS = {"ec": "EC test chains overlap the pretraining corpus.", "lba": "LBA chains overlap the pretraining corpus."}
+
+
+def _caveat_root(tmp_path, **kwargs):
+    root, outputs = _build(tmp_path, **kwargs)
+    ledger.annotate(root, {"model_key": "A", "task": "ec", "eval_split": "test"}, "caveat", "pretraining overlap (annotated for A)")
+    return root
+
+
+def _run_with_caveat_tasks(tmp_path, tables, root, **kwargs):
+    spec = _spec(tmp_path, tables, **{k: kwargs.pop(k) for k in ("groups", "known_gaps", "footnotes", "task_notes") if k in kwargs})
+    data = yaml.safe_load(spec.read_text())
+    data["caveat_tasks"] = CAVEAT_TASKS
+    spec.write_text(yaml.safe_dump(data))
+    out = tmp_path / "out"
+    return out, paper_tables.run(spec, out, root=root, **kwargs)
+
+
+def test_cells_table_marks_ledger_caveats_and_expected_missing_annotations(tmp_path):
+    root = _caveat_root(tmp_path)
+    out, manifest = _run_with_caveat_tasks(tmp_path, [PROBE_TABLE], root)
+    rows = {r["task"]: r for r in _rows(out / "probe.csv")}
+    assert rows["ec"]["base_caveat"] == "ledger+expected-missing"    # A is annotated, B is not
+    assert rows["ec"]["big_caveat"] == "expected-missing"            # C: known caveat task, current corpus, no annotation
+    assert rows["lba"]["base_caveat"] == "expected-missing" and rows["mn_bace"]["base_caveat"] == ""
+    tex = (out / "probe.tex").read_text()
+    assert paper_tables.TEX_CAVEAT_MARK in tex and paper_tables.TEX_EXPECTED_MARK in tex
+    assert "pretraining overlap (annotated for A)" in tex and "CAVEAT EXPECTED, ANNOTATION MISSING" in tex   # the texts are in the fragment
+    assert any("CAVEAT EXPECTED, ANNOTATION MISSING" in r["text"] for r in _rows(out / "caveats.csv"))
+    assert manifest["caveat_expected_annotation_missing"]
+    long = [r for r in _rows(out / "probe_long.csv") if r["task"] == "ec" and r["member"] == "C"]
+    assert long[0]["caveat_flag"] == "expected-missing" and long[0]["ledger_caveat"]
+
+
+def test_target_excluded_corpus_expects_no_caveat_but_shows_a_ledger_caveat(tmp_path):
+    root = _caveat_root(tmp_path, target_excluded=("C",))
+    out, _ = _run_with_caveat_tasks(tmp_path, [PROBE_TABLE], root)
+    rows = {r["task"]: r for r in _rows(out / "probe.csv")}
+    assert rows["ec"]["big_caveat"] == "" and rows["lba"]["big_caveat"] == ""     # C is target-excluded: nothing expected
+    assert rows["ec"]["base_caveat"] == "ledger+expected-missing"
+    assert "target-excluded corpus" in (out / "probe.tex").read_text()
+
+
+def test_range_rule_carries_the_caveat_flags(tmp_path):
+    root = _caveat_root(tmp_path)
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    out, _ = _run_with_caveat_tasks(tmp_path, [table], root)
+    rows = {r["task"]: r for r in _rows(out / "range_long.csv")}
+    assert rows["ec"]["caveat_cell"] == "ledger+expected-missing" and "A:ledger" in rows["ec"]["caveat_models"]
+    assert rows["mn_bace"]["caveat_cell"] == ""
+    summary = {r["domain"]: r for r in _rows(out / "range.csv")}
+    assert summary["all"]["cells_with_ledger_caveat"] == "1" and summary["all"]["cells_caveat_expected_annotation_missing"] == "2"
+    tex = (out / "range.tex").read_text()
+    assert "Caveat" in tex and "pretraining overlap (annotated for A)" in tex
+
+
+def test_compare_table_carries_the_caveat_flags(tmp_path):
+    root, _ = _ec_compare_root(tmp_path)
+    ledger.annotate(root, {"model_key": "A", "task": "ec", "eval_split": "test"}, "caveat", "pretraining overlap (annotated for A)")
+    ledger_compare.write_compare(root, "A", "C", n_boot=100)
+    out, _ = _run_with_caveat_tasks(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+    rows = [r for r in _rows(out / "cmp_long.csv") if r["task"] == "ec"]
+    assert rows and all(r["reference_caveat"] == "ledger" and r["candidate_caveat"] == "expected-missing" for r in rows)
+    summary = next(r for r in _rows(out / "cmp.csv") if r["domain"] == "protein")
+    assert int(summary["cells_with_ledger_caveat"]) == len(rows) and int(summary["cells_caveat_expected_annotation_missing"]) == len(rows)
+    assert "pretraining overlap (annotated for A)" in (out / "cmp.tex").read_text()
+
+
+def test_literature_table_carries_task_notes_and_caveat_flags(tmp_path):
+    root = _caveat_root(tmp_path)
+    (root / "literature").mkdir()
+    (root / "literature" / "literature.csv").write_text(LITERATURE_HEADER + "ec,Paper A,M1,fmax,test,all,0.80,,fraction,fine-tune,,,a.pdf,1,Table 1\n")
+    table = {"id": "lit", "kind": "literature", "ours": "base", "tasks": ["ec", "lba"]}
+    out, _ = _run_with_caveat_tasks(tmp_path, [table], root, footnotes={"lba": "LBA overlap note."}, task_notes={"lba": ["lba"]})
+    rows = {r["task"]: r for r in _rows(out / "lit.csv")}
+    assert rows["ec"]["ours_caveat"] == "ledger+expected-missing" and rows["lba"]["notes"] == "LBA overlap note."
+    tex = (out / "lit.tex").read_text()
+    assert "LBA overlap note." in tex and paper_tables.TEX_CAVEAT_MARK in tex
+
+
+def test_caveat_tasks_must_be_catalog_tasks(tmp_path):
+    root = _caveat_root(tmp_path)
+    spec = _spec(tmp_path, [PROBE_TABLE])
+    data = yaml.safe_load(spec.read_text())
+    data["caveat_tasks"] = {"no_such_task": "x"}
+    spec.write_text(yaml.safe_dump(data))
+    with pytest.raises(paper_tables.PaperTablesError, match="no_such_task"):
+        paper_tables.run(spec, tmp_path / "out", root=root)
+
+
+# -- draft marks, output folder, manifest inputs -----------------------------------------------------------------
+
+def test_allow_gaps_marks_the_draft_visibly_in_every_table_and_the_manifest(tmp_path):
+    root, _ = _build(tmp_path, with_roc_for_c=False)
+    out, manifest = _run(tmp_path, [PROBE_TABLE, {"id": "models", "kind": "models", "columns": ["base", "big"]}], root, allow_gaps=True)
+    for name in ("probe.tex", "models.tex"):
+        visible = [l for l in (out / name).read_text().splitlines() if not l.startswith("%")]
+        assert any("DRAFT" in l and "INCOMPLETE" in l for l in visible), name         # in the table itself, not in a TeX comment
+    assert manifest["draft"] is True and manifest["allow_gaps"] is True and "DRAFT_INCOMPLETE.txt" in manifest["outputs"]
+    assert "mn_bace" in (out / "DRAFT_INCOMPLETE.txt").read_text()
+
+
+def test_a_complete_run_with_allow_gaps_is_not_marked_as_a_draft(tmp_path):
+    root, _ = _build(tmp_path)
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, allow_gaps=True)
+    assert manifest["draft"] is False and manifest["allow_gaps"] is True
+    assert "DRAFT" not in (out / "probe.tex").read_text() and not (out / "DRAFT_INCOMPLETE.txt").exists()
+
+
+def test_a_rerun_removes_the_files_of_the_previous_run_and_refuses_foreign_files(tmp_path):
+    root, _ = _build(tmp_path)
+    spec = _spec(tmp_path, [PROBE_TABLE, {"id": "models", "kind": "models", "columns": ["base", "big"]}])
+    out = tmp_path / "out"
+    paper_tables.run(spec, out, root=root)
+    assert (out / "models.tex").exists()
+    spec = _spec(tmp_path, [PROBE_TABLE])                      # the table "models" leaves the spec
+    paper_tables.run(spec, out, root=root)
+    assert not (out / "models.tex").exists() and not (out / "models.csv").exists()
+    (out / "notes_by_hand.tex").write_text("stale")
+    with pytest.raises(paper_tables.PaperTablesError, match="notes_by_hand.tex"):
+        paper_tables.run(spec, out, root=root)
+    assert (out / "notes_by_hand.tex").read_text() == "stale"
+
+
+def test_a_failed_run_leaves_an_existing_output_folder_untouched(tmp_path):
+    root, _ = _build(tmp_path)
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(paper_tables.PaperTablesError):
+        paper_tables.run(_spec(tmp_path, [PROBE_TABLE], groups=[{"id": "base", "label": "Base", "members": ["A", "NOPE"]},
+                                                                {"id": "big", "label": "Big", "members": ["C"]}]), out, root=root)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+def test_an_unknown_table_id_in_the_selection_is_an_error(tmp_path):
+    root, _ = _build(tmp_path)
+    with pytest.raises(paper_tables.PaperTablesError, match="typo"):
+        _run(tmp_path, [PROBE_TABLE], root, only=["probe", "typo"])
+
+
+def test_manifest_hashes_the_scope_and_comparison_files_the_cell_status_depends_on(tmp_path):
+    root, _ = _build(tmp_path)
+    reason = sorted(ledger.load_catalog()["scope_reasons"])[0]
+    (root / "planned_scope.yaml").write_text(yaml.safe_dump({"schema_version": 1, "planned_out_of_scope": [
+        {"model": "C", "protocol_family": "frozen_probe", "tasks": ["mn_bace"], "reason": reason}]}))
+    (root / "comparisons.yaml").write_text(yaml.safe_dump({"summary_models": ["A", "B", "C"]}))
+    _, manifest = _run(tmp_path, [PROBE_TABLE], root)
+    assert manifest["inputs"]["planned_scope.yaml"] == hashlib.sha256((root / "planned_scope.yaml").read_bytes()).hexdigest()
+    assert manifest["inputs"]["comparisons.yaml"] == hashlib.sha256((root / "comparisons.yaml").read_bytes()).hexdigest()
+
+
+# -- corpus labels are derived from the model cards ---------------------------------------------------------------
+
+def _all_output_text(out):
+    return "\n".join(path.read_text() for path in sorted(out.iterdir()) if path.is_file())
+
+
+def test_the_corpus_of_a_column_comes_from_the_model_cards_and_the_word_clean_is_never_written(tmp_path):
+    root, _ = _build(tmp_path, target_excluded=("C",))
+    models = {"id": "models", "kind": "models", "columns": ["base", "big"]}
+    out, _ = _run(tmp_path, [PROBE_TABLE, models], root)
+    corpus = {r["model_key"]: r["corpus"] for r in _rows(out / "models.csv")}
+    assert corpus == {"A": "current", "B": "current", "C": "target-excluded"}
+    header = [l for l in (out / "probe.tex").read_text().splitlines() if l.startswith("Task")][0]
+    assert "target-excluded-corpus control" in header and "Base" in header
+    assert "target-excluded-corpus control" not in header.split("&")[2]            # the current-corpus column carries no such tag
+    assert not re.search(r"\bclean\b", _all_output_text(out), re.IGNORECASE)
+
+
+def test_a_group_label_that_says_clean_is_refused(tmp_path):
+    root, _ = _build(tmp_path)
+    groups = [{"id": "base", "label": "Base", "members": ["A", "B"]}, {"id": "big", "label": "Big clean corpus", "members": ["C"]}]
+    with pytest.raises(paper_tables.PaperTablesError, match="clean"):
+        _run(tmp_path, [PROBE_TABLE], root, groups=groups)
+
+
+def test_a_group_must_not_mix_corpora(tmp_path):
+    root, _ = _build(tmp_path, target_excluded=("B",))
+    with pytest.raises(paper_tables.PaperTablesError, match="mixes corpora"):
+        _run(tmp_path, [PROBE_TABLE], root)
+
+
+# -- fine-tune settings and pins ----------------------------------------------------------------------------------
+
+def _finetune_ledger(tmp_path):
+    """Model A fine-tuned in three settings (selection unrecorded), its random-init control in a fourth one."""
+    from ledger_helpers import write_finetune
+    root, outputs = tmp_path / "results", tmp_path / "outputs"
+    card(outputs, "A", SHA_A)
+    for epochs, value in ((50, 0.537), (60, 0.589), (70, 0.637)):
+        for seed in SEEDS:
+            out = write_finetune(outputs, ec_metrics("A", seed, value, protocol="finetune"))
+            config = json.loads((out / "config.json").read_text())
+            config["finetune"]["epochs"] = epochs
+            (out / "config.json").write_text(json.dumps(config))
+        ledger.ingest(root, outputs_root=outputs, command="test")
+    for seed in SEEDS:
+        out = write_finetune(outputs, ec_metrics("A.random_init", seed, 0.140, protocol="finetune"), random_init=True, init_fingerprint="9" * 64)
+        config = json.loads((out / "config.json").read_text())
+        config["finetune"]["epochs"] = 80
+        (out / "config.json").write_text(json.dumps(config))
+    ledger.ingest(root, outputs_root=outputs, command="test")
+    hashes = {}
+    for row in ledger.read_records(root, "measurements"):
+        if row["protocol_family"] == "finetune" and row["task"] == "ec" and row["metric"] == "fmax" and row["eval_split"] == "test":
+            hashes[(row["model_key"], row["value"])] = row["protocol_settings_sha256"]
+    return root, hashes
+
+
+FT_GROUPS = [{"id": "ft", "label": "Fine-tuned", "members": ["A"]},
+             {"id": "ri", "label": "Random init", "init": "random_init", "members": ["A.random_init"]}]
+
+
+def test_a_setting_pin_labels_the_cell_and_does_not_drop_a_column_in_another_setting(tmp_path):
+    root, hashes = _finetune_ledger(tmp_path)
+    pin = hashes[("A", 0.637)][:10]
+    table = {"id": "ft", "kind": "cells", "protocol_family": "finetune", "columns": ["ft", "ri"], "tasks": ["ec"], "setting_pins": {"ec": pin}}
+    out, manifest = _run(tmp_path, [table], root, groups=FT_GROUPS)
+    row = _rows(out / "ft.csv")[0]
+    assert float(row["ft_mean"]) == pytest.approx(0.637) and row["ft_status"] == "complete"
+    assert pin in row["ft_setting_note"] and hashes[("A", 0.537)][:10] in row["ft_setting_note"] and hashes[("A", 0.589)][:10] in row["ft_setting_note"]
+    assert "0.537" in row["ft_setting_note"] and "0.589" in row["ft_setting_note"]      # the other settings are shown, not hidden
+    assert float(row["ri_mean"]) == pytest.approx(0.140) and row["ri_status"] == "complete"
+    assert hashes[("A.random_init", 0.14)][:10] in row["ri_setting_note"] and pin in row["ri_setting_note"]
+    assert manifest["n_gaps"] == 0 and "other-pooling" not in (out / "gaps.csv").read_text()
+    assert hashes[("A.random_init", 0.14)][:10] in (out / "ft.tex").read_text()
+
+
+def test_a_pin_that_matches_nothing_of_a_model_with_several_settings_names_the_real_reason(tmp_path):
+    root, hashes = _finetune_ledger(tmp_path)
+    table = {"id": "ft", "kind": "cells", "protocol_family": "finetune", "columns": ["ft"], "tasks": ["ec"], "setting_pins": {"ec": "ffffffffff"}}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"AMBIGUOUS"):
+        _run(tmp_path, [table], root, groups=FT_GROUPS)
 
 
 # -- provenance, determinism, read-only ------------------------------------------------------------------------
@@ -221,7 +600,7 @@ def test_verdict_ties_count_as_inside():
 
 # -- compare reports -------------------------------------------------------------------------------------------
 
-def _ec_compare_root(tmp_path):
+def _ec_compare_root(tmp_path, revision_c=None):
     root, outputs = tmp_path / "results", tmp_path / "outputs"
     card(outputs, "A", SHA_A)
     card(outputs, "C", SHA_C)
@@ -233,7 +612,7 @@ def _ec_compare_root(tmp_path):
             metrics = ec_metrics(name, seed, 0.5)
             block = evaluate(predictions["test_labels"], predictions["test_scores"])
             metrics["test"], metrics["val"] = {"all": block}, block
-            write_probe(outputs, metrics, sha=sha, predictions=predictions)
+            write_probe(outputs, metrics, sha=sha, predictions=predictions, **({"revision": revision_c} if name == "C" and revision_c else {}))
     ledger.ingest(root, outputs_root=outputs, command="test")
     ledger_compare.write_compare(root, "A", "C", n_boot=100)
     return root, outputs
@@ -268,6 +647,14 @@ def test_compare_report_survives_rows_of_other_models_but_not_of_its_pair(tmp_pa
     ledger.ingest(root, outputs_root=outputs, command="test")
     with pytest.raises(paper_tables.PaperTablesError, match="STALE compare report"):
         _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+
+
+def test_compare_table_counts_only_the_primary_cell_of_each_task(tmp_path):
+    root, _ = _ec_compare_root(tmp_path)
+    report = list(csv.DictReader(open(root / "reports" / "compare" / "A__vs__C.csv", newline="")))
+    assert {r["metric"] for r in report if r["task"] == "ec"} > {"fmax"}               # the report carries more than the primary metric
+    out, _ = _run(tmp_path, [COMPARE_TABLE], root, groups=COMPARE_GROUPS)
+    assert {r["metric"] for r in _rows(out / "cmp_long.csv") if r["task"] == "ec"} == {"fmax"}
 
 
 def test_missing_compare_report_is_a_gap(tmp_path):
@@ -319,6 +706,8 @@ def test_models_table_falls_back_to_the_card_of_a_random_init_control(tmp_path):
     (lambda s: s["tables"][0].update(kind="pie"), "kind must be one of"),
     (lambda s: s.update(task_notes={"ec": ["missing_note"]}), "not defined"),
     (lambda s: s.update(known_gaps=[{"group": "base"}]), "needs a reason"),
+    (lambda s: s.update(known_gaps=[{"group": "base", "reason": "r", "category": 5}]), "category"),
+    (lambda s: s.update(caveat_tasks=["ec"]), "caveat_tasks"),
     (lambda s: s.update(schema_version=2), "schema_version"),
     (lambda s: s.update(extra=1), "unknown top-level keys"),
 ])
