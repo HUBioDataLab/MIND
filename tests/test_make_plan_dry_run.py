@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -226,10 +227,26 @@ def _run(target, case_, sandbox, plan, extra=()):
     # a later assignment wins: a refusal case replaces one argument of the base case
     result = subprocess.run(["make", "-f", str(MAKEFILE), target, *args, *extra, f"LOG_MONTH_DIR={work / 'logs'}",
                              *(["PLAN=1"] if plan else [])], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
-    import time
-    time.sleep(0.2)  # a backgrounded stub records a moment after make returns
-    calls = record.read_text().splitlines() if record.exists() else []
-    return result, [tuple(c.split("|", 2)) for c in calls]
+    return result, _read_calls(record, case_["plan_markers"], wait_for_launch=not plan)
+
+
+def _read_calls(record, markers, wait_for_launch, timeout=10.0):
+    """The recorded stub calls. A backgrounded stub records a moment after make returns. Without PLAN=1 poll (up to
+    ``timeout``) until a complete launcher call is on disk; the caller's assertion fails loudly if none ever came. With PLAN=1
+    no launch is expected, so only a short settle time is given (a late call cannot cause a false failure)."""
+    def read():
+        text = record.read_text() if record.exists() else ""
+        return [tuple(c.split("|", 2)) for c in text.splitlines()], text.endswith("\n")
+
+    if not wait_for_launch:
+        time.sleep(0.2)
+        return read()[0]
+    deadline = time.monotonic() + timeout
+    while True:
+        calls, complete = read()
+        if (complete and any(_is_launch(c, markers) for c in calls)) or time.monotonic() >= deadline:
+            return calls
+        time.sleep(0.05)
 
 
 def _is_launch(call, markers):

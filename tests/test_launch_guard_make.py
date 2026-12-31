@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -44,7 +45,20 @@ class MakeTrainGuardTest(unittest.TestCase):
                                f"OUTPUT_DIR={self.out}", *extra], cwd=REPO, env=self.env, capture_output=True, text=True)
 
     def worker_argv(self):
+        """The worker command line recorded so far, or None; for the tests that expect NO worker."""
         return self.record.read_text().splitlines() if self.record.exists() else None
+
+    def wait_for_worker_argv(self, timeout=10.0):
+        """make starts the worker in the background, so its record appears a moment after make returns: poll, fail loudly."""
+        deadline = time.monotonic() + timeout
+        while True:
+            text = self.record.read_text() if self.record.exists() else ""
+            if text.endswith("\n"):
+                return text.splitlines()
+            if time.monotonic() >= deadline:
+                self.fail(f"the stub worker left no complete record in {self.record} within {timeout:g} s "
+                          f"(content so far: {text!r}); make did not start the worker or it is very slow")
+            time.sleep(0.05)
 
     def add_pair(self, epochs, payload=b"state"):
         ckpt = self.out / f"resume-epoch-{epochs:03d}.ckpt"
@@ -56,7 +70,7 @@ class MakeTrainGuardTest(unittest.TestCase):
     def test_fresh_directory_starts_the_worker_with_the_directory_as_one_argument(self):
         result = self.train()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        argv = self.worker_argv()
+        argv = self.wait_for_worker_argv()
         self.assertEqual(argv[argv.index("--output-dir") + 1], str(self.out))   # a space in the path stays one argument
         self.assertNotIn("--resume-latest", argv)
 
@@ -74,7 +88,7 @@ class MakeTrainGuardTest(unittest.TestCase):
         result = self.train("RESUME=1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("resume-epoch-005.ckpt", result.stderr + result.stdout)
-        self.assertIn("--resume-latest", self.worker_argv())
+        self.assertIn("--resume-latest", self.wait_for_worker_argv())
 
     def test_resume_without_an_intact_checkpoint_is_refused(self):
         self.out.mkdir()
@@ -98,7 +112,7 @@ class MakeTrainGuardTest(unittest.TestCase):
         self.assertNotEqual(self.train("RESUME=0").returncode, 0)   # RESUME=0 is no licence
         result = self.train("ALLOW_EXISTING_OUTPUT=1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("--allow-existing-output", self.worker_argv())
+        self.assertIn("--allow-existing-output", self.wait_for_worker_argv())
 
     def test_a_live_holder_of_the_run_lock_refuses_the_launch(self):
         holder = subprocess.Popen([sys.executable, "-c",
