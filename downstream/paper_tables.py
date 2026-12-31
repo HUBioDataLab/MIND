@@ -959,6 +959,8 @@ def ledger_identity(root: Path) -> dict:
 
 
 def build_all(ctx: Context, only: Optional[list] = None) -> dict:
+    unknown = sorted(set(only or []) - set(ctx.spec["tables"]))
+    _require(not unknown, f"--tables names {unknown}, which are not table ids of the spec ({sorted(ctx.spec['tables'])})")
     out = {}
     for table_id, table in ctx.spec["tables"].items():
         if only and table_id not in only:
@@ -968,10 +970,42 @@ def build_all(ctx: Context, only: Optional[list] = None) -> dict:
     return out
 
 
+def mark_draft(tex: str, n_undeclared: int) -> str:
+    """Put a visible DRAFT row at the top of a tabular fragment (a TeX comment would not survive into the PDF)."""
+    lines = tex.split("\n")
+    top = lines.index(r"\toprule")
+    columns = lines[top + 1].count(" & ") + 1
+    banner = (rf"\multicolumn{{{columns}}}{{l}}{{\textbf{{DRAFT -- INCOMPLETE: {n_undeclared} undeclared gap(s) in this run (gaps.csv); "
+              r"not paper output}} \\")
+    return "\n".join(lines[:top + 1] + [banner, r"\midrule"] + lines[top + 1:])
+
+
+def prepare_out_dir(out_dir: Path) -> None:
+    """Remove the files a previous run of this tool wrote (they are listed in its manifest) and refuse any other file, so a table
+    that left the spec cannot survive in the folder and be included by mistake. Nothing is removed when a foreign file is found."""
+    if not out_dir.exists():
+        out_dir.mkdir(parents=True)
+        return
+    previous = set()
+    manifest = out_dir / "manifest.json"
+    if manifest.exists():
+        try:
+            data = json.loads(manifest.read_text())
+        except ValueError as exc:
+            raise PaperTablesError(f"{manifest} is not readable ({exc}); use an empty output folder") from exc
+        _require(data.get("tool") == "downstream.paper_tables", f"{manifest} was not written by downstream.paper_tables; use an empty output folder")
+        previous = set(data.get("outputs", {})) | {"manifest.json"}
+    foreign = sorted(p.name for p in out_dir.iterdir() if p.name not in previous)
+    _require(not foreign, f"{out_dir} holds files this tool did not write in its last run: {foreign}; remove them or use an empty folder")
+    for name in previous:
+        (out_dir / name).unlink(missing_ok=True)
+
+
 def write_outputs(ctx: Context, built: dict, out_dir: Path, identity: dict) -> dict:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    prepare_out_dir(out_dir)
     footer = [f"code {identity['code']['commit']}", f"ledger {identity['ledger']['sha256']}"]
     hashes = {}
+    n_undeclared = identity["n_undeclared"]
 
     def put(name: str, text: str) -> None:
         (out_dir / name).write_text(text)
@@ -981,11 +1015,15 @@ def write_outputs(ctx: Context, built: dict, out_dir: Path, identity: dict) -> d
         put(f"{table_id}.csv", csv_text(result["wide"]))
         if result["long"] is not None:
             put(f"{table_id}_long.csv", csv_text(result["long"]))
-        put(f"{table_id}.tex", result["tex"] + "".join(f"% {line}\n" for line in footer) + ("% INCOMPLETE: see gaps.csv\n" if identity["incomplete"] else ""))
+        tex = mark_draft(result["tex"], n_undeclared) if identity["incomplete"] else result["tex"]
+        put(f"{table_id}.tex", tex + "".join(f"% {line}\n" for line in footer) + ("% INCOMPLETE: see gaps.csv\n" if identity["incomplete"] else ""))
     gap_rows = [["table", "group", "member", "task", "protocol_id", "category", "declared", "reason"]]
     gap_rows += [[g["table"], g["group"], g["member"], g["task"], g["protocol_id"], g["category"], g["declared"], g["reason"]] for g in ctx.gaps]
     put("gaps.csv", csv_text(gap_rows))
     put("caveats.csv", csv_text([["caveat_id", "text"]] + [[k, v] for k, v in sorted(ctx.caveats.items())]))
+    if identity["incomplete"]:
+        put("DRAFT_INCOMPLETE.txt", f"DRAFT: {n_undeclared} undeclared gap(s); these tables are not paper output.\n"
+            + "".join(f"{g['table']} {g['group']} {g['member']} {g['task']} {g['protocol_id']}: {g['category']}\n" for g in ctx.gaps if not g["declared"]))
     return hashes
 
 
@@ -1017,11 +1055,14 @@ def run(spec_path: Path, out_dir: Path, *, root: Optional[Path] = None, only: Op
     expected_missing = sorted(f"{model} | {task}" for model, task in ctx.expected_missing)
     for entry in expected_missing:
         print(f"WARNING: caveat expected but not annotated in the ledger: {entry}", file=sys.stderr)
-    identity = {"code": code, "ledger": ledger_identity(root), "incomplete": bool(undeclared)}
+    for name in (ledger_report.SCOPE_FILE, "comparisons.yaml"):   # files outside the ledger that decide the status of a cell or the model list
+        if (root / name).exists():
+            ctx.inputs[name] = sha256_file(root / name)
+    identity = {"code": code, "ledger": ledger_identity(root), "incomplete": bool(undeclared), "n_undeclared": len(undeclared)}
     hashes = write_outputs(ctx, built, Path(out_dir), identity)
     manifest = {"tool": "downstream.paper_tables", "schema_version": SPEC_SCHEMA_VERSION, "code": code, "ledger": identity["ledger"],
                 "catalog_sha256": state["catalog"]["sha256"], "spec_sha256": sha256_file(spec_path),
-                "inputs": dict(sorted(ctx.inputs.items())), "compare_report_modes": dict(sorted(ctx.compare_modes.items())), "complete": not undeclared,
+                "inputs": dict(sorted(ctx.inputs.items())), "compare_report_modes": dict(sorted(ctx.compare_modes.items())), "complete": not undeclared, "draft": bool(undeclared), "allow_gaps": allow_gaps,
                 "n_gaps": len(ctx.gaps), "n_undeclared_gaps": len(undeclared), "caveat_expected_annotation_missing": expected_missing,
                 "tables": {tid: {"kind": spec["tables"][tid]["kind"], "n_cells": built[tid]["n_cells"]} for tid in built},
                 "outputs": dict(sorted(hashes.items())), "results_root_literature_rows": len(state["literature"] or [])}
@@ -1035,7 +1076,7 @@ def run(spec_path: Path, out_dir: Path, *, root: Optional[Path] = None, only: Op
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--spec", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path, help="output directory (created; files are overwritten)")
+    parser.add_argument("--out", required=True, type=Path, help="output directory (created; the files of this tool's previous run in it are replaced; any other file is refused)")
     parser.add_argument("--results-root", type=Path, help="results root (default: $MIND_RESULTS_ROOT)")
     parser.add_argument("--tables", help="comma-separated table ids (default: all)")
     parser.add_argument("--allow-gaps", action="store_true", help="write the tables even with undeclared gaps (marked incomplete)")

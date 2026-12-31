@@ -351,6 +351,67 @@ def test_caveat_tasks_must_be_catalog_tasks(tmp_path):
         paper_tables.run(spec, tmp_path / "out", root=root)
 
 
+# -- draft marks, output folder, manifest inputs -----------------------------------------------------------------
+
+def test_allow_gaps_marks_the_draft_visibly_in_every_table_and_the_manifest(tmp_path):
+    root, _ = _build(tmp_path, with_roc_for_c=False)
+    out, manifest = _run(tmp_path, [PROBE_TABLE, {"id": "models", "kind": "models", "columns": ["base", "big"]}], root, allow_gaps=True)
+    for name in ("probe.tex", "models.tex"):
+        visible = [l for l in (out / name).read_text().splitlines() if not l.startswith("%")]
+        assert any("DRAFT" in l and "INCOMPLETE" in l for l in visible), name         # in the table itself, not in a TeX comment
+    assert manifest["draft"] is True and manifest["allow_gaps"] is True and "DRAFT_INCOMPLETE.txt" in manifest["outputs"]
+    assert "mn_bace" in (out / "DRAFT_INCOMPLETE.txt").read_text()
+
+
+def test_a_complete_run_with_allow_gaps_is_not_marked_as_a_draft(tmp_path):
+    root, _ = _build(tmp_path)
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, allow_gaps=True)
+    assert manifest["draft"] is False and manifest["allow_gaps"] is True
+    assert "DRAFT" not in (out / "probe.tex").read_text() and not (out / "DRAFT_INCOMPLETE.txt").exists()
+
+
+def test_a_rerun_removes_the_files_of_the_previous_run_and_refuses_foreign_files(tmp_path):
+    root, _ = _build(tmp_path)
+    spec = _spec(tmp_path, [PROBE_TABLE, {"id": "models", "kind": "models", "columns": ["base", "big"]}])
+    out = tmp_path / "out"
+    paper_tables.run(spec, out, root=root)
+    assert (out / "models.tex").exists()
+    spec = _spec(tmp_path, [PROBE_TABLE])                      # the table "models" leaves the spec
+    paper_tables.run(spec, out, root=root)
+    assert not (out / "models.tex").exists() and not (out / "models.csv").exists()
+    (out / "notes_by_hand.tex").write_text("stale")
+    with pytest.raises(paper_tables.PaperTablesError, match="notes_by_hand.tex"):
+        paper_tables.run(spec, out, root=root)
+    assert (out / "notes_by_hand.tex").read_text() == "stale"
+
+
+def test_a_failed_run_leaves_an_existing_output_folder_untouched(tmp_path):
+    root, _ = _build(tmp_path)
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(paper_tables.PaperTablesError):
+        paper_tables.run(_spec(tmp_path, [PROBE_TABLE], groups=[{"id": "base", "label": "Base", "members": ["A", "NOPE"]},
+                                                                {"id": "big", "label": "Big", "members": ["C"]}]), out, root=root)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+def test_an_unknown_table_id_in_the_selection_is_an_error(tmp_path):
+    root, _ = _build(tmp_path)
+    with pytest.raises(paper_tables.PaperTablesError, match="typo"):
+        _run(tmp_path, [PROBE_TABLE], root, only=["probe", "typo"])
+
+
+def test_manifest_hashes_the_scope_and_comparison_files_the_cell_status_depends_on(tmp_path):
+    root, _ = _build(tmp_path)
+    reason = sorted(ledger.load_catalog()["scope_reasons"])[0]
+    (root / "planned_scope.yaml").write_text(yaml.safe_dump({"schema_version": 1, "planned_out_of_scope": [
+        {"model": "C", "protocol_family": "frozen_probe", "tasks": ["mn_bace"], "reason": reason}]}))
+    (root / "comparisons.yaml").write_text(yaml.safe_dump({"summary_models": ["A", "B", "C"]}))
+    _, manifest = _run(tmp_path, [PROBE_TABLE], root)
+    assert manifest["inputs"]["planned_scope.yaml"] == hashlib.sha256((root / "planned_scope.yaml").read_bytes()).hexdigest()
+    assert manifest["inputs"]["comparisons.yaml"] == hashlib.sha256((root / "comparisons.yaml").read_bytes()).hexdigest()
+
+
 # -- corpus labels are derived from the model cards ---------------------------------------------------------------
 
 def _all_output_text(out):
