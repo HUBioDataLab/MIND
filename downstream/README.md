@@ -666,7 +666,7 @@ like-for-like claim) and `models` (checkpoint inventory).
   a seed spread (it stays in `<id>_long.csv`).
 - A cell without a complete ledger result (missing, fewer seeds than expected, a probe seed with an undefined value,
   rows in different settings, ambiguous settings) is a gap. An undeclared gap stops the run and writes nothing; a gap
-  declared in `known_gaps` is printed as "n/r" with its reason. A known gap declares only a cell that was not run
+  declared in `known_gaps` is printed as "n/r" with its reason. A known gap declares only a cell without any result
   (`MISSING:not-run`, `embedding-only`, `model-not-in-ledger`); to declare a partial, undefined or other cell name it with
   `category: <prefix or list of prefixes>` (for example `MISSING:seeds`). `--allow-gaps` writes a draft: every table gets a
   visible DRAFT row, the manifest says `draft: true` and `DRAFT_INCOMPLETE.txt` lists the gaps.

@@ -34,7 +34,7 @@ the long CSV). A cell is complete only when every member has a defined value fro
 cell is a gap: it is listed in ``gaps.csv`` and the run stops with an error unless the spec declares it in ``known_gaps``
 (a known gap declares absent cells only, unless it names the ``category`` it covers). ``--allow-gaps`` writes the tables
 anyway as a draft: a visible DRAFT row in every table, ``draft: true`` in the manifest, ``DRAFT_INCOMPLETE.txt`` and a banner.
-The output folder keeps only this run's files (the previous run's files are replaced, foreign files are refused).
+The output folder keeps only the files of the latest invocation (those of the previous invocation are replaced, foreign files are refused).
 
 Output files per table: ``<id>.csv`` (wide), ``<id>_long.csv`` (one line per member), ``<id>.tex`` (a tabular fragment
 with its notes); run level: ``gaps.csv``, ``caveats.csv``, ``manifest.json`` (code commit, ledger / catalog / literature /
@@ -256,7 +256,7 @@ class Context:
         return gap
 
     def declared_reason(self, table, group, member, task, protocol, category) -> Optional[str]:
-        """Reason of the known gap that covers this cell, or None. A known gap declares a cell that was not run (the categories
+        """Reason of the known gap that covers this cell, or None. A known gap declares a cell without any result (the categories
         MISSING:not-run / embedding-only / model-not-in-ledger) unless it names ``category`` (prefix or list of prefixes) itself;
         a cell with data that is partial, undefined, ambiguous or in another setting is never declared by accident."""
         values = {"table": table, "group": group, "member": member, "task": task, "protocol": protocol}
@@ -980,7 +980,7 @@ def mark_draft(tex: str, n_undeclared: int) -> str:
     lines = tex.split("\n")
     top = lines.index(r"\toprule")
     columns = lines[top + 1].count(" & ") + 1
-    banner = (rf"\multicolumn{{{columns}}}{{l}}{{\textbf{{DRAFT -- INCOMPLETE: {n_undeclared} undeclared gap(s) in this run (gaps.csv); "
+    banner = (rf"\multicolumn{{{columns}}}{{l}}{{\textbf{{DRAFT -- INCOMPLETE: {n_undeclared} undeclared gap(s) in these tables (gaps.csv); "
               r"not paper output}} \\")
     return "\n".join(lines[:top + 1] + [banner, r"\midrule"] + lines[top + 1:])
 
