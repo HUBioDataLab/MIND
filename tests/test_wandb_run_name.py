@@ -104,6 +104,16 @@ class MakeRunNameTest(unittest.TestCase):
         self.assertNotIn("--wandb-run-name", self._plan())
         self.assertNotIn("--wandb-run-name", self._plan("RUN_NAME="))
 
+    def test_scale_run_passes_the_run_name_only_when_set(self):
+        def plan(*variables):
+            return subprocess.run(
+                ["make", "-n", "scale-run", "SIZE=30m", "SEED=42", "LR=0.00025", "EPOCHS=2", "PLAN=1", *variables],
+                cwd=REPO, capture_output=True, text=True, check=True,
+            ).stdout
+        self.assertIn(f'--wandb-run-name "{GOOD_NAME}"', plan(f"RUN_NAME={GOOD_NAME}"))
+        self.assertNotIn("--wandb-run-name", plan())
+        self.assertNotIn("--wandb-run-name", plan("RUN_NAME="))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,12 +49,13 @@ another one.
 | `MILESTONES` | completed epochs to checkpoint and snapshot, e.g. `"25 50 75"`; the final epoch is always one | final only (an existing run: its record) |
 | `EVAL_SNAPSHOTS` | milestone snapshots evaluated besides the final one: `final` (none), `all`, or epochs of the run's milestones (`"25 50"`); not part of the run parameter set; it applies to the jobs that have no finished marker yet (see Seeds); milestone snapshots get the probe heads (`linear`, `mlp`) unless `HEADS` is given in the command | `final` |
 | `EVAL_RI_FINETUNE_TASKS` | eval-time scope of the random-init control's fine-tunes: `none` (no fine-tune job, three `run_all` invocations), a comma list, or `all`; default: the `RI_FINETUNE_TASKS` of the record; not part of the run parameter set; its requested and resolved value is printed by `PLAN=1` and the driver and recorded in the eval stage marker | the record |
-| `EVAL_SEEDS` | seeds of `downstream.run_all --seeds` for every eval job, e.g. `0` or `0,1,2`; they are the seeds of the probes and of the fine-tunes (embeddings do not depend on them, except the per-seed splits of the `npass_*` tasks); not part of the run parameter set; recorded in the eval stage marker | `run_all` default (`0 1 2`) |
+| `EVAL_SEEDS` | seeds of `downstream.run_all --seeds` for every eval job, e.g. `0` or `0,1,2`; they are the seeds of the probes and of the fine-tunes (embeddings do not depend on them, except the per-seed splits of the `npass_*` tasks); not part of the run parameter set; requested seeds are recorded in the eval stage marker (`eval_seeds`) and the seeds each job ran with in `job_seeds` and in its own marker | `run_all` default (`0 1 2`) |
 | `EVAL_TASKS` | `all`, or a comma list (`molnet`, `npass`, `rnalig` stand for their groups) | `all` (an existing run: its record) |
 | `HEADS` | `linear`, `mlp`, `finetune` (comma list) | `linear,mlp,finetune` (an existing run: its record) |
 | `RI_FINETUNE_TASKS` | tasks the random-init control fine-tunes (intersected with `EVAL_TASKS`; groups as in `EVAL_TASKS`); `all` fine-tunes every evaluated task, as the snapshot | `ec,go_mf,fold,mn_tox21,mn_toxcast,mn_muv,mn_esol,mn_qm7,mn_qm9` (an existing run: its record) |
 | `STAGES` | subset of `train,snapshot,eval` | all three |
 | `RUN` | run id | `scale<size>_s<seed>_lr<lr>` |
+| `RUN_NAME` | W&B run name of the train stage (`core.train_pretrain --wandb-run-name`), `<YYMMDD>_<exp>_<arm>_<size>_s<seed>_ep<epochs>_<cur\|clean>`; not part of the run parameter set and not checked against `RUN`; give it again on a resume, otherwise the trainer uses the YAML name and logs a WARNING; recorded in `manifest.json` | the YAML `wandb_run_name` |
 | `EXPECTED` | expected data inventory; preflight runs `data_loading.verify_data` with it (as `make verify-data`); a run created with one keeps it, and a train stage of that run is refused without it; the driver runs `verify_data` on it again under the run lock, so `EXPECTED` is passed on to it (no digest argument counts as proof) | no data check |
 | `BENCH` | `make bench-steps` report; `PLAN=1` and `scale-status` print a `core.scale_eta` estimate | no estimate |
 | `ALLOW_DIRTY` | `1` leaves out the preflight warning about uncommitted changes (recorded as `git_dirty` in `run.json` either way) | warning |
@@ -152,7 +153,7 @@ task.yaml `finetune_seconds_per_epoch` x `finetune.epochs` x the three `run_all`
 
 **Seeds.** `EVAL_SEEDS` is read once per eval job. A repeat of `make scale-run ... STAGES=eval` skips every job whose
 stage marker (`stages/eval_<label>.json`) is done, so it does not add seeds or milestone snapshots to a finished
-evaluation. Extra seeds, extra milestone snapshots and the later random-init fine-tunes go through `make ds-run`
+evaluation; a done job that ran with other seeds than the request is skipped with a warning naming its seeds. Extra seeds, extra milestone snapshots and the later random-init fine-tunes go through `make ds-run`
 (`PLAN=1` of `scale-run` prints the lines): `run_all` skips every embedding that exists and every probe and fine-tune
 seed whose `metrics.json` exists, so `make ds-run MODELS=<final> SEEDS="0 1 2" GPU=<ids>` trains seeds 1 and 2 only.
 What such a repeat still does is cheap and CPU only: it re-reads the plan, adds the outputs to the ledger (idempotent),
@@ -258,7 +259,10 @@ epoch-boundary checkpoints a resume would start from (newest first).
 
 Re-running `make scale-run` with the same parameters (or the same `RUN`) resumes: finished stages are skipped, a
 failed `snapshot` or `eval` stage is retried (`run_all` skips finished jobs), and a different parameter set or a
-changed resolved config is refused. Parameters left out are taken from the record. A failed or interrupted `train` stage continues from its newest epoch-boundary
+changed resolved config is refused. Logging-only YAML keys (`use_wandb`, `wandb_project_name`, `wandb_run_name`, `num_workers`,
+`log_every_n_steps`, `log_batch_statistics`, `batch_stats_log_frequency`) are not part of the config identity of a run
+created by this code (`config.identity_sha256` in `run.json`); a run recorded before that key existed is compared by its
+full resolved hash, so a logging edit still blocks it. Parameters left out are taken from the record. A failed or interrupted `train` stage continues from its newest epoch-boundary
 checkpoint (next section). `STAGES=snapshot,eval` runs the later stages of a run whose train stage is done.
 
 ## Resume and continued training

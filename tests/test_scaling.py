@@ -35,7 +35,8 @@ esac
 FAKE_TRAINER = r'''
 import argparse, csv, glob, hashlib, json, os, sys, time
 parser = argparse.ArgumentParser()
-for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir", "--ckpt-path"):
+for name in ("--config-yaml-path", "--seed", "--lr", "--checkpoint-epochs", "--output-dir", "--ckpt-path",
+             "--wandb-run-name"):
     parser.add_argument(name)
 parser.add_argument("--max-epochs", type=int)
 parser.add_argument("--resume-every", type=int, default=0)
@@ -2557,3 +2558,93 @@ def test_launch_names_the_verification_phase_when_the_driver_is_still_verifying(
     out = capsys.readouterr().out
     assert "verif" in out and "not reported a stage" not in out
     assert "Running:" not in out and "no stage has started" in out and "not verified yet" in out
+
+
+# -- review fixes: L1 (SIGTERM is not an Exception), L3 (shared lock mutex), D6 (seeds of the eval jobs), T04 -------
+
+def test_driver_terminated_is_not_an_exception_so_a_generic_handler_cannot_swallow_it():
+    assert issubclass(scaling.DriverTerminated, BaseException)
+    assert not issubclass(scaling.DriverTerminated, Exception)
+
+
+def test_a_sigterm_during_the_final_checkpoint_checks_ends_the_run_as_terminated(env):
+    def terminated(path):
+        raise scaling.DriverTerminated()
+    env.commands.checkpoint_progress = terminated
+    request = env.request(epochs=2, stages="train")
+    code, messages = env.drive(request)
+    marker = request.files.marker("train")
+    assert code == 143, (messages, marker)
+    assert "SIGTERM" in marker["reason"] and "unreadable" not in marker["reason"]
+
+
+def test_the_gpu_lock_mutex_is_writable_for_other_users_whatever_the_umask(tmp_path):
+    locks = scaling.GpuLocks(tmp_path / "locks")
+    old = os.umask(0o022)
+    try:
+        with locks.mutex():
+            pass
+    finally:
+        os.umask(old)
+    assert (tmp_path / "locks" / ".mutex").stat().st_mode & 0o666 == 0o666
+
+
+def test_the_eval_marker_records_the_seeds_each_job_ran_with_and_the_text_says_when_a_done_job_kept_others(env):
+    first = env.request(epochs=2, milestones="1", eval_seeds=(0,), eval_snapshots="all")
+    assert env.drive(first)[0] == 0
+    snapshot_job = f"scale6m_s42_lr0.00025_epoch1"
+    assert first.files.marker(f"eval_{FINAL}")["seeds"] == [0]
+    # the second job failed in the story of the review: its marker and the stage marker are gone
+    first.files.marker_path(f"eval_{snapshot_job}").unlink()
+    first.files.marker_path("eval").unlink()
+    again = env.request(epochs=2, milestones="1", eval_seeds=(0, 1, 2), eval_snapshots="all", stages="eval")
+    code, messages = env.drive(again)
+    assert code == 0, messages
+    marker = again.files.marker("eval")
+    assert marker["eval_seeds"] == [0, 1, 2]
+    assert marker["job_seeds"] == {FINAL: [0], snapshot_job: [0, 1, 2]}
+    assert any(FINAL in m and "seeds [0]" in m and "[0, 1, 2]" in m for m in messages), messages
+
+
+def test_a_done_eval_marker_without_seeds_is_kept_and_recorded_as_unknown(env):
+    request = env.request(epochs=2, eval_seeds=(0,))
+    assert env.drive(request)[0] == 0
+    path = request.files.marker_path(f"eval_{FINAL}")
+    record = json.loads(path.read_text())
+    record.pop("seeds")                                     # a marker written before the seeds were recorded
+    path.write_text(json.dumps(record))
+    request.files.marker_path("eval").unlink()
+    again = env.request(epochs=2, eval_seeds=(0,), stages="eval")
+    calls = len(env.eval_calls())
+    code, messages = env.drive(again)
+    assert code == 0 and len(env.eval_calls()) == calls
+    assert again.files.marker("eval")["job_seeds"] == {FINAL: None}
+
+
+def test_the_wandb_run_name_reaches_the_trainer_and_stays_out_of_the_fingerprint(env):
+    name = "261226_scalecmp_a_6m_s42_ep2_clean"
+    request = env.request(epochs=2, stages="train", wandb_run_name=name)
+    assert "wandb_run_name" not in request.params.fingerprint
+    code, messages = env.drive(request)
+    assert code == 0, messages
+    argv = json.loads((request.files.train_dir / "process.json").read_text())["argv"]
+    assert argv[argv.index("--wandb-run-name") + 1] == name
+    assert json.loads(request.files.manifest_json.read_text())["wandb_run_name"] == name
+    plain = env.request(epochs=2, stages="train", run="no_name")
+    assert env.drive(plain)[0] == 0
+    assert "--wandb-run-name" not in json.loads((plain.files.train_dir / "process.json").read_text())["argv"]
+
+
+def test_the_wandb_run_name_travels_through_the_cli_and_the_driver_command_and_the_plan(env, capsys):
+    name = "261226_scalecmp_a_6m_s42_ep2_clean"
+    args = scaling.build_parser().parse_args(_cli(env, "--run", "named", "--train-gpu", "1",
+                                                  "--wandb-run-name", name, stages="train"))
+    request = scaling.request_from_args(args, env.layout)
+    assert request.wandb_run_name == name
+    driven = scaling.build_parser().parse_args(scaling.driver_argv(env.commands, request)[len(env.commands.driver):])
+    assert scaling.request_from_args(driven, env.layout).wandb_run_name == name
+    assert scaling.main(_cli(env, "--run", "named", "--train-gpu", "1", "--wandb-run-name", name, stages="train"),
+                        commands=env.commands) == 0
+    assert f"--wandb-run-name {name}" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        scaling.build_parser().parse_args(_cli(env, "--wandb-run-name", "  ", stages="train"))

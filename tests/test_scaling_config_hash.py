@@ -160,8 +160,79 @@ def test_a_run_recorded_with_the_fixture_hash_resumes_from_the_current_config(tm
     files = scaling.RunFiles(tmp_path / "run")
     files.dir.mkdir()
     recorded = scaling.ConfigInfo(**{**current.__dict__, "resolved_sha256": old_hash})
-    scaling.write_json_atomic(files.run_json, scaling.run_record(params, recorded, "c0ffee", False, None, None))
+    record = scaling.run_record(params, recorded, "c0ffee", False, None, None)
+    del record["config"]["identity_sha256"]                       # the record of that time: the full hash only
+    scaling.write_json_atomic(files.run_json, record)
     assert scaling.resume_problems(files, params, current, ["train"]) == []
     changed = scaling.ConfigInfo(**{**current.__dict__, "resolved_sha256": "0" * 64})
     problems = scaling.resume_problems(files, params, changed, ["train"])
     assert any("resolved config" in problem for problem in problems)
+
+
+# -- logging-only keys do not belong to the run identity ----------------------------------------------------------
+
+LOGGING_EDITS = {"wandb_run_name": "another-name", "wandb_project_name": "other-project", "use_wandb": False,
+                 "num_workers": 3, "log_every_n_steps": 7, "log_batch_statistics": False,
+                 "batch_stats_log_frequency": 11}
+
+
+def _edited_30m_yaml(monkeypatch, **edits):
+    """inspect_config("30m") with ``edits`` applied to the top-level keys of the loaded 30M YAML."""
+    from core import pretraining_config
+
+    monkeypatch.setenv("MIND_DATA_ROOT", FIXTURE_DATA_ROOT)
+    load = pretraining_config.load_config_yaml
+    monkeypatch.setattr(pretraining_config, "load_config_yaml", lambda path, _chain=(): {**load(path, _chain), **(edits if not _chain else {})})
+    return scaling.inspect_config("30m")
+
+
+def test_the_identity_hash_ignores_logging_keys_and_still_sees_every_other_change(values):
+    from core.pretraining_config import identity_config_hash
+
+    base = identity_config_hash(values)
+    for key, value in LOGGING_EDITS.items():
+        assert identity_config_hash({**values, key: value}) == base, key
+    assert identity_config_hash({key: v for key, v in values.items() if key not in LOGGING_EDITS}) == base
+    assert semantic_config_hash({**values, "wandb_run_name": "another-name"}) != semantic_config_hash(values)
+    for key, value in {"hidden_dims": 7, "max_atoms": 3, "lr": 0.5, "seed": 3}.items():
+        if key in values:
+            assert identity_config_hash({**values, key: value}) != base, key
+
+
+def test_a_logging_only_yaml_edit_does_not_block_a_resume_of_a_run_recorded_now(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIND_RESULTS_ROOT", str(tmp_path / "results"))
+    original = _edited_30m_yaml(monkeypatch)
+    edited = _edited_30m_yaml(monkeypatch, **LOGGING_EDITS)
+    assert edited.resolved_sha256 != original.resolved_sha256 and edited.identity_sha256 == original.identity_sha256
+    params = scaling.make_params(size="30m", seed=42, lr=2.5e-4, epochs=2, eval_tasks="ec", heads="linear,mlp")
+    files = scaling.RunFiles(tmp_path / "run")
+    files.dir.mkdir()
+    scaling.write_json_atomic(files.run_json, scaling.run_record(params, original, "c0ffee", False, None, None))
+    assert scaling.resume_problems(files, params, edited, ["train"]) == []
+    architecture = _edited_30m_yaml(monkeypatch, attn_residual_dropout=0.25)
+    assert any("resolved config" in p for p in scaling.resume_problems(files, params, architecture, ["train"]))
+
+
+def test_a_run_recorded_before_the_identity_hash_existed_is_still_accepted_unchanged_and_refused_when_changed(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("MIND_RESULTS_ROOT", str(tmp_path / "results"))
+    current = _edited_30m_yaml(monkeypatch)
+    assert current.resolved_sha256 == RECORDED_HASH                # the hash old manifests carry is unchanged
+    params = scaling.make_params(size="30m", seed=42, lr=2.5e-4, epochs=2, eval_tasks="ec", heads="linear,mlp")
+    files = scaling.RunFiles(tmp_path / "run")
+    files.dir.mkdir()
+    old = scaling.run_record(params, current, "c0ffee", False, None, None)
+    del old["config"]["identity_sha256"]                          # a manifest written before the key existed lacks it
+    scaling.write_json_atomic(files.run_json, old)
+    assert scaling.resume_problems(files, params, current, ["train"]) == []
+    changed = _edited_30m_yaml(monkeypatch, attn_residual_dropout=0.25)
+    assert any("resolved config" in p for p in scaling.resume_problems(files, params, changed, ["train"]))
+
+
+def test_the_pilot_grid_identity_of_an_old_and_a_new_record_is_computable(tmp_path, monkeypatch):
+    current = _edited_30m_yaml(monkeypatch)
+    params = scaling.make_params(size="30m", seed=42, lr=2.5e-4, epochs=2, eval_tasks="ec", heads="linear,mlp")
+    new = scaling.run_record(params, current, "c0ffee", False, None, None)
+    old = copy.deepcopy(new)
+    del old["config"]["identity_sha256"]
+    assert scaling.pilot_grid_identity(new) and scaling.pilot_grid_identity(old)
