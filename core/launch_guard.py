@@ -301,8 +301,27 @@ def _is_trainer(argv) -> bool:
             and any(a == "core.train_pretrain" or a.endswith("train_pretrain.py") for a in argv))
 
 
-def trainers_writing(output_dir, ignore=()) -> list:
-    """Live ``core.train_pretrain`` workers whose --output-dir is ``output_dir``: [(pid, argv)]."""
+def _checks_the_guard(argv, cwd) -> bool:
+    """Whether the trainer script this command line runs asks the guard itself (``guard_worker_start``). Unknown or unreadable
+    is False: such a process stays counted as a writer."""
+    kind, target = _python_entry(argv) or (None, "")
+    if kind == "-m" and target == "core.train_pretrain" and cwd:
+        script = Path(cwd) / "core" / "train_pretrain.py"
+    elif kind == "script" and (cwd or os.path.isabs(target)):
+        script = Path(os.path.join(cwd, target))
+    else:
+        return False
+    try:
+        return "guard_worker_start" in script.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def trainers_writing(output_dir, ignore=(), skip_guarded=False) -> list:
+    """Live ``core.train_pretrain`` workers whose --output-dir is ``output_dir``: [(pid, argv)].
+
+    ``skip_guarded``: leave out workers whose script asks the guard itself. The caller holds the run lock, so such a worker
+    has not taken it (one that had would hold it) and is refused by it, or accepted only after the caller has exited."""
     want = canonical(output_dir)
     found = []
     for entry in Path("/proc").iterdir():
@@ -314,7 +333,7 @@ def trainers_writing(output_dir, ignore=()) -> list:
         _, argv, cwd = proc
         if not _is_trainer(argv):
             continue
-        if _worker_output_dir(argv, cwd) == want:
+        if _worker_output_dir(argv, cwd) == want and not (skip_guarded and _checks_the_guard(argv, cwd)):
             found.append((int(entry.name), argv))
     return found
 
@@ -469,7 +488,7 @@ def check_launch(output_dir, ckpt_path=None, allow_existing=False, holding_launc
             else:
                 problems.append(f"{canonical(output_dir)}: " + describe_busy(path, kind, output_dir) + BUSY_HINT)
     if scan:
-        for pid, argv in trainers_writing(output_dir, ignore):
+        for pid, argv in trainers_writing(output_dir, ignore, skip_guarded=own_run_lock):
             problems.append(f"{canonical(output_dir)}: live training worker pid {pid} writes this directory: {_short(argv)}"
                             + BUSY_HINT)
     problem = checkpoint_problem(output_dir, ckpt_path, allow_existing)

@@ -69,6 +69,30 @@ class MakeTrainGuardTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--output-dir") + 1], str(self.out))   # a space in the path stays one argument
         self.assertNotIn("--resume-latest", argv)
 
+    def test_make_prints_the_pid_of_the_background_worker(self):
+        result = self.train()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pids = [line.split(":", 1)[1].strip() for line in result.stdout.splitlines() if line.startswith("PID:")]
+        self.assertEqual(len(pids), 1, result.stdout)
+        self.assertTrue(pids[0].isdigit(), f"PID line is empty or not a number: {result.stdout!r}")
+        self.started_worker_argv()
+
+    def test_failed_conda_activation_of_the_worker_command_fails_make_and_starts_nothing(self):
+        conda_root = self.root / "conda"
+        (conda_root / "etc" / "profile.d").mkdir(parents=True)
+        counter = self.root / "activations"
+        # the first activation (the guard check) works, the second one (the worker command) fails
+        (conda_root / "etc" / "profile.d" / "conda.sh").write_text(
+            'conda() { [ "$1" = activate ] || return 0; n=$(cat "$ACTIVATIONS" 2>/dev/null || echo 0); n=$((n+1)); '
+            'echo $n > "$ACTIVATIONS"; if [ $n -ge 2 ]; then echo "fake conda: activation failed" >&2; return 1; fi; }\n')
+        self.env.update({"MIND_CONDA_ENV": str(self.root / "env"), "CONDA_ROOT": str(conda_root), "ACTIVATIONS": str(counter)})
+        result = self.train()
+        self.assertEqual(counter.read_text().strip(), "2", result.stdout + result.stderr)   # both commands tried to activate
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("fake conda: activation failed", result.stderr)
+        self.assertFalse([line for line in result.stdout.splitlines() if line.startswith("PID:")], result.stdout)
+        self.assertIsNone(self.worker_argv())
+
     def test_directory_with_checkpoints_is_refused_before_any_worker_starts(self):
         self.out.mkdir()
         (self.out / "epoch-005.ckpt").write_bytes(b"x")
