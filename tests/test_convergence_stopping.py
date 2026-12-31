@@ -324,6 +324,56 @@ def test_the_callback_refuses_the_state_of_another_rule():
         _callback([LOSS], window_epochs=3).load_state_dict(state)
 
 
+def test_a_self_stop_writes_its_record_before_the_final_checkpoint(tmp_path):
+    """A kill while the final checkpoint is written must still leave the record of the stop."""
+    callback = _callback([LOSS], tmp_path=tmp_path)
+    seen = {}
+
+    def save_checkpoint(path):
+        seen["record_before_save"] = read_stop_record(tmp_path)
+        raise KeyboardInterrupt("killed while the final checkpoint is written")
+
+    trainer = SimpleNamespace(is_global_zero=True, should_stop=False, global_step=12, current_epoch=1, max_epochs=10,
+                              save_checkpoint=save_checkpoint)
+    with pytest.raises(KeyboardInterrupt):
+        callback._stop(trainer, 2, "convergence")
+    assert seen["record_before_save"]["reason"] == "convergence"
+    assert (seen["record_before_save"]["completed_epochs"], seen["record_before_save"]["global_step"]) == (2, 12)
+    assert read_stop_record(tmp_path)["reason"] == "convergence"
+    assert not (tmp_path / cs.epoch_milestone_name(2)).exists()           # no final checkpoint, yet the record stands
+    callback.on_train_end(trainer, None)                                  # the normal end rewrites nothing different
+    assert read_stop_record(tmp_path)["completed_epochs"] == 2
+
+
+def _decaying_callback(ceiling, reason, decay_epochs=2, batches=5, completed=8, new_ceiling=50):
+    config = create_pretraining_config(
+        max_epochs=ceiling, lr_schedule_mode="stable_decay", lr_schedule_interval="step", lr_warmup_steps=1,
+        lr_decay_epochs=decay_epochs, lr_stable_fraction=0.8, lr_decay_floor_fraction=0.1)
+    callback = cs.ConvergenceStopping(None, config, Path("unused"))
+    factor = lrs.build_open_ended_factor(config)
+    factor.started = True
+    factor.begin_decay(completed * batches, decay_epochs * batches, reason)
+    callback.phase = "decaying"
+    trainer = _trainer_with(factor, completed * batches)
+    trainer.__dict__.update(num_training_batches=batches, current_epoch=completed, max_epochs=new_ceiling,
+                            is_global_zero=False, should_stop=False)
+    return callback, trainer
+
+
+def test_a_raised_epoch_ceiling_during_the_ceiling_decay_is_announced(capsys):
+    callback, trainer = _decaying_callback(ceiling=10, reason="max_epochs")
+    callback.on_train_start(trainer, None)
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "epoch 10" in out and "50" in out and "decay" in out
+    # no warning when the ceiling still lies inside the decay, or when a convergence decay governs the end
+    callback, trainer = _decaying_callback(ceiling=10, reason="max_epochs", new_ceiling=10)
+    callback.on_train_start(trainer, None)
+    assert "WARNING" not in capsys.readouterr().out
+    callback, trainer = _decaying_callback(ceiling=10, reason="convergence")
+    callback.on_train_start(trainer, None)
+    assert "WARNING" not in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Warmup and decay must not overlap
 # ---------------------------------------------------------------------------------------------------------------

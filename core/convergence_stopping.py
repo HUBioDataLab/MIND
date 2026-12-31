@@ -185,6 +185,7 @@ class ConvergenceStopping(Callback):
         if self._factor is not None and (self._factor.decay_start_step is not None) != (self.phase == "decaying"):
             raise RuntimeError(f"the scheduler's decay state (start {self._factor.decay_start_step}) and the stop-rule "
                                f"phase ({self.phase}) in the checkpoint disagree")
+        self._warn_if_raised_ceiling_is_unreachable(trainer)
         self._check_warmup_ends_before_decay(trainer)
         self._check_switch_ramp_ends_with_decay(trainer)
         if line:
@@ -192,6 +193,21 @@ class ConvergenceStopping(Callback):
         if trainer.is_global_zero:
             (self.output_dir / STOP_RECORD_NAME).unlink(missing_ok=True)
         print(f"Convergence stopping: {self.describe()}")
+
+    def _warn_if_raised_ceiling_is_unreachable(self, trainer) -> None:
+        """Warn when the decay that began at the epoch ceiling ends before the requested ceiling: the decay end stops
+        the run, so a ceiling raised on resume cannot extend it."""
+        factor = self._factor
+        if self.phase != "decaying" or factor is None or factor.decay_reason != "max_epochs":
+            return
+        batches = trainer.num_training_batches
+        if not isinstance(batches, int) or batches < 1 or factor.decay_end_step >= int(trainer.max_epochs) * batches:
+            return
+        end_epoch = factor.decay_end_step / batches
+        print(f"WARNING: the LR decay that began at the epoch ceiling (step {factor.decay_start_step}) ends at "
+              f"step {factor.decay_end_step} (epoch {end_epoch:g}) and stops the run there; the requested ceiling of "
+              f"{int(trainer.max_epochs)} epochs will not be reached. To train longer, start a new run (or a "
+              "convergence-governed decay); this resume ends the run at the decay end")
 
     def _earliest_decay_start(self, trainer) -> tuple:
         """(epoch, step) at which the decay can begin first: the epoch ceiling or the earliest possible convergence."""
@@ -374,6 +390,8 @@ class ConvergenceStopping(Callback):
         trainer.should_stop = True
         name = epoch_milestone_name(completed)
         final = self.output_dir / name
+        if trainer.is_global_zero:
+            self._write_record(trainer, completed, reason)      # first: a kill during the checkpoint keeps the record
         if trainer.is_global_zero and not final.exists():
             partial = self.output_dir / f".{name}.partial"
             trainer.save_checkpoint(str(partial))
@@ -381,16 +399,17 @@ class ConvergenceStopping(Callback):
             print(f"Final checkpoint saved: {final}")
         print(f"Run stops after epoch {completed} (step {trainer.global_step}): {reason}")
 
-    def on_train_end(self, trainer, pl_module) -> None:
-        if not trainer.is_global_zero:
-            return
-        completed = self._stopped_epochs or int(trainer.current_epoch)
-        reason = self.stop_reason or ("max_epochs" if completed >= int(trainer.max_epochs) else None)
-        if reason is None:
-            return
+    def _write_record(self, trainer, completed: int, reason: str) -> None:
         record = {"reason": reason, "completed_epochs": completed, "global_step": int(trainer.global_step),
                   "settings": self.settings, "lr_schedule_mode": self.mode, "last_decision": self.last_decision,
                   "decay": None if self._factor is None or self._factor.decay_start_step is None else {
                       "reason": self._factor.decay_reason, "start_step": self._factor.decay_start_step,
                       "end_step": self._factor.decay_end_step}}
         print(f"Stop record: {write_stop_record(self.output_dir, record)} ({reason})")
+
+    def on_train_end(self, trainer, pl_module) -> None:
+        if not trainer.is_global_zero or self._stopped_epochs is not None:      # a self-stop wrote its record in _stop
+            return
+        completed = int(trainer.current_epoch)
+        if completed >= int(trainer.max_epochs):
+            self._write_record(trainer, completed, "max_epochs")
