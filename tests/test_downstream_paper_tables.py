@@ -196,6 +196,19 @@ def test_a_cell_with_an_undefined_probe_seed_is_a_gap_not_a_complete_mean(tmp_pa
     assert manifest["complete"] is False
 
 
+def test_a_known_gap_declares_an_absent_cell_only_not_a_partial_or_undefined_one(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    gap = {"group": "big", "task": "ec", "reason": "Not run for the large model."}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"UNDEFINED-SEEDS"):
+        _run(tmp_path, [PROBE_TABLE], root, known_gaps=[gap])     # the declared reason says "not run", the cell has data: still an error
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, known_gaps=[{**gap, "reason": "Two of three probe seeds undefined.", "category": "UNDEFINED-SEEDS"}])
+    assert manifest["complete"] is True
+    gaps = _rows(out / "gaps.csv")
+    assert gaps[0]["declared"] == "True" and gaps[0]["reason"] == "Two of three probe seeds undefined."
+    assert "Two of three probe seeds undefined." in (out / "probe.tex").read_text() and "Not run" not in (out / "probe.tex").read_text()
+
+
 def test_range_rule_does_not_count_a_cell_with_an_undefined_probe_seed(tmp_path, monkeypatch):
     root, _ = _build(tmp_path)
     _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
@@ -554,6 +567,8 @@ def test_models_table_falls_back_to_the_card_of_a_random_init_control(tmp_path):
     (lambda s: s["tables"][0].update(kind="pie"), "kind must be one of"),
     (lambda s: s.update(task_notes={"ec": ["missing_note"]}), "not defined"),
     (lambda s: s.update(known_gaps=[{"group": "base"}]), "needs a reason"),
+    (lambda s: s.update(known_gaps=[{"group": "base", "reason": "r", "category": 5}]), "category"),
+    (lambda s: s.update(caveat_tasks=["ec"]), "caveat_tasks"),
     (lambda s: s.update(schema_version=2), "schema_version"),
     (lambda s: s.update(extra=1), "unknown top-level keys"),
 ])

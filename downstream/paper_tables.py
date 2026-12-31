@@ -125,8 +125,13 @@ def load_spec(path: Path) -> dict:
     spec["caveat_tasks"] = dict(caveat_tasks)
     spec["known_gaps"] = list(spec.get("known_gaps") or [])
     for gap in spec["known_gaps"]:
-        _require(isinstance(gap, dict) and gap.get("reason") and set(gap) <= {"table", "group", "member", "task", "protocol", "reason"}
-                 and set(gap) - {"reason"}, f"{path}: a known gap needs a reason and at least one of table/group/member/task/protocol: {gap}")
+        _require(isinstance(gap, dict) and gap.get("reason") and set(gap) <= {"table", "group", "member", "task", "protocol", "reason", "category"}
+                 and set(gap) - {"reason", "category"}, f"{path}: a known gap needs a reason and at least one of table/group/member/task/protocol "
+                 f"(optional: category): {gap}")
+        category = gap.get("category")
+        _require(category is None or (isinstance(category, str) and category) or (
+            isinstance(category, list) and category and all(isinstance(c, str) and c for c in category)),
+            f"{path}: known gap category must be a category prefix or a list of them (for example 'MISSING:seeds'): {gap}")
         if "group" in gap:
             _require(gap["group"] in groups, f"{path}: known gap names unknown group {gap['group']!r}")
     tables = {}
@@ -221,16 +226,23 @@ class Context:
         return []
 
     def add_gap(self, table: str, group: str, member: str, task: str, protocol: str, category: str) -> dict:
-        reason = self.declared_reason(table, group, member, task, protocol)
+        reason = self.declared_reason(table, group, member, task, protocol, category)
         gap = {"table": table, "group": group, "member": member, "task": task, "protocol_id": protocol,
                "category": category, "declared": reason is not None, "reason": reason or ""}
         self.gaps.append(gap)
         return gap
 
-    def declared_reason(self, table, group, member, task, protocol) -> Optional[str]:
+    def declared_reason(self, table, group, member, task, protocol, category) -> Optional[str]:
+        """Reason of the known gap that covers this cell, or None. A known gap declares a cell that was not run (the categories
+        MISSING:not-run / embedding-only / model-not-in-ledger) unless it names ``category`` (prefix or list of prefixes) itself;
+        a cell with data that is partial, undefined, ambiguous or in another setting is never declared by accident."""
         values = {"table": table, "group": group, "member": member, "task": task, "protocol": protocol}
         for index, gap in enumerate(self.spec["known_gaps"]):
-            if all(values[key] == gap[key] or (isinstance(gap[key], list) and values[key] in gap[key]) for key in gap if key != "reason"):
+            wanted = gap.get("category")
+            prefixes = ledger_report._ABSENT_CATEGORIES if wanted is None else tuple([wanted] if isinstance(wanted, str) else wanted)
+            if not category.startswith(prefixes):
+                continue
+            if all(values[key] == gap[key] or (isinstance(gap[key], list) and values[key] in gap[key]) for key in gap if key not in ("reason", "category")):
                 self.used_gaps.add(index)
                 return gap["reason"]
         return None
@@ -332,7 +344,7 @@ def group_cell(ctx: Context, table: dict, task: str, gid: str, key: tuple) -> di
         cell = member_cell(ctx, task, model, protocol, key, table.get("pooling"), pin_of(table, task, gid))
         cell.update(model=model, protocol=protocol)
         if cell["status"] not in ("complete", "not_applicable", "planned"):
-            ctx.add_gap(table["id"], gid, model, task, protocol, cell["category"])
+            cell["reason"] = ctx.add_gap(table["id"], gid, model, task, protocol, cell["category"])["reason"]
         members.append(cell)
     usable = [m for m in members if m["status"] in ("complete", "partial")]
     for member in usable:
@@ -549,7 +561,7 @@ def tex_cell(ctx, table, task, gid, cell, places, notes, bold) -> str:
     if status == "planned":
         return "n/r" + f"\\textsuperscript{{{notes.mark(ledger_report.PLANNED_OUT_OF_SCOPE)}}}"
     if cell["mean"] is None:
-        reason = next((ctx.declared_reason(table["id"], gid, m["model"], task, m["protocol"]) for m in cell["members"]), None)
+        reason = next((m["reason"] for m in cell["members"] if m.get("reason")), None)
         mark = f"\\textsuperscript{{{notes.mark(reason)}}}" if reason else ""
         return "n/r" + mark
     text = fmt(cell["mean"], places)
@@ -564,8 +576,7 @@ def tex_cell(ctx, table, task, gid, cell, places, notes, bold) -> str:
     text += "".join(f"\\textsuperscript{{{notes.mark(note)}}}" for note in cell["setting_notes"])
     if status == "partial":
         text += TEX_PARTIAL_MARK
-        reason = next((ctx.declared_reason(table["id"], gid, m["model"], task, m["protocol"]) for m in cell["members"]
-                       if m["status"] == "partial"), None)
+        reason = next((m["reason"] for m in cell["members"] if m["status"] == "partial" and m.get("reason")), None)
         if reason:
             text += f"\\textsuperscript{{{notes.mark(reason)}}}"
     return text
@@ -646,7 +657,7 @@ def build_range_rule(ctx: Context, table: dict) -> dict:
         if missing:
             for model in missing:
                 gid = table["candidate"] if model in candidate["members"] else table["references"]
-                ctx.add_gap(table["id"], gid, model, task, protocol, "MISSING:cell for range rule" + (f" ({by_model[model]['problem']})" if model in by_model and by_model[model]["problem"] else ""))
+                ctx.add_gap(table["id"], gid, model, task, protocol, f"MISSING:cell for range rule ({by_model[model]['problem']})" if model in by_model else "MISSING:not-run (no cell for the range rule)")
             long_rows.append([table["id"], domain, task, protocol, metric, direction, "", "", "", "", "", "gap", "", ""])
             tally[domain]["GAP"] += 1
             continue
@@ -725,7 +736,7 @@ def read_compare(ctx: Context, reference: str, candidate: str) -> tuple:
     csv_path = ctx.root / "reports" / "compare" / f"{stem}.csv"
     md_path = csv_path.with_suffix(".md")
     if not csv_path.exists() or not md_path.exists():
-        return None, "no compare report (make ds-compare)"
+        return None, "MISSING:not-run (no compare report; make ds-compare)"
     mode, problem = compare_staleness(ctx, md_path.read_text()[:4000], md_path, reference, candidate)
     if problem:
         return None, f"STALE compare report: {problem} (make ds-compare)"
@@ -889,7 +900,7 @@ def build_models(ctx: Context, table: dict) -> dict:
         for model in group["members"]:
             record = ctx.models.get(model) or ctx.models.get(model.removesuffix(ledger.RANDOM_INIT_ID_SUFFIX) if group["init"] == "random_init" else "")
             if record is None:
-                ctx.add_gap(table["id"], gid, model, "*", "model card", "MISSING:model card in models.jsonl")
+                ctx.add_gap(table["id"], gid, model, "*", "model card", "MISSING:model-not-in-ledger (no model card in models.jsonl)")
                 rows.append([gid, group["label"], group["init"], model] + [""] * 9)
                 continue
             counts = record.get("param_counts") or {}
