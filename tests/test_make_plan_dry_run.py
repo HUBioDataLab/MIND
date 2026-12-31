@@ -83,7 +83,7 @@ CASES = {
     "train": case(["GPU=3", "CONFIG=f", "LOG=t", "OUTPUT_DIR={w}/out_train", "EPOCHS=2", "SEED=7", "RUN_NAME=n1"],
                   plan_markers=("launch_guard.py", "core.check_epoch_plan"), plan_output="run name: n1"),
     "bench-steps": case(["GPU=3", "CONFIG=f", "REPORT={w}/rep.json", "OUT={w}/bench_out"]),
-    "stop": case(["GPU=3"], plan_output="would kill PID 4242", launcher="kill"),
+    "stop": case(["GPU=3"], launcher="python"),  # launch_guard.py stop --plan (stubbed here; its real output is tested in test_make_stop.py)
     "scale-stop": case(["RUN=r1"]),
     "scale-run": case(["SIZE=30m", "SEED=42", "LR=0.001", "EPOCHS=2", "TRAIN_GPU=3", "EVAL_GPUS=4"]),
     "scale-pilot": case(["SIZE=30m", "SEED=42", "EPOCHS=2", "LRS=0.001 0.002", "GPUS=3 4"]),
