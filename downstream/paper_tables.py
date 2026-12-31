@@ -247,9 +247,22 @@ def member_cell(ctx: Context, task: str, model: str, protocol: str, key: tuple, 
         return {**cell, "status": "unavailable", "category": "UNAVAILABLE:mixed-init-weights"}
     if stats["mean"] is None:
         return {**cell, "status": "undefined", "category": "UNDEFINED:" + "; ".join(stats["reasons"])}
-    if stats["expected"] and stats["n_rows"] < stats["expected"]:
-        return {**cell, "status": "partial", "category": f"MISSING:seeds {stats['n_rows']}/{stats['expected']}"}
+    problem = seed_problem(stats)
+    if problem:
+        return {**cell, "status": "partial", "category": problem}
     return {**cell, "status": "complete"}
+
+
+def seed_problem(stats: dict) -> Optional[str]:
+    """Why a cell is not a complete mean over its expected probe seeds (None when it is): fewer seed rows than expected, or
+    seed rows without a defined value (``cell_stats`` takes the mean over the defined ones only)."""
+    parts = []
+    if stats["expected"] and stats["n_rows"] < stats["expected"]:
+        parts.append(f"MISSING:seeds {stats['n_rows']}/{stats['expected']}")
+    if stats["n_seeds"] < stats["n_rows"]:
+        parts.append(f"UNDEFINED-SEEDS:{stats['n_rows'] - stats['n_seeds']} of {stats['n_rows']} probe seed value(s) undefined "
+                     f"({'; '.join(stats['reasons']) or 'no reason recorded'}); the mean covers the defined seeds only")
+    return "; ".join(parts) or None
 
 
 def pin_of(table: dict, task: str, gid: str) -> Optional[str]:
@@ -480,7 +493,7 @@ def primary_cells(ctx: Context, models: list, eval_split_only: Optional[str] = N
                 stats = ledger_report.cell_stats(rows)
                 if stats["mean"] is None or stats["unavailable"]:
                     continue
-                complete = not (stats["expected"] and stats["n_rows"] < stats["expected"])
+                complete = seed_problem(stats) is None
                 if model in cells[(task, section["protocol_id"])]:
                     raise PaperTablesError(f"{task} {section['protocol_id']}: model {model!r} has the primary cell in two settings")
                 cells[(task, section["protocol_id"])][model] = (stats["mean"], complete, section["pooling"])

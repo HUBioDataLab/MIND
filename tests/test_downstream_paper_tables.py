@@ -46,6 +46,17 @@ def _spec(tmp_path, tables, *, groups=None, known_gaps=None, footnotes=None, tas
     return path
 
 
+def _patch_state(monkeypatch, mutate):
+    """Run ``mutate(state)`` on the ledger state every time the generator loads it (the ledger files stay untouched)."""
+    real = ledger_report.load_state
+
+    def load(root):
+        state = real(root)
+        mutate(state)
+        return state
+    monkeypatch.setattr(ledger_report, "load_state", load)
+
+
 def _rows(path):
     with open(path, newline="") as handle:
         return list(csv.DictReader(handle))
@@ -153,6 +164,36 @@ def test_rows_read_in_different_settings_are_not_put_side_by_side(tmp_path):
     root, _ = _build(tmp_path, revision_c="rev_v3")
     with pytest.raises(paper_tables.PaperTablesError, match="SETTING-DIFFERS"):
         _run(tmp_path, [PROBE_TABLE], root)
+
+
+def _undefine_probe_seeds(model, task, seeds=(1, 2)):
+    def mutate(state):
+        for row in state["rows"]:
+            if (row["model_key"], row["task"]) == (model, task) and row["run_seed"] in seeds and row["metric"] == "fmax" \
+                    and row["eval_split"] == "test":
+                row["value"], row["undefined_reason"] = None, "undefined in this seed"
+    return mutate
+
+
+def test_a_cell_with_an_undefined_probe_seed_is_a_gap_not_a_complete_mean(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    with pytest.raises(paper_tables.PaperTablesError, match=r"ec.*UNDEFINED-SEEDS"):
+        _run(tmp_path, [PROBE_TABLE], root)
+    out, manifest = _run(tmp_path, [PROBE_TABLE], root, allow_gaps=True)
+    ec = next(r for r in _rows(out / "probe.csv") if r["task"] == "ec")
+    assert ec["big_status"] == "partial"                      # the mean of the one defined seed is marked, never "complete"
+    assert (out / "probe.tex").read_text().count(r"\ensuremath{^{*}}") >= 1
+    assert any("UNDEFINED-SEEDS" in g["category"] for g in _rows(out / "gaps.csv"))
+    assert manifest["complete"] is False
+
+
+def test_range_rule_does_not_count_a_cell_with_an_undefined_probe_seed(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    _patch_state(monkeypatch, _undefine_probe_seeds("C", "ec"))
+    table = {"id": "range", "kind": "range_rule", "candidate": "big", "references": "base"}
+    with pytest.raises(paper_tables.PaperTablesError, match=r"ec.*range rule"):
+        _run(tmp_path, [table], root)
 
 
 # -- provenance, determinism, read-only ------------------------------------------------------------------------
