@@ -59,6 +59,7 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import numpy as np
@@ -372,6 +373,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="same architecture, untrained weights seeded with the run seed (lr_encoder_random_init)")
     parser.add_argument("--seeds", type=int, nargs="+", default=None, help="default: finetune.seeds in task.yaml")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--plan", action="store_true",
+                        help="print the model, seeds and results directories and exit; creates nothing, needs no GPU")
     parser.add_argument("--data-root", type=Path, default=None)
     parser.add_argument("--outputs-root", type=Path, default=None)
     parser.add_argument("--split-tag", default=None,
@@ -424,22 +427,17 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
             parser.error("--split-tag applies to the lba task and to tasks with one split per seed only")
 
 
-def run(args: argparse.Namespace) -> list:
-    """Fine-tune every requested seed and return the results directories (the device is the caller's choice)."""
-    record = run_record()
+def resolve_run(args: argparse.Namespace) -> SimpleNamespace:
+    """Everything a fine-tune run decides before it reads data or touches a GPU; creates nothing."""
     task = load_task(args.task)
     kind = task.KIND
     if kind == "pair_classification":
         raise NotImplementedError(f"{args.task}: {PAIR_FINETUNE_MESSAGE}")
-    per_residue = bool(getattr(task, "PER_RESIDUE", False))
     config = task.load_task_config(task.TASK_YAML, data_root=args.data_root)
     settings = resolve_settings(config["finetune"], random_init=args.random_init,
                                 overrides={name: getattr(args, name) for name in OVERRIDES},
                                 allowed_poolings=config["embedding"]["poolings"])
-    device = torch.device(args.device)
     pooling = settings["pooling"]
-    eval_seed = int(config["embedding"]["seed"])
-    train_split, val_split, test_splits = split_roles(config)
     resolved = resolve_model(args.model, root=args.outputs_root)
     model_id = resolved.model_id + (RANDOM_INIT_SUFFIX if args.random_init else "")
     protocol, split_kwargs, representation = "finetune", {}, None
@@ -459,6 +457,32 @@ def run(args: argparse.Namespace) -> list:
     finished = [str(d) for d in directories.values() if (d / "metrics.json").exists()]
     if finished:  # checked before any training, so a later seed never fails after hours of work
         raise FileExistsError(f"refusing to overwrite finished seeds: {finished}")
+    return SimpleNamespace(task=task, kind=kind, config=config, settings=settings, pooling=pooling, resolved=resolved,
+                           model_id=model_id, protocol=protocol, split_kwargs=split_kwargs, representation=representation,
+                           seeds=seeds, seed_tags=seed_tags, directories=directories)
+
+
+def print_plan(args: argparse.Namespace) -> None:
+    """The ``--plan`` output: what a real run would fine-tune and where it would write; creates nothing."""
+    plan = resolve_run(args)
+    print(f"finetune plan: task={args.task} model={plan.model_id} checkpoint={plan.resolved.ckpt_path} "
+          f"protocol={plan.protocol} pooling={plan.pooling}")
+    for seed in plan.seeds:
+        print(f"  seed {seed}: split tag {plan.seed_tags[seed]}, results {plan.directories[seed]}")
+
+
+def run(args: argparse.Namespace) -> list:
+    """Fine-tune every requested seed and return the results directories (the device is the caller's choice)."""
+    record = run_record()
+    plan = resolve_run(args)
+    task, kind, config, settings, pooling = plan.task, plan.kind, plan.config, plan.settings, plan.pooling
+    resolved, model_id, protocol = plan.resolved, plan.model_id, plan.protocol
+    split_kwargs, representation = plan.split_kwargs, plan.representation
+    seeds, seed_tags, directories = plan.seeds, plan.seed_tags, plan.directories
+    per_residue = bool(getattr(task, "PER_RESIDUE", False))
+    device = torch.device(args.device)
+    eval_seed = int(config["embedding"]["seed"])
+    train_split, val_split, test_splits = split_roles(config)
     if any(getattr(args, name) is not None for name in OVERRIDES):
         print("note: CLI overrides change the task.yaml settings; ds-run reports these seeds as trained with other "
               "settings. Use a separate --outputs-root for trial runs.", flush=True)
@@ -562,6 +586,9 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     check_args(parser, args)
+    if args.plan:
+        print_plan(args)
+        return 0
     if torch.device(args.device).type != "cuda":
         parser.error("fine-tuning needs CUDA (flash_varlen attention has no CPU kernel)")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before the first CUDA call (core.deterministic)
