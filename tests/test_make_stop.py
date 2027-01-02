@@ -99,7 +99,7 @@ class MakeStopTest(unittest.TestCase):
         jobs.append(self.worker(self.gpu, "core.train_pretrain", launch=["-c", WORKER]))
         for args in (("PLAN=1",), ()):
             result = self.stop(f"GPU={self.gpu}", *args)
-            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.returncode, 2, result.stdout)    # make reports 2 when the guard script exits 1
             self.assertIn("nothing was signalled", result.stderr)
             self.assertNotIn("SIGTERM", result.stdout)
         time.sleep(0.3)
@@ -124,7 +124,7 @@ class MakeStopTest(unittest.TestCase):
         other = self.worker(self.gpu + ",2")
         for args, text in (((f"GPU={self.gpu}",), "no training of this user runs with"), ((), "name the GPU"), (("GPU=",), "name the GPU")):
             result = self.stop(*args)
-            self.assertNotEqual(result.returncode, 0, args)
+            self.assertEqual(result.returncode, 2, args)             # the guard script exits 1, make reports 2
             self.assertIn(text, result.stderr)
             self.assertNotIn("Done", result.stdout)
         self.assertIn(f"pid {other.pid} CUDA_VISIBLE_DEVICES={self.gpu},2", self.stop(f"GPU={self.gpu}").stderr)

@@ -51,7 +51,8 @@ not match `1,2` or `10`), waits up to 120 s and fails when none matches or one i
 command, GPU, inputs and log and output locations, runs only read-only checks (a bad argument or a destination that
 already exists still fails), and exits 0 with no process started, no directory, log, lock or record created and nothing
 killed. The one exception to "exits 0" is `make stop PLAN=1`: it signals nothing in either case, and its exit code is that
-of `make stop` (0 when a training of yours matches the `GPU` value, 1 when none matches). `make train PLAN=1` also runs the CPU
+of `make stop` (0 when a training of yours matches the `GPU` value, non-zero when none matches: the guard script exits 1 and
+`make` reports 2). `make train PLAN=1` also runs the CPU
 batch-plan check of `make check-epoch-plan`. A target that neither launches nor writes (status, logs, the ledger readers, ...) has no plan mode. `tests/test_make_plan_dry_run.py` fails when a new target
 is not covered.
 

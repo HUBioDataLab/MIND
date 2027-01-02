@@ -171,6 +171,7 @@ RESOLVED_GPU = $(shell if [ "$(GPU)" = "auto" ]; then \
 
 # PLAN=1 on any target that launches work, writes data or records, or signals a process: print what it would do and
 # exit 0 without starting, creating, writing or killing anything (read-only checks still run, a bad argument still fails).
+# The exception is `make stop PLAN=1`: it signals nothing and exits non-zero (make reports 2) when no training matches.
 # PLAN_ON is non-empty under PLAN=1. PLAN_SH quotes a command for printf; PLAN_ECHO prints a line in plan mode only;
 # RUN_OR_PLAN runs $(1) or, in plan mode, prints it; MKLOG makes the log directory outside plan mode.
 PLAN_ON := $(filter 1,$(PLAN))
@@ -978,7 +979,7 @@ logs:
 
 help:
 	@echo "MIND Commands:"
-	@echo "  PLAN=1 on any launching, writing or killing target prints what it would do and exits 0; nothing is started or written."
+	@echo "  PLAN=1 on any launching, writing or killing target prints what it would do and exits 0 (make stop PLAN=1: non-zero when no training matches); nothing is started or written."
 	@echo ""
 	@echo "  Training:"
 	@echo "    make train CONFIG=m LOG=run1         Four-domain training (multidomain_1m_coconut)"
