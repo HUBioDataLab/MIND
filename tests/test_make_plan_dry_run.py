@@ -230,18 +230,35 @@ def _run(target, case_, sandbox, plan, extra=()):
     return result, _read_calls(record, case_["plan_markers"], wait_for_launch=not plan)
 
 
+def _descendants_running(record):
+    """True while a process that make started for this sandbox still exists: every such process carries STUB_RECORD=<record>."""
+    needle = f"STUB_RECORD={record}".encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if needle in (entry / "environ").read_bytes().split(b"\0"):
+                return True
+        except OSError:                     # the process ended or belongs to another user
+            continue
+    return False
+
+
 def _read_calls(record, markers, wait_for_launch, timeout=10.0):
     """The recorded stub calls. A backgrounded stub records a moment after make returns. Without PLAN=1 poll (up to
     ``timeout``) until a complete launcher call is on disk; the caller's assertion fails loudly if none ever came. With PLAN=1
-    no launch is expected, so only a short settle time is given (a late call cannot cause a false failure)."""
+    no launch is expected: wait (up to ``timeout``) until no process of this sandbox exists any more, so that a launch
+    started in the background would have written its record, and only then read the record."""
     def read():
         text = record.read_text() if record.exists() else ""
         return [tuple(c.split("|", 2)) for c in text.splitlines()], text.endswith("\n")
 
-    if not wait_for_launch:
-        time.sleep(0.2)
-        return read()[0]
     deadline = time.monotonic() + timeout
+    if not wait_for_launch:
+        while _descendants_running(record) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _descendants_running(record), "a process started by make for the sandbox is still running after the wait"
+        return read()[0]
     while True:
         calls, complete = read()
         if (complete and any(_is_launch(c, markers) for c in calls)) or time.monotonic() >= deadline:
