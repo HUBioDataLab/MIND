@@ -683,7 +683,9 @@ like-for-like claim) and `models` (checkpoint inventory).
   label that says "clean" is refused, a column of a target-excluded corpus is labelled "target-excluded-corpus control", and
   a group that mixes corpora is an error. `task_notes` are row notes for all columns.
 - The output folder: the files of this tool's previous run (listed in its manifest) are removed, any other file in it is
-  refused, and a failed run changes nothing. `--tables` with an unknown id is an error.
+  refused, and names in that manifest that are not plain file names make the folder refused. The files are written to a
+  temporary folder next to the output folder and moved in only after every table and the manifest were written, so an error
+  while building or writing leaves the output folder as it was. `--tables` with an unknown id is an error.
 - Every run writes `manifest.json`: code commit (and tag when the commit has one), ledger file hashes and their
   combined hash, catalog, spec, literature, compare-report, `planned_scope.yaml` and `comparisons.yaml` hashes, and the hash
   of each output. Identical inputs give byte-identical files. `--require-clean-code` refuses a dirty checkout; a paper run

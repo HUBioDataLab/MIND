@@ -433,6 +433,42 @@ def test_a_failed_run_leaves_an_existing_output_folder_untouched(tmp_path):
     assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
+def test_a_manifest_naming_a_file_outside_the_output_folder_is_refused_and_nothing_is_deleted(tmp_path):
+    root, _ = _build(tmp_path)
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    manifest = json.loads((out / "manifest.json").read_text())
+    for bad in ("../victim.txt", "sub/x.csv", "..", ""):
+        manifest["outputs"][bad] = "0" * 64
+        (out / "manifest.json").write_text(json.dumps(manifest))
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        with pytest.raises(paper_tables.PaperTablesError, match="plain file names"):
+            paper_tables.run(_spec(tmp_path, [PROBE_TABLE]), out, root=root)
+        assert victim.read_text() == "keep" and {p.name: p.read_bytes() for p in out.iterdir()} == before
+        del manifest["outputs"][bad]
+
+
+def test_an_error_while_writing_leaves_the_previous_output_folder_as_it_was(tmp_path, monkeypatch):
+    root, _ = _build(tmp_path)
+    out, _ = _run(tmp_path, [PROBE_TABLE], root)
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    original = paper_tables.csv_text
+    calls = []
+
+    def failing(rows):
+        calls.append(1)
+        if len(calls) > 1:                       # the first table file is written, the second write fails
+            raise OSError("no space left on device")
+        return original(rows)
+    monkeypatch.setattr(paper_tables, "csv_text", failing)
+    with pytest.raises(OSError, match="no space"):
+        paper_tables.run(_spec(tmp_path, [PROBE_TABLE]), out, root=root)
+    assert len(calls) > 1
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".partial")]      # no staging folder is left behind
+
+
 def test_an_unknown_table_id_in_the_selection_is_an_error(tmp_path):
     root, _ = _build(tmp_path)
     with pytest.raises(paper_tables.PaperTablesError, match="typo"):

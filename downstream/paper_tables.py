@@ -48,10 +48,13 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -985,12 +988,11 @@ def mark_draft(tex: str, n_undeclared: int) -> str:
     return "\n".join(lines[:top + 1] + [banner, r"\midrule"] + lines[top + 1:])
 
 
-def prepare_out_dir(out_dir: Path) -> None:
-    """Remove the files a previous run of this tool wrote (they are listed in its manifest) and refuse any other file, so a table
-    that left the spec cannot survive in the folder and be included by mistake. Nothing is removed when a foreign file is found."""
+def prepare_out_dir(out_dir: Path) -> list:
+    """Return the names of the files a previous run of this tool wrote (they are listed in its manifest) and refuse any other
+    file, so a table that left the spec cannot survive in the folder and be included by mistake. Nothing is changed here."""
     if not out_dir.exists():
-        out_dir.mkdir(parents=True)
-        return
+        return []
     previous = set()
     manifest = out_dir / "manifest.json"
     if manifest.exists():
@@ -999,15 +1001,26 @@ def prepare_out_dir(out_dir: Path) -> None:
         except ValueError as exc:
             raise PaperTablesError(f"{manifest} is not readable ({exc}); use an empty output folder") from exc
         _require(data.get("tool") == "downstream.paper_tables", f"{manifest} was not written by downstream.paper_tables; use an empty output folder")
-        previous = set(data.get("outputs", {})) | {"manifest.json"}
+        outputs = data.get("outputs", {})
+        _require(isinstance(outputs, dict), f"{manifest} lists its outputs in an unexpected form; use an empty output folder")
+        bad = sorted(str(n) for n in outputs if not isinstance(n, str) or n in ("", ".", "..") or n != Path(n).name or "\\" in n)
+        _require(not bad, f"{manifest} names files that are not plain file names of the output folder: {bad}; use an empty output folder")
+        previous = set(outputs) | {"manifest.json"}
     foreign = sorted(p.name for p in out_dir.iterdir() if p.name not in previous)
     _require(not foreign, f"{out_dir} holds files this tool did not write in its last run: {foreign}; remove them or use an empty folder")
+    return sorted(previous)
+
+
+def publish_outputs(stage: Path, out_dir: Path, previous: list) -> None:
+    """Replace the files of the previous run by the staged files; only this step touches the output folder."""
+    out_dir.mkdir(parents=True, exist_ok=True)
     for name in previous:
         (out_dir / name).unlink(missing_ok=True)
+    for path in sorted(stage.iterdir()):
+        os.replace(path, out_dir / path.name)
 
 
 def write_outputs(ctx: Context, built: dict, out_dir: Path, identity: dict) -> dict:
-    prepare_out_dir(out_dir)
     footer = [f"code {identity['code']['commit']}", f"ledger {identity['ledger']['sha256']}"]
     hashes = {}
     n_undeclared = identity["n_undeclared"]
@@ -1064,14 +1077,22 @@ def run(spec_path: Path, out_dir: Path, *, root: Optional[Path] = None, only: Op
         if (root / name).exists():
             ctx.inputs[name] = sha256_file(root / name)
     identity = {"code": code, "ledger": ledger_identity(root), "incomplete": bool(undeclared), "n_undeclared": len(undeclared)}
-    hashes = write_outputs(ctx, built, Path(out_dir), identity)
-    manifest = {"tool": "downstream.paper_tables", "schema_version": SPEC_SCHEMA_VERSION, "code": code, "ledger": identity["ledger"],
-                "catalog_sha256": state["catalog"]["sha256"], "spec_sha256": sha256_file(spec_path),
-                "inputs": dict(sorted(ctx.inputs.items())), "compare_report_modes": dict(sorted(ctx.compare_modes.items())), "complete": not undeclared, "draft": bool(undeclared), "allow_gaps": allow_gaps,
-                "n_gaps": len(ctx.gaps), "n_undeclared_gaps": len(undeclared), "caveat_expected_annotation_missing": expected_missing,
-                "tables": {tid: {"kind": spec["tables"][tid]["kind"], "n_cells": built[tid]["n_cells"]} for tid in built},
-                "outputs": dict(sorted(hashes.items())), "results_root_literature_rows": len(state["literature"] or [])}
-    (Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+    out_dir = Path(out_dir)
+    previous = prepare_out_dir(out_dir)                    # refuses the folder before anything is written
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.", suffix=".partial", dir=out_dir.parent))
+    try:
+        hashes = write_outputs(ctx, built, stage, identity)
+        manifest = {"tool": "downstream.paper_tables", "schema_version": SPEC_SCHEMA_VERSION, "code": code, "ledger": identity["ledger"],
+                    "catalog_sha256": state["catalog"]["sha256"], "spec_sha256": sha256_file(spec_path),
+                    "inputs": dict(sorted(ctx.inputs.items())), "compare_report_modes": dict(sorted(ctx.compare_modes.items())), "complete": not undeclared, "draft": bool(undeclared), "allow_gaps": allow_gaps,
+                    "n_gaps": len(ctx.gaps), "n_undeclared_gaps": len(undeclared), "caveat_expected_annotation_missing": expected_missing,
+                    "tables": {tid: {"kind": spec["tables"][tid]["kind"], "n_cells": built[tid]["n_cells"]} for tid in built},
+                    "outputs": dict(sorted(hashes.items())), "results_root_literature_rows": len(state["literature"] or [])}
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+        publish_outputs(stage, out_dir, previous)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     if undeclared:
         print(f"INCOMPLETE: {len(undeclared)} undeclared gap(s) written to {Path(out_dir) / 'gaps.csv'}; these tables are a draft, not paper output",
               file=sys.stderr)
