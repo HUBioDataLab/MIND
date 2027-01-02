@@ -56,6 +56,12 @@ class DsFinetunePlanTest(unittest.TestCase):
         self.assertFalse(self.logs.exists(), "PLAN=1 must not create the log directory")
         self.assertNotIn("EXIT_CODE", result.stdout)
 
+    def test_plan_shows_a_value_with_single_quotes_as_it_would_run(self):
+        result = self.make("PLAN=1", "FT_ARGS=--tag 'a b'")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--tag 'a b'", result.stdout.split("command: ", 1)[1].splitlines()[0])
+        self.assertEqual(len(self.calls()), 1)
+
     def test_plan_also_wins_over_foreground(self):
         result = self.make("PLAN=1", "FOREGROUND=1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -827,7 +827,7 @@ endif
 else
 	@echo "ds-finetune PLAN=1: GPU=$(RESOLVED_GPU) seeds=$(SEEDS)"
 	@echo "log: $(call DS_LOG,finetune)"
-	@printf '%s\n' 'command: $(DS_FINETUNE_CMD)'
+	@printf '%s\n' 'command: $(call PLAN_SH,$(DS_FINETUNE_CMD))'
 	$(CONDA_RUN) $(DS_ENV) CUDA_VISIBLE_DEVICES="" python -u $(DS_FINETUNE_ARGS) --plan
 endif
 
