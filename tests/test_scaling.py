@@ -608,6 +608,14 @@ def _sigterm_after_the_manifest(env, monkeypatch):
     _at_write(monkeypatch, "manifest.json", _signal_self, after=True)
 
 
+@pytest.fixture
+def default_sigint():
+    """Python's own SIGINT handling for the test: a process started by ``nohup ... &`` inherits SIGINT as ignored."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
 def _sigint_after_the_manifest(env, monkeypatch):
     _at_write(monkeypatch, "manifest.json", lambda: _signal_self(signal.SIGINT), after=True)
 
@@ -630,7 +638,8 @@ def _sigterm_while_the_trainer_cannot_be_executed(env, monkeypatch):
                                          _git_fails_in_the_driver, _gpu_mutex_cannot_be_opened,
                                          _sigterm_before_the_reservation, _trainer_cannot_be_executed,
                                          _manifest_cannot_be_written])
-def test_a_failure_before_the_trainer_starts_leaves_the_run_startable(env, monkeypatch, break_start, with_ckpt):
+def test_a_failure_before_the_trainer_starts_leaves_the_run_startable(env, monkeypatch, default_sigint, break_start,
+                                                                      with_ckpt):
     options = {"epochs": 3, "stages": "train", "resume": "no"}      # RESUME=no: it must not count as interrupted
     if with_ckpt:
         options["ckpt"] = str(_source_checkpoint(env, 1))
