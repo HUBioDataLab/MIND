@@ -48,7 +48,7 @@ block / atom masking  →  geometry-neutral graph view  →  molecular encoder
   molecule; an optional terminal `P` (attention pooling) is not built by default because no
   loss reads it. Default: 6 layers, width 256, 16 heads, **5.4 M parameters**
   (5.06 M in the encoder that downstream tasks use, the rest in the three pretraining heads; the
-  `pretraining_config_scale_*` files widen the encoder to 15 M and 30 M), FlashAttention variable-length kernels, bf16.
+  `pretraining_config_scale_*` files widen the encoder to 15 M, 30 M, 60 M and 100 M), FlashAttention variable-length kernels, bf16.
 - **Shared fixed-slot layout.** Protein and RNA are padded to a fixed number of atom
   slots per block; padding is a dedicated virtual type `V`, so every block is a
   constant-size prediction target. Details: [data representation](Docs/data/DATA_REPRESENTATION.md).
